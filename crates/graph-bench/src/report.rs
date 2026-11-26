@@ -47,7 +47,7 @@ pub struct ScenarioRecord {
     pub id: String,
     /// Human-readable scenario name for tables.
     pub name: String,
-    /// Logical scenario group (`"Writes"`, `"Updates & Deletes"`, `"Traversal & Query"`, `"WAL Durability"`).
+    /// Logical scenario group (`"Writes"`, `"Updates & Deletes"`, `"Traversal & Query"`, `"Cypher Advanced"`, `"WAL Durability"`).
     pub category: String,
     /// Unit descriptor for latency samples (e.g., `"op"`, `"batch"`).
     pub unit_label: String,

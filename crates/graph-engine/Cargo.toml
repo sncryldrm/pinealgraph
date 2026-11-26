@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 graph-core = { workspace = true }
 graph-cypher = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

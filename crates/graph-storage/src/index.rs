@@ -77,6 +77,17 @@ impl LabelIndex {
         self.labels.get(label).map_or(&[], NodeIdSet::as_slice)
     }
 
+    pub(crate) fn list_counts(&self) -> Vec<(String, usize)> {
+        let mut items: Vec<(String, usize)> = self
+            .labels
+            .iter()
+            .filter(|(_, set)| !set.is_empty())
+            .map(|(label, set)| (label.clone(), set.len()))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    }
+
     pub(crate) fn insert(&mut self, label: &str, id: NodeId) {
         if let Some(set) = self.labels.get_mut(label) {
             set.insert(id);
@@ -180,6 +191,17 @@ impl PropertyIndex {
         self.by_label
             .get(label)
             .is_some_and(|keys| keys.contains_key(key))
+    }
+
+    pub(crate) fn list_indexes(&self) -> Vec<(String, String)> {
+        let mut items = Vec::new();
+        for (label, keys) in &self.by_label {
+            for key in keys.keys() {
+                items.push((label.clone(), key.clone()));
+            }
+        }
+        items.sort();
+        items
     }
 
     /// Registers a new `(label, key)` index if not already present.

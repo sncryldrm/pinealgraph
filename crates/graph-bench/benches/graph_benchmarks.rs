@@ -1,19 +1,21 @@
 //! Criterion micro- and macro-benchmarks for `rust-graph-db`:
 //! 1. Single and batch (`10k`) node & edge writes
 //! 2. Property `SET` (update) and `DETACH DELETE` speed
-//! 3. 1-hop, 2-hop, 3-hop, and filtered `MATCH ... WHERE ... RETURN` traversal latency
-//! 4. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost
+//! 3. 1-hop, 2-hop, 3-hop, and filtered `MATCH ... WHERE ... RETURN` traversal latency (with `LIMIT` pushdown verification)
+//! 4. Advanced Cypher (`OPTIONAL MATCH`+`COALESCE`, `WITH`+aggregation, `UNWIND`+`CASE`, `shortestPath`, `MERGE` upsert)
+//! 5. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost
 //!
-//! Note: `iter_batched` routines return owned `InMemoryGraphStore` / `TempDir` values so
-//! Criterion drops them *outside* the timed window instead of measuring teardown/unlink cost.
+//! Note: `iter_batched` routines return owned `InMemoryGraphStore` / `TempDir` values and
+//! `cypher_merge_upsert_10k` uses `iter_custom` so setup/teardown/cleanup execute *outside*
+//! the timed measurement window.
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use graph_bench::scenarios::{build_edge_batch, populate_store};
-use graph_bench::workload::{SyntheticGraph, DEFAULT_SEED};
+use graph_bench::scenarios::{build_edge_batch, delete_person_by_uid, populate_store};
+use graph_bench::workload::{SyntheticGraph, DEFAULT_SEED, MERGE_SYNTHETIC_UID_OFFSET};
 use graph_core::{GraphStore, PropertyValue};
 use graph_engine::QueryEngine;
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 fn bench_writes(c: &mut Criterion) {
@@ -158,6 +160,23 @@ fn bench_traversals(c: &mut Criterion) {
         graph_10k.filter_city, graph_10k.filter_min_age, graph_10k.filter_min_score
     );
 
+    // Verify Phase 3 LIMIT early-stop pushdown & filter fusion before entering timed loops.
+    for (label, query) in [
+        ("cypher_2hop_10k", &q_2hop),
+        ("cypher_3hop_10k", &q_3hop),
+        ("cypher_filtered_where_10k", &q_filtered),
+    ] {
+        let plan = match engine.explain(&store, query) {
+            Ok(p) => p,
+            Err(err) => panic!("explain {label} failed: {err}"),
+        };
+        let explain_text = plan.explain();
+        assert!(
+            explain_text.contains("[limit=100]"),
+            "expected LIMIT pushdown [limit=100] for {label}:\n{explain_text}"
+        );
+    }
+
     let mut group = c.benchmark_group("traversals");
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(2));
@@ -200,6 +219,145 @@ fn bench_traversals(c: &mut Criterion) {
                 Err(err) => panic!("cypher_filtered_where_10k failed: {err}"),
             };
             black_box(res.rows.len());
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_cypher_advanced(c: &mut Criterion) {
+    let graph_10k = SyntheticGraph::generate(10_000, 6, DEFAULT_SEED);
+    let mut store = InMemoryGraphStore::new_in_memory();
+    if let Err(err) = populate_store(&mut store, &graph_10k, true) {
+        panic!("populate_store for cypher_advanced failed: {err}");
+    }
+    let engine = QueryEngine::new();
+
+    // Pre-format query pools outside timed closures so formatting overhead is excluded.
+    let optional_queries: Vec<String> = graph_10k
+        .anchor_uids
+        .iter()
+        .take(50)
+        .map(|&uid| {
+            format!(
+                "MATCH (a:Person {{uid: {uid}}}) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) WHERE b.age > 55 RETURN a.uid, coalesce(b.uid, -1) LIMIT 20"
+            )
+        })
+        .collect();
+
+    let q_with_agg = format!(
+        "MATCH (a:Person {{city: '{}'}})-[:KNOWS]->(b:Person) WITH a.age AS age, count(b) AS deg, avg(b.score) AS avg_score WHERE deg >= 2 RETURN age, deg, avg_score ORDER BY deg DESC LIMIT 10",
+        graph_10k.filter_city
+    );
+
+    let q_unwind_case = "UNWIND range(1, 200) AS x RETURN x, CASE WHEN x % 15 = 0 THEN 'fb' WHEN x % 3 = 0 THEN 'f' WHEN x % 5 = 0 THEN 'b' ELSE toString(x) END AS tag LIMIT 50";
+
+    let sp_pairs = graph_10k.shortest_path_pairs(50);
+    let sp_queries: Vec<String> = sp_pairs
+        .iter()
+        .map(|&(src, dst)| {
+            format!(
+                "MATCH (a:Person {{uid: {src}}}), (b:Person {{uid: {dst}}}), p = shortestPath((a)-[:KNOWS*1..5]->(b)) RETURN length(p)"
+            )
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("cypher_advanced");
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.throughput(Throughput::Elements(1));
+
+    group.bench_function("cypher_optional_match_10k", |b| {
+        let mut idx = 0_usize;
+        b.iter(|| {
+            let q = &optional_queries[idx % optional_queries.len()];
+            idx = idx.wrapping_add(1);
+            let res = match engine.execute(&mut store, q) {
+                Ok(r) => r,
+                Err(err) => panic!("cypher_optional_match_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("cypher_with_aggregation_10k", |b| {
+        b.iter(|| {
+            let res = match engine.execute(&mut store, &q_with_agg) {
+                Ok(r) => r,
+                Err(err) => panic!("cypher_with_aggregation_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("cypher_unwind_case", |b| {
+        b.iter(|| {
+            let res = match engine.execute(&mut store, q_unwind_case) {
+                Ok(r) => r,
+                Err(err) => panic!("cypher_unwind_case failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("cypher_shortest_path_10k", |b| {
+        let mut idx = 0_usize;
+        b.iter(|| {
+            let q = &sp_queries[idx % sp_queries.len()];
+            idx = idx.wrapping_add(1);
+            let res = match engine.execute(&mut store, q) {
+                Ok(r) => r,
+                Err(err) => panic!("cypher_shortest_path_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    // MERGE upsert uses iter_custom so pre-formatting and synthetic-node teardown run strictly
+    // outside the timed measurement window while exercising both ON MATCH and ON CREATE.
+    group.sample_size(20);
+    let base_synthetic = (graph_10k.nodes.len() as i64) + MERGE_SYNTHETIC_UID_OFFSET;
+    let mut phase_offset = 0_usize;
+    group.bench_function("cypher_merge_upsert_10k", |b| {
+        b.iter_custom(|iters| {
+            let n = usize::try_from(iters).unwrap_or(1);
+            let mut queries = Vec::with_capacity(n);
+            let mut created_uids = Vec::with_capacity(n / 2 + 1);
+            let mut next_synth = base_synthetic;
+
+            for i in 0..n {
+                let uid = if (i + phase_offset) % 2 == 0 {
+                    graph_10k.anchor_uids[(i / 2) % graph_10k.anchor_uids.len()]
+                } else {
+                    let s = next_synth;
+                    next_synth += 1;
+                    created_uids.push(s);
+                    s
+                };
+                queries.push(format!(
+                    "MERGE (p:Person {{uid: {uid}}}) ON CREATE SET p.age = 30, p.city = 'Ankara', p.score = 80.0 ON MATCH SET p.score = 85.0 RETURN p.uid"
+                ));
+            }
+            phase_offset = phase_offset.wrapping_add(n);
+
+            let start = Instant::now();
+            for q in &queries {
+                let res = match engine.execute(&mut store, q) {
+                    Ok(r) => r,
+                    Err(err) => panic!("cypher_merge_upsert_10k failed: {err}"),
+                };
+                black_box(res.rows.len());
+            }
+            let elapsed = start.elapsed();
+
+            // Teardown: remove newly created synthetic nodes outside timing.
+            for uid in created_uids {
+                if let Err(err) = delete_person_by_uid(&mut store, uid) {
+                    panic!("cypher_merge_upsert_10k cleanup failed: {err}");
+                }
+            }
+
+            elapsed
         });
     });
 
@@ -331,6 +489,7 @@ criterion_group!(
     bench_writes,
     bench_updates_and_deletes,
     bench_traversals,
+    bench_cypher_advanced,
     bench_wal_durability
 );
 criterion_main!(benches);

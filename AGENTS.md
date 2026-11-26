@@ -11,7 +11,7 @@ Bağımlılık grafı kesinlikle **tek yönlü ve çevrimsizdir**:
 ```text
 graph-core  <──  graph-storage  <──┐
     ▲                              ├──  graph-cli
-    ├──────────  graph-cypher   <──┤
+    ├──────────  graph-cypher   <──┼──  graph-studio
     └──────────  graph-engine   <──┴──  graph-bench
                    (uses graph-core, graph-cypher)
 ```
@@ -23,6 +23,7 @@ graph-core  <──  graph-storage  <──┐
 | `graph-cypher` | `crates/graph-cypher` | Cypher alt kümesi için lexer, recursive-descent parser, AST | `graph-core` |
 | `graph-engine` | `crates/graph-engine` | AST -> logical/physical query planner ve `GraphStore` üzerinden çalışan pattern matching executor | `graph-core`, `graph-cypher` (test/dev: `graph-storage`) |
 | `graph-cli` | `crates/graph-cli` | İnteraktif Cypher REPL, tek-sorgu CLI modu ve uçtan uca kalıcılık/entegrasyon testleri | `graph-core`, `graph-storage`, `graph-cypher`, `graph-engine` |
+| `graph-studio` | `crates/graph-studio` | Sıfır kilitli gömülü HTTP sunucu, REST JSON API ve interaktif Web UI (force-directed graf tuvali, Cypher editörü, `EXPLAIN`, indeks & benchmark görünümü) | `graph-core`, `graph-storage`, `graph-cypher`, `graph-engine` |
 | `graph-bench` | `crates/graph-bench` | `criterion` mikro/makro benchmark'ları, `bench-runner` (baseline + Neo4j karşılaştırması + `BENCHMARK_LOG.md` yazıcısı) | `graph-core`, `graph-storage`, `graph-cypher`, `graph-engine` |
 
 **Katman İhlali Yasağı:**
@@ -66,6 +67,7 @@ Mevcut çekirdek skill'ler:
 - `.agent/skills/add-cypher-feature/SKILL.md`
 - `.agent/skills/storage-and-indexing/SKILL.md`
 - `.agent/skills/benchmark-vs-neo4j/SKILL.md`
+- `.agent/skills/graph-studio-ui/SKILL.md`
 
 ---
 

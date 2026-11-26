@@ -1,0 +1,535 @@
+//! End-to-end HTTP integration tests for `graph-studio` over a real ephemeral `tiny_http`
+//! listener using `ureq`.
+
+use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
+use graph_studio::{RunningStudioServer, StudioApp, StudioServer};
+use serde_json::{json, Value};
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use tempfile::tempdir;
+
+fn ok<T, E: fmt::Display>(res: std::result::Result<T, E>, ctx: &str) -> T {
+    match res {
+        Ok(val) => val,
+        Err(err) => panic!("{ctx}: {err}"),
+    }
+}
+
+fn spawn_test_server(baseline_path: PathBuf) -> RunningStudioServer {
+    let app = StudioApp::new(InMemoryGraphStore::new_in_memory(), baseline_path);
+    let server = ok(StudioServer::bind("127.0.0.1:0", app), "bind StudioServer");
+    ok(server.spawn_in_background(), "spawn StudioServer")
+}
+
+fn workspace_baseline_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/baseline.json")
+}
+
+fn read_json_response(resp: ureq::Response, ctx: &str) -> Value {
+    ok(resp.into_json::<Value>(), ctx)
+}
+
+#[test]
+fn serves_static_ui_assets_and_health() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    // GET /
+    let html_resp = ok(ureq::get(&format!("{base}/")).call(), "GET /");
+    assert_eq!(html_resp.status(), 200);
+    assert!(html_resp.content_type().contains("text/html"));
+    let html = ok(html_resp.into_string(), "read index.html");
+    assert!(html.contains("Rust Graph Studio"));
+    assert!(html.contains("/styles.css"));
+    assert!(html.contains("/app.js"));
+    // Verify offline self-contained guarantee (zero external CDN links)
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+
+    // GET /styles.css
+    let css_resp = ok(
+        ureq::get(&format!("{base}/styles.css")).call(),
+        "GET /styles.css",
+    );
+    assert_eq!(css_resp.status(), 200);
+    assert!(css_resp.content_type().contains("text/css"));
+    let css = ok(css_resp.into_string(), "read styles.css");
+    assert!(css.contains("--bg-canvas"));
+    assert!(css.contains("[data-theme=\"light\"]"));
+
+    // GET /app.js
+    let js_resp = ok(ureq::get(&format!("{base}/app.js")).call(), "GET /app.js");
+    assert_eq!(js_resp.status(), 200);
+    assert!(js_resp.content_type().contains("javascript"));
+    let js = ok(js_resp.into_string(), "read app.js");
+    assert!(js.contains("GraphViewport"));
+    assert!(js.contains("PropertyIndexSeek"));
+
+    // GET /api/health
+    let health_resp = ok(
+        ureq::get(&format!("{base}/api/health")).call(),
+        "GET /api/health",
+    );
+    assert_eq!(health_resp.status(), 200);
+    let health = read_json_response(health_resp, "parse /api/health");
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["version"], "0.1.0");
+
+    server.shutdown();
+}
+
+#[test]
+fn exercises_full_seed_overview_query_index_explain_clear_lifecycle() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    // 1. Seed rich Tech & Movies demo dataset
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+    let seed_json = read_json_response(seed_resp, "parse /api/seed");
+    assert_eq!(seed_json["ok"], true);
+    let node_count = seed_json["node_count"].as_u64().unwrap_or(0);
+    let edge_count = seed_json["edge_count"].as_u64().unwrap_or(0);
+    assert!(node_count >= 30, "expected >= 30 demo nodes, got {node_count}");
+    assert!(edge_count >= 45, "expected >= 45 demo edges, got {edge_count}");
+
+    // 2. GET /api/overview
+    let overview_resp = ok(
+        ureq::get(&format!("{base}/api/overview")).call(),
+        "GET /api/overview",
+    );
+    assert_eq!(overview_resp.status(), 200);
+    let overview = read_json_response(overview_resp, "parse /api/overview");
+    assert_eq!(overview["node_count"], node_count);
+    assert_eq!(overview["edge_count"], edge_count);
+    assert_eq!(overview["sync_mode"], "in-memory");
+    assert!(overview["wal_path"].is_null());
+    assert_eq!(
+        overview["graph"]["nodes"].as_array().map(Vec::len),
+        Some(node_count as usize)
+    );
+    assert_eq!(
+        overview["graph"]["edges"].as_array().map(Vec::len),
+        Some(edge_count as usize)
+    );
+
+    let label_names: Vec<&str> = overview["labels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for expected in ["City", "Company", "Movie", "Person", "Technology"] {
+        assert!(
+            label_names.contains(&expected),
+            "missing demo label {expected} in {label_names:?}"
+        );
+    }
+
+    let rel_names: Vec<&str> = overview["rel_types"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for expected in [
+        "ACTED_IN",
+        "BASED_IN",
+        "BUILT",
+        "DIRECTED",
+        "KNOWS",
+        "WORKS_AT",
+    ] {
+        assert!(
+            rel_names.contains(&expected),
+            "missing demo rel_type {expected} in {rel_names:?}"
+        );
+    }
+
+    // 3. POST /api/query (returns nodes + induced edges + typed cells + table + stats + plan)
+    let query_resp = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "MATCH (p:Person) RETURN p, p.name AS name LIMIT 12"
+        })),
+        "POST /api/query",
+    );
+    assert_eq!(query_resp.status(), 200);
+    let q = read_json_response(query_resp, "parse /api/query");
+    assert_eq!(q["ok"], true);
+    assert_eq!(q["columns"], json!(["p", "name"]));
+    let rows = ok(q["rows"].as_array().ok_or("rows missing"), "rows array");
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0][0]["kind"], "node");
+    assert!(rows[0][0]["display"].is_string());
+    assert!(rows[0][0]["value"]["properties"]["name"].is_string());
+    assert_eq!(rows[0][1]["kind"], "scalar");
+    assert!(q["elapsed_us"].is_u64());
+    assert!(q["table"].as_str().unwrap_or("").contains("12 rows"));
+    assert!(q["plan"].as_str().unwrap_or("").contains("LabelScan"));
+    assert_eq!(q["graph"]["nodes"].as_array().map(Vec::len), Some(12));
+    // Induced KNOWS edges connecting returned Person nodes should be automatically included!
+    assert!(
+        q["graph"]["edges"].as_array().map(Vec::len).unwrap_or(0) > 0,
+        "expected induced edges between returned Person nodes"
+    );
+
+    // 4. Multi-statement semicolon-separated Cypher script
+    let multi_resp = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "CREATE (x:Sandbox {name: 'TempNode'}); MATCH (x:Sandbox {name: 'TempNode'}) RETURN x.name AS created_name"
+        })),
+        "POST /api/query multi-statement",
+    );
+    assert_eq!(multi_resp.status(), 200);
+    let mq = read_json_response(multi_resp, "parse multi-statement response");
+    assert_eq!(mq["ok"], true);
+    assert_eq!(mq["stats"]["nodes_created"], 1);
+    assert_eq!(mq["rows"][0][0]["value"], "TempNode");
+
+    // 5. EXPLAIN before index -> LabelScan
+    let explain_before_resp = ok(
+        ureq::post(&format!("{base}/api/explain")).send_json(json!({
+            "cypher": "MATCH (p:Person {name: 'Ada Lovelace'}) RETURN p"
+        })),
+        "POST /api/explain before index",
+    );
+    assert_eq!(explain_before_resp.status(), 200);
+    let explain_before = read_json_response(explain_before_resp, "parse explain before");
+    assert_eq!(explain_before["ok"], true);
+    let plan_before = explain_before["plan"].as_str().unwrap_or("");
+    assert!(
+        plan_before.contains("LabelScan"),
+        "expected LabelScan before index, got:\n{plan_before}"
+    );
+    assert!(
+        !plan_before.contains("PropertyIndexSeek"),
+        "unexpected PropertyIndexSeek before index:\n{plan_before}"
+    );
+
+    // 6. POST /api/indexes -> create (Person, name) index
+    let create_idx_resp = ok(
+        ureq::post(&format!("{base}/api/indexes")).send_json(json!({
+            "label": "Person",
+            "property": "name"
+        })),
+        "POST /api/indexes",
+    );
+    assert_eq!(create_idx_resp.status(), 200);
+    let idx_json = read_json_response(create_idx_resp, "parse POST /api/indexes");
+    assert_eq!(idx_json["ok"], true);
+    assert_eq!(
+        idx_json["indexes"],
+        json!([{ "label": "Person", "property": "name" }])
+    );
+
+    // 7. EXPLAIN after index -> PropertyIndexSeek!
+    let explain_after_resp = ok(
+        ureq::post(&format!("{base}/api/explain")).send_json(json!({
+            "cypher": "MATCH (p:Person {name: 'Ada Lovelace'}) RETURN p"
+        })),
+        "POST /api/explain after index",
+    );
+    assert_eq!(explain_after_resp.status(), 200);
+    let explain_after = read_json_response(explain_after_resp, "parse explain after");
+    assert_eq!(explain_after["ok"], true);
+    let plan_after = explain_after["plan"].as_str().unwrap_or("");
+    assert!(
+        plan_after.contains("PropertyIndexSeek"),
+        "expected PropertyIndexSeek after index creation, got:\n{plan_after}"
+    );
+
+    // 8. DELETE /api/indexes -> drop index and confirm EXPLAIN falls back to LabelScan
+    let del_idx_resp = ok(
+        ureq::delete(&format!("{base}/api/indexes")).send_json(json!({
+            "label": "Person",
+            "property": "name"
+        })),
+        "DELETE /api/indexes",
+    );
+    assert_eq!(del_idx_resp.status(), 200);
+    let del_idx = read_json_response(del_idx_resp, "parse DELETE /api/indexes");
+    assert_eq!(del_idx["ok"], true);
+    assert_eq!(del_idx["removed"], true);
+    assert_eq!(del_idx["indexes"], json!([]));
+
+    let explain_reverted = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/explain")).send_json(json!({
+                "cypher": "MATCH (p:Person {name: 'Ada Lovelace'}) RETURN p"
+            })),
+            "POST /api/explain after drop",
+        ),
+        "parse explain after drop",
+    );
+    assert!(
+        explain_reverted["plan"]
+            .as_str()
+            .unwrap_or("")
+            .contains("LabelScan")
+    );
+
+    // 9. POST /api/flush
+    let flush_resp = ok(
+        ureq::post(&format!("{base}/api/flush")).call(),
+        "POST /api/flush",
+    );
+    assert_eq!(flush_resp.status(), 200);
+    assert_eq!(
+        read_json_response(flush_resp, "parse /api/flush")["ok"],
+        true
+    );
+
+    // 10. POST /api/clear -> removes all nodes and edges
+    let clear_resp = ok(
+        ureq::post(&format!("{base}/api/clear")).call(),
+        "POST /api/clear",
+    );
+    assert_eq!(clear_resp.status(), 200);
+    let clear_json = read_json_response(clear_resp, "parse /api/clear");
+    assert_eq!(clear_json["ok"], true);
+    assert_eq!(clear_json["node_count"], 0);
+    assert_eq!(clear_json["edge_count"], 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn benchmarks_endpoint_loads_existing_baseline_and_handles_missing_gracefully() {
+    // Case A: Real workspace benchmarks/baseline.json (with sibling BENCHMARK_LOG.md)
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let resp = ok(
+        ureq::get(&format!("{base}/api/benchmarks")).call(),
+        "GET /api/benchmarks (existing)",
+    );
+    assert_eq!(resp.status(), 200);
+    let body = read_json_response(resp, "parse /api/benchmarks");
+    assert_eq!(body["available"], true);
+    assert!(body["baseline"]["scenarios"]["write_batch_nodes_10k"]["ops_per_sec"].is_f64());
+    assert!(body["fairness_note"].as_str().unwrap_or("").contains("Neo4j"));
+    assert_eq!(body["neo4j_comparison"]["available"], true);
+    assert!(body["neo4j_comparison"]["scenarios"]["write_batch_nodes_10k"]["ops_per_sec"].is_f64());
+    server.shutdown();
+
+    // Case B: Missing baseline file -> clean { available: false }
+    let tmp = ok(tempdir(), "create tempdir");
+    let missing_path = tmp.path().join("does-not-exist.json");
+    let server_missing = spawn_test_server(missing_path);
+    let base_missing = server_missing.base_url();
+
+    let resp_missing = ok(
+        ureq::get(&format!("{base_missing}/api/benchmarks")).call(),
+        "GET /api/benchmarks (missing)",
+    );
+    assert_eq!(resp_missing.status(), 200);
+    let body_missing = read_json_response(resp_missing, "parse missing /api/benchmarks");
+    assert_eq!(body_missing["available"], false);
+    assert!(body_missing.get("baseline").is_none());
+    server_missing.shutdown();
+}
+
+#[test]
+fn returns_clean_400_and_404_errors_and_persists_wal_on_flush() {
+    let tmp = ok(tempdir(), "create tempdir");
+    let wal_path = tmp.path().join("studio_test.wal");
+    let app = ok(
+        StudioApp::open(
+            StorageConfig::persistent(&wal_path, SyncMode::Buffered),
+            tmp.path().join("missing.json"),
+            false,
+        ),
+        "open WAL-backed StudioApp",
+    );
+    let server = ok(
+        StudioServer::bind("127.0.0.1:0", app)
+            .and_then(StudioServer::spawn_in_background),
+        "spawn WAL StudioServer",
+    );
+    let base = server.base_url();
+
+    // Verify WAL metadata reported in /api/overview
+    let overview = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "GET /api/overview WAL",
+        ),
+        "parse WAL overview",
+    );
+    assert_eq!(overview["sync_mode"], "buffered");
+    assert!(overview["wal_path"].as_str().unwrap_or("").contains("studio_test.wal"));
+
+    // Invalid Cypher -> 400 Bad Request with { ok: false, error: "..." }
+    let err_res = ureq::post(&format!("{base}/api/query")).send_json(json!({
+        "cypher": "MATCH (n:Person WHERE broken"
+    }));
+    match err_res {
+        Err(ureq::Error::Status(400, resp)) => {
+            let err_json = read_json_response(resp, "parse 400 query error");
+            assert_eq!(err_json["ok"], false);
+            assert!(!err_json["error"].as_str().unwrap_or("").is_empty());
+        }
+        other => panic!("expected HTTP 400 for invalid Cypher, got: {other:?}"),
+    }
+
+    // Empty Cypher -> 400 Bad Request
+    let empty_res = ureq::post(&format!("{base}/api/explain")).send_json(json!({
+        "cypher": "   ;  // only comment"
+    }));
+    match empty_res {
+        Err(ureq::Error::Status(400, resp)) => {
+            let err_json = read_json_response(resp, "parse 400 empty explain");
+            assert_eq!(err_json["ok"], false);
+        }
+        other => panic!("expected HTTP 400 for empty explain, got: {other:?}"),
+    }
+
+    // Unknown route -> 404 Not Found
+    let not_found_res = ureq::get(&format!("{base}/api/does-not-exist")).call();
+    match not_found_res {
+        Err(ureq::Error::Status(404, resp)) => {
+            let err_json = read_json_response(resp, "parse 404 response");
+            assert_eq!(err_json["ok"], false);
+        }
+        other => panic!("expected HTTP 404 for unknown route, got: {other:?}"),
+    }
+
+    // Create data via /api/query + flush WAL, then reopen store directly to confirm durability
+    let create_res = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "CREATE (a:Person {name: 'DurableNode'}) RETURN a"
+        })),
+        "create durable node",
+    );
+    assert_eq!(create_res.status(), 200);
+    let flush_res = ok(
+        ureq::post(&format!("{base}/api/flush")).call(),
+        "flush buffered WAL",
+    );
+    assert_eq!(flush_res.status(), 200);
+
+    server.shutdown();
+
+    // Confirm WAL file is non-empty and recovers the node cleanly
+    let meta = ok(fs::metadata(&wal_path), "stat WAL file");
+    assert!(meta.len() > 12, "expected WAL records on disk");
+    let reopened = ok(
+        InMemoryGraphStore::open(StorageConfig::persistent(&wal_path, SyncMode::Fsync)),
+        "reopen WAL store",
+    );
+    assert_eq!(graph_core::GraphStore::node_count(&reopened), 1);
+}
+
+#[test]
+fn executes_all_studio_ui_advanced_cypher_presets_end_to_end() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    // Seed demo graph first
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+
+    let presets = [
+        ("Full Graph", "MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 80"),
+        (
+            "2-Hop Network",
+            "MATCH (p:Person {name: 'Ada Lovelace'})-[:KNOWS*1..2]->(friend:Person) RETURN p, friend",
+        ),
+        (
+            "Shortest Path",
+            "MATCH p = shortestPath((a:Person {name: 'Ada Lovelace'})-[:KNOWS*1..6]-(b:Person {name: 'Christopher Nolan'})) RETURN p",
+        ),
+        (
+            "OPTIONAL MATCH",
+            "MATCH (p:Person) OPTIONAL MATCH (p)-[r:DIRECTED]->(m:Movie) RETURN p.name AS person, m.title AS directed_movie ORDER BY person",
+        ),
+        (
+            "WITH + Aggregation",
+            "MATCH (p:Person)-[:BASED_IN]->(c:City) WITH c.name AS city, COUNT(p) AS people, AVG(p.score) AS avg_score WHERE people >= 1 RETURN city, people, avg_score ORDER BY people DESC",
+        ),
+        (
+            "UNWIND + CASE",
+            "UNWIND ['Rust', 'Linux Kernel', 'Cypher'] AS tech MATCH (t:Technology {name: tech}) RETURN t.name AS tech, t.year AS year, CASE WHEN t.year >= 2010 THEN 'Modern' ELSE 'Classic' END AS era",
+        ),
+        (
+            "MERGE Upsert",
+            "MERGE (t:Technology {name: 'WebGPU'}) ON CREATE SET t.year = 2024, t.paradigm = 'GPU Compute' ON MATCH SET t.updated = true RETURN t",
+        ),
+        (
+            "COLLECT + Map Graph Extraction",
+            "MATCH (p:Person {name: 'Ada Lovelace'})-[:KNOWS]->(f:Person) RETURN {root: p, friends: COLLECT(f)} AS net",
+        ),
+    ];
+
+    for (name, cypher) in presets {
+        let resp = ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({ "cypher": cypher })),
+            name,
+        );
+        assert_eq!(resp.status(), 200, "preset {name} failed HTTP status");
+        let body = read_json_response(resp, name);
+        assert_eq!(body["ok"], true, "preset {name} ok=false: {body}");
+        assert!(
+            !body["rows"].as_array().map(Vec::is_empty).unwrap_or(true),
+            "preset {name} returned 0 rows"
+        );
+        if name == "Shortest Path" {
+            assert_eq!(body["rows"][0][0]["kind"], "path");
+            assert!(
+                body["graph"]["nodes"].as_array().map(Vec::len).unwrap_or(0) >= 2,
+                "Shortest Path should extract path nodes into graph payload"
+            );
+            assert!(
+                body["graph"]["edges"].as_array().map(Vec::len).unwrap_or(0) >= 1,
+                "Shortest Path should extract path edges into graph payload"
+            );
+        }
+        if name == "COLLECT + Map Graph Extraction" {
+            assert!(
+                body["graph"]["nodes"].as_array().map(Vec::len).unwrap_or(0) >= 2,
+                "Map/List collector should recursively extract nested nodes"
+            );
+        }
+    }
+
+    // Verify EXPLAIN prefix in /api/query does NOT mutate the store
+    let before = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "overview before EXPLAIN CREATE",
+        ),
+        "parse overview",
+    );
+    let explain_create = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "EXPLAIN CREATE (ghost:Ghost {name: 'NeverCreated'})"
+            })),
+            "EXPLAIN CREATE via /api/query",
+        ),
+        "parse EXPLAIN CREATE",
+    );
+    assert_eq!(explain_create["ok"], true);
+    assert_eq!(explain_create["columns"], json!(["plan"]));
+    let after = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "overview after EXPLAIN CREATE",
+        ),
+        "parse overview after",
+    );
+    assert_eq!(before["node_count"], after["node_count"]);
+
+    server.shutdown();
+}

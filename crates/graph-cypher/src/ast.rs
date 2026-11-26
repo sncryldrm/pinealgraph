@@ -3,11 +3,25 @@
 use graph_core::{Direction, PropertyValue};
 use serde::{Deserialize, Serialize};
 
-/// A parsed Cypher query consisting of one or more sequential clauses.
+/// A parsed Cypher query consisting of one or more sequential clauses,
+/// optionally prefixed with `EXPLAIN` and/or chained with `UNION [ALL]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Query {
-    /// Ordered list of clauses making up the query.
+    /// Whether the query was prefixed with `EXPLAIN`.
+    pub explain: bool,
+    /// Ordered list of clauses making up the query (or first `UNION` branch).
     pub clauses: Vec<Clause>,
+    /// Optional chained `UNION` or `UNION ALL` branch.
+    pub union: Option<Box<UnionBranch>>,
+}
+
+/// A chained `UNION` or `UNION ALL` branch attached to a [`Query`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnionBranch {
+    /// `true` for `UNION ALL` (keeps duplicates), `false` for `UNION` (deduplicates).
+    pub all: bool,
+    /// Subsequent query branch (which may itself chain further `UNION` branches).
+    pub query: Query,
 }
 
 /// Top-level Cypher clause supported by the parser.
@@ -15,15 +29,37 @@ pub struct Query {
 pub enum Clause {
     /// `CREATE <pattern>, ...`
     Create(Vec<Pattern>),
-    /// `MATCH <pattern>, ... [WHERE <expr>]`
+    /// `[OPTIONAL] MATCH <pattern>, ... [WHERE <expr>]`
     Match {
+        /// `true` for `OPTIONAL MATCH`, `false` for mandatory `MATCH`.
+        optional: bool,
         /// One or more comma-separated graph patterns.
         patterns: Vec<Pattern>,
         /// Optional `WHERE` filter predicate attached to this `MATCH`.
         where_clause: Option<Expr>,
     },
+    /// `WITH [DISTINCT] <items> [ORDER BY ...] [SKIP <expr>] [LIMIT <expr>] [WHERE <expr>]`
+    With(WithClause),
+    /// `UNWIND <expr> AS <alias>`
+    Unwind {
+        /// List expression to expand into rows.
+        expr: Expr,
+        /// Variable name bound to each unwound list element.
+        alias: String,
+    },
+    /// `MERGE <pattern> [ON CREATE SET ...] [ON MATCH SET ...]`
+    Merge {
+        /// Graph pattern to match or create.
+        pattern: Pattern,
+        /// Updates applied when the pattern is newly created.
+        on_create: Vec<SetItem>,
+        /// Updates applied when the pattern matched existing graph elements.
+        on_match: Vec<SetItem>,
+    },
     /// `SET <item>, ...`
     Set(Vec<SetItem>),
+    /// `REMOVE <item>, ...`
+    Remove(Vec<RemoveItem>),
     /// `[DETACH] DELETE <expr>, ...`
     Delete {
         /// `true` for `DETACH DELETE`, `false` for plain `DELETE`.
@@ -31,15 +67,36 @@ pub enum Clause {
         /// Expressions identifying nodes or edges to delete.
         exprs: Vec<Expr>,
     },
-    /// `RETURN [DISTINCT] <items> [ORDER BY ...] [SKIP n] [LIMIT n]`
+    /// `RETURN [DISTINCT] <items> [ORDER BY ...] [SKIP <expr>] [LIMIT <expr>]`
     Return(ReturnClause),
+    /// `CREATE INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.prop)`
+    CreateIndex {
+        /// Node label being indexed.
+        label: String,
+        /// Property key being indexed.
+        property: String,
+        /// Whether `IF NOT EXISTS` was supplied.
+        if_not_exists: bool,
+    },
+    /// `DROP INDEX [name] [IF EXISTS] FOR (n:Label) ON (n.prop)`
+    DropIndex {
+        /// Node label whose index is being dropped.
+        label: String,
+        /// Property key whose index is being dropped.
+        property: String,
+        /// Whether `IF EXISTS` was supplied.
+        if_exists: bool,
+    },
 }
 
-/// A graph path pattern with an optional path variable, a starting node, and zero or more hops.
+/// A graph path pattern with an optional path variable, optional `shortestPath(...)` modifier,
+/// a starting node, and zero or more hops.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pattern {
     /// Optional path variable binding (e.g. `p` in `p = (a)-[:KNOWS*1..3]->(b)`).
     pub path_var: Option<String>,
+    /// `true` when wrapped in `shortestPath(...)`.
+    pub shortest_path: bool,
     /// Starting node pattern.
     pub start: NodePattern,
     /// Sequence of `(relationship, next_node)` hops extending from `start`.
@@ -53,7 +110,7 @@ pub struct NodePattern {
     pub variable: Option<String>,
     /// Zero or more labels required on (or attached to) the node.
     pub labels: Vec<String>,
-    /// Inline property predicates (for `MATCH`) or initial properties (for `CREATE`).
+    /// Inline property predicates (for `MATCH`/`MERGE`) or initial properties (for `CREATE`).
     pub properties: Vec<(String, Expr)>,
 }
 
@@ -81,7 +138,7 @@ pub struct LengthRange {
     pub max: Option<usize>,
 }
 
-/// A single update inside a `SET` clause.
+/// A single update inside a `SET` clause (or `ON CREATE SET` / `ON MATCH SET`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SetItem {
     /// `var.prop = expr`
@@ -100,6 +157,56 @@ pub enum SetItem {
         /// Label to add to the node.
         label: String,
     },
+    /// `var += expr` (merges map properties onto the target entity).
+    MergeProperties {
+        /// Target entity variable name.
+        variable: String,
+        /// Map expression whose entries are merged onto the entity.
+        value: Expr,
+    },
+    /// `var = expr` (replaces all properties on the target entity).
+    ReplaceProperties {
+        /// Target entity variable name.
+        variable: String,
+        /// Map expression replacing the entity's properties.
+        value: Expr,
+    },
+}
+
+/// A single removal operation inside a `REMOVE` clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RemoveItem {
+    /// `REMOVE var.prop`
+    Property {
+        /// Target entity variable name.
+        variable: String,
+        /// Property key to remove.
+        property: String,
+    },
+    /// `REMOVE var:Label`
+    Label {
+        /// Target node variable name.
+        variable: String,
+        /// Label to remove from the node.
+        label: String,
+    },
+}
+
+/// Pipeline projection, deduplication, ordering, pagination, and post-filter specification for `WITH`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WithClause {
+    /// Whether `DISTINCT` deduplication was requested.
+    pub distinct: bool,
+    /// One or more projected expressions (including `*` as [`Expr::Wildcard`]).
+    pub items: Vec<ReturnItem>,
+    /// Optional `ORDER BY` sort keys.
+    pub order_by: Vec<OrderByItem>,
+    /// Optional `SKIP` row offset expression.
+    pub skip: Option<Expr>,
+    /// Optional `LIMIT` row count expression.
+    pub limit: Option<Expr>,
+    /// Optional `WHERE` predicate applied after projection/aggregation.
+    pub where_clause: Option<Expr>,
 }
 
 /// Projection, deduplication, ordering, and pagination specification for `RETURN`.
@@ -107,20 +214,20 @@ pub enum SetItem {
 pub struct ReturnClause {
     /// Whether `DISTINCT` deduplication was requested.
     pub distinct: bool,
-    /// One or more projected expressions.
+    /// One or more projected expressions (including `*` as [`Expr::Wildcard`]).
     pub items: Vec<ReturnItem>,
     /// Optional `ORDER BY` sort keys.
     pub order_by: Vec<OrderByItem>,
-    /// Optional `SKIP` row offset.
-    pub skip: Option<usize>,
-    /// Optional `LIMIT` row count.
-    pub limit: Option<usize>,
+    /// Optional `SKIP` row offset expression.
+    pub skip: Option<Expr>,
+    /// Optional `LIMIT` row count expression.
+    pub limit: Option<Expr>,
 }
 
-/// A single projected column inside `RETURN`.
+/// A single projected column inside `RETURN` or `WITH`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReturnItem {
-    /// Projected expression.
+    /// Projected expression (or [`Expr::Wildcard`] for `*`).
     pub expr: Expr,
     /// Optional explicit output column name (`AS alias`).
     pub alias: Option<String>,
@@ -138,9 +245,9 @@ pub struct OrderByItem {
 /// Sort order for an `ORDER BY` item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SortDirection {
-    /// Ascending order (`ASC` or omitted).
+    /// Ascending order (`ASC`, `ASCENDING`, or omitted).
     Asc,
-    /// Descending order (`DESC`).
+    /// Descending order (`DESC` or `DESCENDING`).
     Desc,
 }
 
@@ -174,6 +281,8 @@ pub enum BinaryOp {
     Gt,
     /// Greater than or equal `>=`.
     GtEq,
+    /// Regular expression match `=~`.
+    RegexMatch,
     /// List membership `IN`.
     In,
     /// Substring containment `CONTAINS`.
@@ -182,7 +291,7 @@ pub enum BinaryOp {
     StartsWith,
     /// Suffix match `ENDS WITH`.
     EndsWith,
-    /// Addition or string concatenation `+`.
+    /// Addition or string/list concatenation `+`.
     Add,
     /// Subtraction `-`.
     Sub,
@@ -194,6 +303,19 @@ pub enum BinaryOp {
     Mod,
 }
 
+/// Quantifier kind for a Cypher list predicate expression (`ALL`, `ANY`, `NONE`, `SINGLE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ListPredicateKind {
+    /// `ALL(x IN list WHERE predicate)`
+    All,
+    /// `ANY(x IN list WHERE predicate)`
+    Any,
+    /// `NONE(x IN list WHERE predicate)`
+    None,
+    /// `SINGLE(x IN list WHERE predicate)`
+    Single,
+}
+
 /// Cypher expression AST node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
@@ -201,15 +323,19 @@ pub enum Expr {
     Literal(PropertyValue),
     /// Bound variable reference.
     Variable(String),
+    /// Projection wildcard `*` (valid inside `RETURN *` and `WITH *`).
+    Wildcard,
     /// Property access (`expr.key`).
     Property {
-        /// Target entity expression.
+        /// Target entity or map expression.
         expr: Box<Expr>,
         /// Property key name.
         key: String,
     },
     /// List literal (`[e1, e2, ...]`).
     List(Vec<Expr>),
+    /// First-class map literal (`{k1: e1, k2: e2, ...}`).
+    Map(Vec<(String, Expr)>),
     /// Unary operation (`NOT expr`, `-expr`).
     Unary {
         /// Unary operator.
@@ -240,6 +366,57 @@ pub enum Expr {
         /// Label to test.
         label: String,
     },
+    /// List or map element subscript (`expr[index]`).
+    Index {
+        /// Target list or map expression.
+        expr: Box<Expr>,
+        /// Index or key expression.
+        index: Box<Expr>,
+    },
+    /// List slice (`expr[start..end]`, `expr[..end]`, `expr[start..]`, `expr[..]`).
+    Slice {
+        /// Target list expression.
+        expr: Box<Expr>,
+        /// Optional inclusive start index expression.
+        start: Option<Box<Expr>>,
+        /// Optional exclusive end index expression.
+        end: Option<Box<Expr>>,
+    },
+    /// Conditional `CASE [operand] WHEN ... THEN ... [ELSE ...] END` expression.
+    Case {
+        /// Optional simple-CASE test operand (`None` for searched `CASE WHEN ...`).
+        operand: Option<Box<Expr>>,
+        /// One or more `(when_expr, then_expr)` branches.
+        when_clauses: Vec<(Expr, Expr)>,
+        /// Optional `ELSE` fallback expression.
+        else_expr: Option<Box<Expr>>,
+    },
+    /// List comprehension (`[x IN list [WHERE filter] [| map]]`).
+    ListComprehension {
+        /// Loop variable bound to each element of `list`.
+        variable: String,
+        /// Source list expression.
+        list: Box<Expr>,
+        /// Optional `WHERE` filter predicate.
+        filter: Option<Box<Expr>>,
+        /// Optional `|` projection expression.
+        map: Option<Box<Expr>>,
+    },
+    /// Quantified list predicate (`ALL`/`ANY`/`NONE`/`SINGLE(x IN list WHERE predicate)`).
+    ListPredicate {
+        /// Quantifier kind.
+        kind: ListPredicateKind,
+        /// Loop variable bound to each element of `list`.
+        variable: String,
+        /// Source list expression.
+        list: Box<Expr>,
+        /// Boolean predicate evaluated per element.
+        predicate: Box<Expr>,
+    },
+    /// Pattern existence predicate (`EXISTS((a)-[:KNOWS]->(b))`).
+    ExistsPattern(Box<Pattern>),
+    /// Expression existence predicate (`EXISTS(n.prop)`).
+    ExistsExpr(Box<Expr>),
     /// Function or aggregation invocation (`name([DISTINCT] arg1, ...)`).
     FunctionCall {
         /// Function name as written in the query.

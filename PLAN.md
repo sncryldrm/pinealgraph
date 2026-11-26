@@ -63,3 +63,34 @@ Faz 1 dalları birleştirilip `cargo test --workspace` geçtikten sonra yürüt�
 - [x] İlk benchmark baseline alınmış ve `benchmarks/BENCHMARK_LOG.md` doldurulmuş
 - [x] `.agent/skills/` dosyaları gerçek kod yolları ve öğrenilen kurallarla güncellenmiş
 - [x] `PLAN.md` üzerindeki tüm maddeler `[x]` olarak işaretlenmiş
+
+---
+
+## Faz 3: Performans İyileştirmeleri, Kapsamlı Cypher Genişletmesi & Graph Studio Web UI
+- [x] **Wave 0 (Koordinatör Bariyeri)**:
+  - `GraphStore` trait'ine indeks/meta veri kancaları (`create_property_index`, `drop_property_index`, `list_labels`, `list_rel_types`, `list_property_indexes`) ve `graph-storage` implementasyonu
+  - `crates/graph-studio` crate iskeleti + workspace bağımlılıkları (`regex`, `tiny_http`) ve `Cargo.lock` kilitleme
+- [x] **@cypher-ext (`crates/graph-cypher`) — Tam Cypher Anahtar Sözcük Genişletmesi**:
+  - Yeni yan tümceler: `OPTIONAL MATCH`, `WITH` (`DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`, `WHERE`), `UNWIND ... AS ...`, `MERGE` (`ON CREATE SET` / `ON MATCH SET`), `REMOVE` (`n.prop`, `n:Label`), `UNION` / `UNION ALL`, `EXPLAIN`, `CREATE INDEX` / `DROP INDEX`, `SET +=` / `SET =`
+  - Yeni ifadeler: `CASE [expr] WHEN ... THEN ... [ELSE ...] END`, `=~` regex, map literalleri `{k: v}`, liste indeksleme `l[i]` & dilimleme `l[a..b]`, liste comprehension `[x IN l WHERE ... | ...]`, `ALL`/`ANY`/`NONE`/`SINGLE`, `EXISTS(...)`, `shortestPath(...)`, `COUNT(DISTINCT)`/`COLLECT(DISTINCT)`/`SUM`/`AVG`/`MIN`/`MAX`
+  - Her anahtar sözcük ve kenar durum için kapsamlı lexer/parser testleri
+- [x] **@perf-engine (`crates/graph-engine`) — Performans Optimizasyonları & Tam Yürütücü**:
+  - `LIMIT` erken-durdurma (`early-stop`) pushdown optimizasyonu (`Expand`, `VarLengthExpand`, `Filter` + taramalar) ve sıcak döngü tahsis iyileştirmeleri
+  - Tüm yeni Cypher yan tümceleri, ifadeleri, agregasyonları (`SUM`/`AVG`/`MIN`/`MAX`/`COLLECT`/`COUNT(DISTINCT)`) ve skaler/metin/matematik/liste/yol fonksiyonlarının tam implementasyonu
+  - Kapsamlı birim + entegrasyon test paketi (tüm anahtar sözcükler + `LIMIT` pushdown doğrulaması)
+- [x] **@studio (`crates/graph-studio`) — Graph Studio Web UI**:
+  - Sıfır kilitli gömülü HTTP sunucu (`tiny_http`, tek-sahipli `&mut InMemoryGraphStore`), REST JSON API (`/api/query`, `/api/explain`, `/api/overview`, `/api/indexes`, `/api/seed`, `/api/flush`, `/api/benchmarks`)
+  - Tek ikili içine gömülü interaktif Web UI: force-directed graf tuvali, Cypher editörü & hazır sorgu galerisi, Tablo / `EXPLAIN` / JSON / Canlı Neo4j Benchmark sekmeleri, etiket/ilişki/indeks yan paneli, koyu/açık tema
+  - Kapsamlı HTTP API entegrasyon testleri
+
+## Faz 4: Canlı Neo4j Kıyaslaması, Görsel UI Doğrulama, Skill Güncelleme & Denetim
+- [x] **@bench-opt (`crates/graph-bench`, `benchmarks/`)**:
+  - Yeni Cypher senaryoları (`OPTIONAL MATCH`, `WITH`+aggregation, `UNWIND`, `MERGE`, `shortestPath`, `LIMIT` pushdown) ekleme
+  - Canlı Neo4j 5 CE üzerinde optimizasyon sonrası tam karşılaştırmalı koşu, `% delta` & `%5` regresyon kapısı doğrulaması, `benchmarks/BENCHMARK_LOG.md` güncellemesi
+- [x] **Görsel Tarayıcı Doğrulaması**:
+  - `graph-studio` sunucusunu demo veriyle başlatıp gerçek tarayıcıda graf çizimi, Cypher sorguları, `EXPLAIN`, indeks oluşturma, tema geçişi ve Benchmark grafiği doğrulaması + ekran görüntüleri
+- [x] **Skill & Dokümantasyon Güncellemesi**:
+  - `.agent/skills/graph-studio-ui/SKILL.md` (yeni skill) + mevcut skill'ler + `docs/ARCHITECTURE.md` güncellemesi
+- [x] **@verifier (Bağımsız Son Denetim)**:
+  - `cargo test --workspace` ve `cargo clippy --workspace --all-targets -- -D warnings` sıfır hata/uyarı (112 passed, 0 failed, 0 ignored)
+  - Sıfır yasaklı desen (`unwrap`/`expect`/`unsafe`/`Rc`/`RefCell`/`Arc<RwLock>`/`Arc<Mutex>`) ve tüm yeni özellik/skill/benchmark kapısı onayı

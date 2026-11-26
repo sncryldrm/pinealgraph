@@ -83,8 +83,12 @@ pub enum TokenKind {
     By,
     /// `ASC`
     Asc,
+    /// `ASCENDING`
+    Ascending,
     /// `DESC`
     Desc,
+    /// `DESCENDING`
+    Descending,
     /// `SKIP`
     Skip,
     /// `LIMIT`
@@ -99,6 +103,50 @@ pub enum TokenKind {
     Ends,
     /// `WITH`
     With,
+    /// `OPTIONAL`
+    Optional,
+    /// `UNWIND`
+    Unwind,
+    /// `MERGE`
+    Merge,
+    /// `ON`
+    On,
+    /// `REMOVE`
+    Remove,
+    /// `UNION`
+    Union,
+    /// `ALL`
+    All,
+    /// `EXPLAIN`
+    Explain,
+    /// `CASE`
+    Case,
+    /// `WHEN`
+    When,
+    /// `THEN`
+    Then,
+    /// `ELSE`
+    Else,
+    /// `END`
+    End,
+    /// `EXISTS`
+    Exists,
+    /// `ANY`
+    Any,
+    /// `NONE`
+    None,
+    /// `SINGLE`
+    Single,
+    /// `INDEX`
+    Index,
+    /// `DROP`
+    Drop,
+    /// `FOR`
+    For,
+    /// `IF`
+    If,
+    /// `SHORTESTPATH`
+    ShortestPath,
 
     // --- Identifiers & literals ---
     /// Unquoted or backtick-escaped identifier.
@@ -145,6 +193,8 @@ pub enum TokenKind {
     Star,
     /// `=`
     Eq,
+    /// `=~`
+    RegexMatch,
     /// `<>` or `!=`
     NotEq,
     /// `<`
@@ -157,6 +207,8 @@ pub enum TokenKind {
     GtEq,
     /// `+`
     Plus,
+    /// `+=`
+    PlusEq,
     /// `/`
     Slash,
     /// `%`
@@ -192,7 +244,9 @@ impl TokenKind {
                 | Self::Order
                 | Self::By
                 | Self::Asc
+                | Self::Ascending
                 | Self::Desc
+                | Self::Descending
                 | Self::Skip
                 | Self::Limit
                 | Self::In
@@ -200,6 +254,28 @@ impl TokenKind {
                 | Self::Starts
                 | Self::Ends
                 | Self::With
+                | Self::Optional
+                | Self::Unwind
+                | Self::Merge
+                | Self::On
+                | Self::Remove
+                | Self::Union
+                | Self::All
+                | Self::Explain
+                | Self::Case
+                | Self::When
+                | Self::Then
+                | Self::Else
+                | Self::End
+                | Self::Exists
+                | Self::Any
+                | Self::None
+                | Self::Single
+                | Self::Index
+                | Self::Drop
+                | Self::For
+                | Self::If
+                | Self::ShortestPath
         )
     }
 }
@@ -227,7 +303,9 @@ impl fmt::Display for TokenKind {
             Self::Order => write!(f, "ORDER"),
             Self::By => write!(f, "BY"),
             Self::Asc => write!(f, "ASC"),
+            Self::Ascending => write!(f, "ASCENDING"),
             Self::Desc => write!(f, "DESC"),
+            Self::Descending => write!(f, "DESCENDING"),
             Self::Skip => write!(f, "SKIP"),
             Self::Limit => write!(f, "LIMIT"),
             Self::In => write!(f, "IN"),
@@ -235,6 +313,28 @@ impl fmt::Display for TokenKind {
             Self::Starts => write!(f, "STARTS"),
             Self::Ends => write!(f, "ENDS"),
             Self::With => write!(f, "WITH"),
+            Self::Optional => write!(f, "OPTIONAL"),
+            Self::Unwind => write!(f, "UNWIND"),
+            Self::Merge => write!(f, "MERGE"),
+            Self::On => write!(f, "ON"),
+            Self::Remove => write!(f, "REMOVE"),
+            Self::Union => write!(f, "UNION"),
+            Self::All => write!(f, "ALL"),
+            Self::Explain => write!(f, "EXPLAIN"),
+            Self::Case => write!(f, "CASE"),
+            Self::When => write!(f, "WHEN"),
+            Self::Then => write!(f, "THEN"),
+            Self::Else => write!(f, "ELSE"),
+            Self::End => write!(f, "END"),
+            Self::Exists => write!(f, "EXISTS"),
+            Self::Any => write!(f, "ANY"),
+            Self::None => write!(f, "NONE"),
+            Self::Single => write!(f, "SINGLE"),
+            Self::Index => write!(f, "INDEX"),
+            Self::Drop => write!(f, "DROP"),
+            Self::For => write!(f, "FOR"),
+            Self::If => write!(f, "IF"),
+            Self::ShortestPath => write!(f, "SHORTESTPATH"),
             Self::Ident(name) => write!(f, "identifier '{name}'"),
             Self::Int(v) => write!(f, "integer '{v}'"),
             Self::Float(v) => write!(f, "float '{v}'"),
@@ -256,12 +356,14 @@ impl fmt::Display for TokenKind {
             Self::DotDot => write!(f, "'..'"),
             Self::Star => write!(f, "'*'"),
             Self::Eq => write!(f, "'='"),
+            Self::RegexMatch => write!(f, "'=~'"),
             Self::NotEq => write!(f, "'<>'"),
             Self::Lt => write!(f, "'<'"),
             Self::LtEq => write!(f, "'<='"),
             Self::Gt => write!(f, "'>'"),
             Self::GtEq => write!(f, "'>='"),
             Self::Plus => write!(f, "'+'"),
+            Self::PlusEq => write!(f, "'+='"),
             Self::Slash => write!(f, "'/'"),
             Self::Percent => write!(f, "'%'"),
             Self::Eof => write!(f, "end of input"),
@@ -367,11 +469,21 @@ impl<'a> Lexer<'a> {
                 }
                 '=' => {
                     self.advance();
-                    TokenKind::Eq
+                    if self.peek_char() == Some('~') {
+                        self.advance();
+                        TokenKind::RegexMatch
+                    } else {
+                        TokenKind::Eq
+                    }
                 }
                 '+' => {
                     self.advance();
-                    TokenKind::Plus
+                    if self.peek_char() == Some('=') {
+                        self.advance();
+                        TokenKind::PlusEq
+                    } else {
+                        TokenKind::Plus
+                    }
                 }
                 '/' => {
                     self.advance();
@@ -778,8 +890,12 @@ fn match_keyword(text: &str) -> Option<TokenKind> {
         Some(TokenKind::By)
     } else if text.eq_ignore_ascii_case("ASC") {
         Some(TokenKind::Asc)
+    } else if text.eq_ignore_ascii_case("ASCENDING") {
+        Some(TokenKind::Ascending)
     } else if text.eq_ignore_ascii_case("DESC") {
         Some(TokenKind::Desc)
+    } else if text.eq_ignore_ascii_case("DESCENDING") {
+        Some(TokenKind::Descending)
     } else if text.eq_ignore_ascii_case("SKIP") {
         Some(TokenKind::Skip)
     } else if text.eq_ignore_ascii_case("LIMIT") {
@@ -794,6 +910,50 @@ fn match_keyword(text: &str) -> Option<TokenKind> {
         Some(TokenKind::Ends)
     } else if text.eq_ignore_ascii_case("WITH") {
         Some(TokenKind::With)
+    } else if text.eq_ignore_ascii_case("OPTIONAL") {
+        Some(TokenKind::Optional)
+    } else if text.eq_ignore_ascii_case("UNWIND") {
+        Some(TokenKind::Unwind)
+    } else if text.eq_ignore_ascii_case("MERGE") {
+        Some(TokenKind::Merge)
+    } else if text.eq_ignore_ascii_case("ON") {
+        Some(TokenKind::On)
+    } else if text.eq_ignore_ascii_case("REMOVE") {
+        Some(TokenKind::Remove)
+    } else if text.eq_ignore_ascii_case("UNION") {
+        Some(TokenKind::Union)
+    } else if text.eq_ignore_ascii_case("ALL") {
+        Some(TokenKind::All)
+    } else if text.eq_ignore_ascii_case("EXPLAIN") {
+        Some(TokenKind::Explain)
+    } else if text.eq_ignore_ascii_case("CASE") {
+        Some(TokenKind::Case)
+    } else if text.eq_ignore_ascii_case("WHEN") {
+        Some(TokenKind::When)
+    } else if text.eq_ignore_ascii_case("THEN") {
+        Some(TokenKind::Then)
+    } else if text.eq_ignore_ascii_case("ELSE") {
+        Some(TokenKind::Else)
+    } else if text.eq_ignore_ascii_case("END") {
+        Some(TokenKind::End)
+    } else if text.eq_ignore_ascii_case("EXISTS") {
+        Some(TokenKind::Exists)
+    } else if text.eq_ignore_ascii_case("ANY") {
+        Some(TokenKind::Any)
+    } else if text.eq_ignore_ascii_case("NONE") {
+        Some(TokenKind::None)
+    } else if text.eq_ignore_ascii_case("SINGLE") {
+        Some(TokenKind::Single)
+    } else if text.eq_ignore_ascii_case("INDEX") {
+        Some(TokenKind::Index)
+    } else if text.eq_ignore_ascii_case("DROP") {
+        Some(TokenKind::Drop)
+    } else if text.eq_ignore_ascii_case("FOR") {
+        Some(TokenKind::For)
+    } else if text.eq_ignore_ascii_case("IF") {
+        Some(TokenKind::If)
+    } else if text.eq_ignore_ascii_case("SHORTESTPATH") {
+        Some(TokenKind::ShortestPath)
     } else {
         None
     }
@@ -825,47 +985,77 @@ mod tests {
     #[test]
     fn lexes_all_keywords_case_insensitively() {
         let input = "create MaTcH where RETURN set DELETE detach and OR xOr not IS null True false \
-                     as DISTINCT order by asc DESC skip limit in CONTAINS starts ends with";
-        let kinds: Vec<TokenKind> = lex_ok(input).into_iter().map(|t| t.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                TokenKind::Create,
-                TokenKind::Match,
-                TokenKind::Where,
-                TokenKind::Return,
-                TokenKind::Set,
-                TokenKind::Delete,
-                TokenKind::Detach,
-                TokenKind::And,
-                TokenKind::Or,
-                TokenKind::Xor,
-                TokenKind::Not,
-                TokenKind::Is,
-                TokenKind::Null,
-                TokenKind::True,
-                TokenKind::False,
-                TokenKind::As,
-                TokenKind::Distinct,
-                TokenKind::Order,
-                TokenKind::By,
-                TokenKind::Asc,
-                TokenKind::Desc,
-                TokenKind::Skip,
-                TokenKind::Limit,
-                TokenKind::In,
-                TokenKind::Contains,
-                TokenKind::Starts,
-                TokenKind::Ends,
-                TokenKind::With,
-                TokenKind::Eof,
-            ]
-        );
+                     as DISTINCT order by asc ASCENDING DESC descending skip limit in CONTAINS \
+                     starts ends with optional UNWIND merge ON remove UNION all EXPLAIN case WHEN \
+                     then ELSE end EXISTS any NONE single INDEX drop FOR if shortestPath";
+        let tokens = lex_ok(input);
+        let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        let expected = vec![
+            TokenKind::Create,
+            TokenKind::Match,
+            TokenKind::Where,
+            TokenKind::Return,
+            TokenKind::Set,
+            TokenKind::Delete,
+            TokenKind::Detach,
+            TokenKind::And,
+            TokenKind::Or,
+            TokenKind::Xor,
+            TokenKind::Not,
+            TokenKind::Is,
+            TokenKind::Null,
+            TokenKind::True,
+            TokenKind::False,
+            TokenKind::As,
+            TokenKind::Distinct,
+            TokenKind::Order,
+            TokenKind::By,
+            TokenKind::Asc,
+            TokenKind::Ascending,
+            TokenKind::Desc,
+            TokenKind::Descending,
+            TokenKind::Skip,
+            TokenKind::Limit,
+            TokenKind::In,
+            TokenKind::Contains,
+            TokenKind::Starts,
+            TokenKind::Ends,
+            TokenKind::With,
+            TokenKind::Optional,
+            TokenKind::Unwind,
+            TokenKind::Merge,
+            TokenKind::On,
+            TokenKind::Remove,
+            TokenKind::Union,
+            TokenKind::All,
+            TokenKind::Explain,
+            TokenKind::Case,
+            TokenKind::When,
+            TokenKind::Then,
+            TokenKind::Else,
+            TokenKind::End,
+            TokenKind::Exists,
+            TokenKind::Any,
+            TokenKind::None,
+            TokenKind::Single,
+            TokenKind::Index,
+            TokenKind::Drop,
+            TokenKind::For,
+            TokenKind::If,
+            TokenKind::ShortestPath,
+            TokenKind::Eof,
+        ];
+        assert_eq!(kinds, expected);
+        for kind in &kinds[..kinds.len() - 1] {
+            assert!(kind.is_keyword(), "expected {kind} to report is_keyword()");
+            assert!(!kind.to_string().is_empty());
+        }
+        assert!(!TokenKind::Eof.is_keyword());
     }
 
     #[test]
     fn lexes_operators_delimiters_and_ranges() {
-        let input = "-> <- - ( ) [ ] { } : | , ; . .. * = <> != < <= > >= + / % 1..3";
+        let input = "-> <- - ( ) [ ] { } : | , ; . .. * = =~ <> != < <= > >= + += / % 1..3 xs[1..3] xs[..2] xs[1..]";
         let kinds: Vec<TokenKind> = lex_ok(input).into_iter().map(|t| t.kind).collect();
         assert_eq!(
             kinds,
@@ -887,6 +1077,7 @@ mod tests {
                 TokenKind::DotDot,
                 TokenKind::Star,
                 TokenKind::Eq,
+                TokenKind::RegexMatch,
                 TokenKind::NotEq,
                 TokenKind::NotEq,
                 TokenKind::Lt,
@@ -894,11 +1085,28 @@ mod tests {
                 TokenKind::Gt,
                 TokenKind::GtEq,
                 TokenKind::Plus,
+                TokenKind::PlusEq,
                 TokenKind::Slash,
                 TokenKind::Percent,
                 TokenKind::Int(1),
                 TokenKind::DotDot,
                 TokenKind::Int(3),
+                TokenKind::Ident("xs".to_owned()),
+                TokenKind::LBracket,
+                TokenKind::Int(1),
+                TokenKind::DotDot,
+                TokenKind::Int(3),
+                TokenKind::RBracket,
+                TokenKind::Ident("xs".to_owned()),
+                TokenKind::LBracket,
+                TokenKind::DotDot,
+                TokenKind::Int(2),
+                TokenKind::RBracket,
+                TokenKind::Ident("xs".to_owned()),
+                TokenKind::LBracket,
+                TokenKind::Int(1),
+                TokenKind::DotDot,
+                TokenKind::RBracket,
                 TokenKind::Eof,
             ]
         );
@@ -1013,5 +1221,9 @@ mod tests {
         let (line, col, msg) = lex_err("MATCH (a) @");
         assert_eq!((line, col), (1, 11));
         assert!(msg.contains('@'));
+
+        let (line, col, msg) = lex_err("MATCH (a) WHERE a.x ~ 'foo'");
+        assert_eq!((line, col), (1, 21));
+        assert!(msg.contains('~'));
     }
 }

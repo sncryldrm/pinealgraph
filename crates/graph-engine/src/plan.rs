@@ -47,6 +47,8 @@ pub enum PlanBinaryOp {
     Gt,
     /// Greater than or equal (`>=`).
     Gte,
+    /// Regular expression match (`=~`).
+    RegexMatch,
     /// Addition or string/list concatenation (`+`).
     Add,
     /// Subtraction (`-`).
@@ -79,6 +81,7 @@ impl fmt::Display for PlanBinaryOp {
             Self::Lte => "<=",
             Self::Gt => ">",
             Self::Gte => ">=",
+            Self::RegexMatch => "=~",
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",
@@ -93,6 +96,41 @@ impl fmt::Display for PlanBinaryOp {
     }
 }
 
+/// Quantifier kind for list predicate expressions (`ALL`, `ANY`, `NONE`, `SINGLE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlanListPredicateKind {
+    /// `ALL(x IN list WHERE predicate)`
+    All,
+    /// `ANY(x IN list WHERE predicate)`
+    Any,
+    /// `NONE(x IN list WHERE predicate)`
+    None,
+    /// `SINGLE(x IN list WHERE predicate)`
+    Single,
+}
+
+impl fmt::Display for PlanListPredicateKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => write!(f, "ALL"),
+            Self::Any => write!(f, "ANY"),
+            Self::None => write!(f, "NONE"),
+            Self::Single => write!(f, "SINGLE"),
+        }
+    }
+}
+
+/// Returns `true` if `name` identifies a Cypher aggregate function (case-insensitive).
+#[inline]
+pub fn is_aggregate_function_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("count")
+        || name.eq_ignore_ascii_case("sum")
+        || name.eq_ignore_ascii_case("avg")
+        || name.eq_ignore_ascii_case("min")
+        || name.eq_ignore_ascii_case("max")
+        || name.eq_ignore_ascii_case("collect")
+}
+
 /// Engine-internal expression representation decoupled from parser AST details.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlanExpr {
@@ -100,15 +138,19 @@ pub enum PlanExpr {
     Literal(PropertyValue),
     /// Reference to a bound variable (node, edge, path, or projected/aggregated alias).
     Variable(String),
+    /// Projection wildcard `*` (expanded during planning of `RETURN *` and `WITH *`).
+    Wildcard,
     /// Property access (`expr.key`).
     Property {
-        /// Target expression expected to evaluate to a node or edge.
+        /// Target expression expected to evaluate to a node, edge, or map.
         expr: Box<PlanExpr>,
         /// Property key name.
         key: String,
     },
     /// List literal expression (`[e1, e2, ...]`).
     List(Vec<PlanExpr>),
+    /// First-class map literal expression (`{k1: e1, k2: e2, ...}`).
+    Map(Vec<(String, PlanExpr)>),
     /// Unary operation.
     Unary {
         /// Operator kind.
@@ -139,11 +181,62 @@ pub enum PlanExpr {
         /// Label name to check.
         label: String,
     },
-    /// Function invocation (`id(n)`, `labels(n)`, `type(r)`, `size(x)`, `toLower(s)`, `toUpper(s)`, `count(x)`).
+    /// List or map element subscript (`expr[index]`).
+    Index {
+        /// Target list, map, or entity expression.
+        expr: Box<PlanExpr>,
+        /// Integer index or string key expression.
+        index: Box<PlanExpr>,
+    },
+    /// List slice (`expr[start..end]`).
+    Slice {
+        /// Target list expression.
+        expr: Box<PlanExpr>,
+        /// Optional inclusive start index.
+        start: Option<Box<PlanExpr>>,
+        /// Optional exclusive end index.
+        end: Option<Box<PlanExpr>>,
+    },
+    /// Simple or searched `CASE` expression.
+    Case {
+        /// Optional simple-CASE test operand (`None` for searched `CASE`).
+        operand: Option<Box<PlanExpr>>,
+        /// Ordered `(when, then)` branches.
+        when_clauses: Vec<(PlanExpr, PlanExpr)>,
+        /// Optional `ELSE` fallback expression.
+        else_expr: Option<Box<PlanExpr>>,
+    },
+    /// List comprehension (`[x IN list [WHERE filter] [| map]]`).
+    ListComprehension {
+        /// Loop variable name.
+        variable: String,
+        /// Source list expression.
+        list: Box<PlanExpr>,
+        /// Optional filter predicate.
+        filter: Option<Box<PlanExpr>>,
+        /// Optional projection expression.
+        map: Option<Box<PlanExpr>>,
+    },
+    /// Quantified list predicate (`ALL`/`ANY`/`NONE`/`SINGLE(x IN list WHERE predicate)`).
+    ListPredicate {
+        /// Quantifier kind.
+        kind: PlanListPredicateKind,
+        /// Loop variable name.
+        variable: String,
+        /// Source list expression.
+        list: Box<PlanExpr>,
+        /// Element boolean predicate.
+        predicate: Box<PlanExpr>,
+    },
+    /// Pattern existence probe (`EXISTS((a)-[:R]->(b))`).
+    ExistsPattern(Box<PatternSpec>),
+    /// Expression non-null check (`EXISTS(n.prop)`).
+    ExistsExpr(Box<PlanExpr>),
+    /// Function or aggregate invocation (`name([DISTINCT] arg1, ...)`).
     FunctionCall {
         /// Function name (matched case-insensitively during planning/execution).
         name: String,
-        /// Whether `DISTINCT` modifier was specified (e.g., `count(DISTINCT x)`).
+        /// Whether `DISTINCT` modifier was specified.
         distinct: bool,
         /// Argument expressions.
         args: Vec<PlanExpr>,
@@ -153,7 +246,7 @@ pub enum PlanExpr {
 }
 
 impl PlanExpr {
-    /// Collects all variable names referenced anywhere within this expression.
+    /// Collects all outer variable names referenced anywhere within this expression.
     pub fn referenced_vars(&self) -> BTreeSet<String> {
         let mut vars = BTreeSet::new();
         self.collect_vars(&mut vars);
@@ -162,22 +255,89 @@ impl PlanExpr {
 
     fn collect_vars(&self, out: &mut BTreeSet<String>) {
         match self {
-            Self::Literal(_) | Self::CountStar => {}
+            Self::Literal(_) | Self::CountStar | Self::Wildcard => {}
             Self::Variable(name) => {
                 out.insert(name.clone());
             }
             Self::Property { expr, .. }
             | Self::Unary { expr, .. }
             | Self::IsNull { expr, .. }
-            | Self::HasLabel { expr, .. } => expr.collect_vars(out),
+            | Self::HasLabel { expr, .. }
+            | Self::ExistsExpr(expr) => expr.collect_vars(out),
             Self::List(items) => {
                 for item in items {
                     item.collect_vars(out);
                 }
             }
+            Self::Map(entries) => {
+                for (_, val) in entries {
+                    val.collect_vars(out);
+                }
+            }
             Self::Binary { left, right, .. } => {
                 left.collect_vars(out);
                 right.collect_vars(out);
+            }
+            Self::Index { expr, index } => {
+                expr.collect_vars(out);
+                index.collect_vars(out);
+            }
+            Self::Slice { expr, start, end } => {
+                expr.collect_vars(out);
+                if let Some(s) = start {
+                    s.collect_vars(out);
+                }
+                if let Some(e) = end {
+                    e.collect_vars(out);
+                }
+            }
+            Self::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    op.collect_vars(out);
+                }
+                for (w, t) in when_clauses {
+                    w.collect_vars(out);
+                    t.collect_vars(out);
+                }
+                if let Some(el) = else_expr {
+                    el.collect_vars(out);
+                }
+            }
+            Self::ListComprehension {
+                variable,
+                list,
+                filter,
+                map,
+            } => {
+                list.collect_vars(out);
+                let mut inner = BTreeSet::new();
+                if let Some(f) = filter {
+                    f.collect_vars(&mut inner);
+                }
+                if let Some(m) = map {
+                    m.collect_vars(&mut inner);
+                }
+                inner.remove(variable);
+                out.extend(inner);
+            }
+            Self::ListPredicate {
+                variable,
+                list,
+                predicate,
+                ..
+            } => {
+                list.collect_vars(out);
+                let mut inner = BTreeSet::new();
+                predicate.collect_vars(&mut inner);
+                inner.remove(variable);
+                out.extend(inner);
+            }
+            Self::ExistsPattern(pat) => {
+                collect_pattern_vars(pat, out);
             }
             Self::FunctionCall { args, .. } => {
                 for arg in args {
@@ -187,22 +347,99 @@ impl PlanExpr {
         }
     }
 
-    /// Returns `true` if this expression is or contains an aggregate function (`COUNT`).
+    /// Returns `true` if this expression is or contains any aggregate function.
     pub fn contains_aggregate(&self) -> bool {
         match self {
             Self::CountStar => true,
             Self::FunctionCall { name, args, .. } => {
-                name.eq_ignore_ascii_case("count") || args.iter().any(Self::contains_aggregate)
+                is_aggregate_function_name(name) || args.iter().any(Self::contains_aggregate)
             }
-            Self::Literal(_) | Self::Variable(_) => false,
+            Self::Literal(_) | Self::Variable(_) | Self::Wildcard | Self::ExistsPattern(_) => false,
             Self::Property { expr, .. }
             | Self::Unary { expr, .. }
             | Self::IsNull { expr, .. }
-            | Self::HasLabel { expr, .. } => expr.contains_aggregate(),
+            | Self::HasLabel { expr, .. }
+            | Self::ExistsExpr(expr) => expr.contains_aggregate(),
             Self::List(items) => items.iter().any(Self::contains_aggregate),
+            Self::Map(entries) => entries.iter().any(|(_, v)| v.contains_aggregate()),
             Self::Binary { left, right, .. } => {
                 left.contains_aggregate() || right.contains_aggregate()
             }
+            Self::Index { expr, index } => expr.contains_aggregate() || index.contains_aggregate(),
+            Self::Slice { expr, start, end } => {
+                expr.contains_aggregate()
+                    || start.as_deref().is_some_and(Self::contains_aggregate)
+                    || end.as_deref().is_some_and(Self::contains_aggregate)
+            }
+            Self::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(Self::contains_aggregate)
+                    || when_clauses
+                        .iter()
+                        .any(|(w, t)| w.contains_aggregate() || t.contains_aggregate())
+                    || else_expr.as_deref().is_some_and(Self::contains_aggregate)
+            }
+            Self::ListComprehension {
+                list, filter, map, ..
+            } => {
+                list.contains_aggregate()
+                    || filter.as_deref().is_some_and(Self::contains_aggregate)
+                    || map.as_deref().is_some_and(Self::contains_aggregate)
+            }
+            Self::ListPredicate {
+                list, predicate, ..
+            } => list.contains_aggregate() || predicate.contains_aggregate(),
+        }
+    }
+
+    /// Returns `true` if this expression is or contains [`PlanExpr::Wildcard`].
+    pub fn contains_wildcard(&self) -> bool {
+        match self {
+            Self::Wildcard => true,
+            Self::Literal(_) | Self::Variable(_) | Self::CountStar | Self::ExistsPattern(_) => {
+                false
+            }
+            Self::Property { expr, .. }
+            | Self::Unary { expr, .. }
+            | Self::IsNull { expr, .. }
+            | Self::HasLabel { expr, .. }
+            | Self::ExistsExpr(expr) => expr.contains_wildcard(),
+            Self::List(items) => items.iter().any(Self::contains_wildcard),
+            Self::Map(entries) => entries.iter().any(|(_, v)| v.contains_wildcard()),
+            Self::Binary { left, right, .. } => {
+                left.contains_wildcard() || right.contains_wildcard()
+            }
+            Self::Index { expr, index } => expr.contains_wildcard() || index.contains_wildcard(),
+            Self::Slice { expr, start, end } => {
+                expr.contains_wildcard()
+                    || start.as_deref().is_some_and(Self::contains_wildcard)
+                    || end.as_deref().is_some_and(Self::contains_wildcard)
+            }
+            Self::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(Self::contains_wildcard)
+                    || when_clauses
+                        .iter()
+                        .any(|(w, t)| w.contains_wildcard() || t.contains_wildcard())
+                    || else_expr.as_deref().is_some_and(Self::contains_wildcard)
+            }
+            Self::ListComprehension {
+                list, filter, map, ..
+            } => {
+                list.contains_wildcard()
+                    || filter.as_deref().is_some_and(Self::contains_wildcard)
+                    || map.as_deref().is_some_and(Self::contains_wildcard)
+            }
+            Self::ListPredicate {
+                list, predicate, ..
+            } => list.contains_wildcard() || predicate.contains_wildcard(),
+            Self::FunctionCall { args, .. } => args.iter().any(Self::contains_wildcard),
         }
     }
 
@@ -238,7 +475,20 @@ impl PlanExpr {
         }))
     }
 
-    /// Evaluates constant literal expressions at planning time (for index seeks).
+    /// Combines two optional predicates with `AND`.
+    pub fn combine_opt(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(lhs), Some(rhs)) => Some(Self::Binary {
+                left: Box::new(lhs),
+                op: PlanBinaryOp::And,
+                right: Box::new(rhs),
+            }),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    /// Evaluates constant literal expressions at planning time (for index seeks & LIMIT pushdown).
     pub fn try_eval_const(&self) -> Option<PropertyValue> {
         match self {
             Self::Literal(v) => Some(v.clone()),
@@ -258,6 +508,22 @@ impl PlanExpr {
                 PropertyValue::Float(f) => Some(PropertyValue::Float(f)),
                 _ => None,
             },
+            Self::Binary { left, op, right } => {
+                let l = left.try_eval_const()?;
+                let r = right.try_eval_const()?;
+                match (l, r, op) {
+                    (PropertyValue::Int(a), PropertyValue::Int(b), PlanBinaryOp::Add) => {
+                        a.checked_add(b).map(PropertyValue::Int)
+                    }
+                    (PropertyValue::Int(a), PropertyValue::Int(b), PlanBinaryOp::Sub) => {
+                        a.checked_sub(b).map(PropertyValue::Int)
+                    }
+                    (PropertyValue::Int(a), PropertyValue::Int(b), PlanBinaryOp::Mul) => {
+                        a.checked_mul(b).map(PropertyValue::Int)
+                    }
+                    _ => None,
+                }
+            }
             Self::List(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
@@ -270,11 +536,38 @@ impl PlanExpr {
     }
 }
 
+fn collect_pattern_vars(pat: &PatternSpec, out: &mut BTreeSet<String>) {
+    if let Some(pv) = &pat.path_var {
+        out.insert(pv.clone());
+    }
+    if let Some(nv) = &pat.start.variable {
+        out.insert(nv.clone());
+    }
+    for (_, prop_expr) in &pat.start.properties {
+        prop_expr.collect_vars(out);
+    }
+    for (rel, node) in &pat.segments {
+        if let Some(rv) = &rel.variable {
+            out.insert(rv.clone());
+        }
+        for (_, prop_expr) in &rel.properties {
+            prop_expr.collect_vars(out);
+        }
+        if let Some(nv) = &node.variable {
+            out.insert(nv.clone());
+        }
+        for (_, prop_expr) in &node.properties {
+            prop_expr.collect_vars(out);
+        }
+    }
+}
+
 impl fmt::Display for PlanExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(v) => write!(f, "{v}"),
             Self::Variable(name) => write!(f, "{name}"),
+            Self::Wildcard => write!(f, "*"),
             Self::Property { expr, key } => write!(f, "{expr}.{key}"),
             Self::List(items) => {
                 write!(f, "[")?;
@@ -285,6 +578,16 @@ impl fmt::Display for PlanExpr {
                     write!(f, "{item}")?;
                 }
                 write!(f, "]")
+            }
+            Self::Map(entries) => {
+                write!(f, "{{")?;
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, "}}")
             }
             Self::Unary { op, expr } => match op {
                 PlanUnaryOp::Not => write!(f, "(NOT {expr})"),
@@ -300,6 +603,58 @@ impl fmt::Display for PlanExpr {
                 }
             }
             Self::HasLabel { expr, label } => write!(f, "{expr}:{label}"),
+            Self::Index { expr, index } => write!(f, "{expr}[{index}]"),
+            Self::Slice { expr, start, end } => {
+                write!(f, "{expr}[")?;
+                if let Some(s) = start {
+                    write!(f, "{s}")?;
+                }
+                write!(f, "..")?;
+                if let Some(e) = end {
+                    write!(f, "{e}")?;
+                }
+                write!(f, "]")
+            }
+            Self::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                write!(f, "CASE")?;
+                if let Some(op) = operand {
+                    write!(f, " {op}")?;
+                }
+                for (w, t) in when_clauses {
+                    write!(f, " WHEN {w} THEN {t}")?;
+                }
+                if let Some(el) = else_expr {
+                    write!(f, " ELSE {el}")?;
+                }
+                write!(f, " END")
+            }
+            Self::ListComprehension {
+                variable,
+                list,
+                filter,
+                map,
+            } => {
+                write!(f, "[{variable} IN {list}")?;
+                if let Some(fl) = filter {
+                    write!(f, " WHERE {fl}")?;
+                }
+                if let Some(m) = map {
+                    write!(f, " | {m}")?;
+                }
+                write!(f, "]")
+            }
+            Self::ListPredicate {
+                kind,
+                variable,
+                list,
+                predicate,
+            } => write!(f, "{kind}({variable} IN {list} WHERE {predicate})"),
+            Self::ExistsPattern(_) => write!(f, "EXISTS(<pattern>)"),
+            Self::ExistsExpr(expr) => write!(f, "EXISTS({expr})"),
             Self::FunctionCall {
                 name,
                 distinct,
@@ -339,7 +694,7 @@ impl LengthSpec {
     }
 }
 
-/// Node pattern specification used in `MATCH` and `CREATE` logical operators.
+/// Node pattern specification used in `MATCH`, `OPTIONAL MATCH`, `MERGE`, and `CREATE`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     /// Optional user-specified variable binding name.
@@ -350,7 +705,7 @@ pub struct NodeSpec {
     pub properties: Vec<(String, PlanExpr)>,
 }
 
-/// Relationship pattern specification used in `MATCH` and `CREATE` logical operators.
+/// Relationship pattern specification used in `MATCH`, `OPTIONAL MATCH`, `MERGE`, and `CREATE`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelSpec {
     /// Optional user-specified edge (or edge-list) variable binding name.
@@ -365,18 +720,20 @@ pub struct RelSpec {
     pub properties: Vec<(String, PlanExpr)>,
 }
 
-/// A connected pattern chain (`[p =] (n0)-[r0]-(n1)-[r1]-(n2)...`).
+/// A connected pattern chain (`[p =] [shortestPath(](n0)-[r0]-(n1)...[)]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatternSpec {
     /// Optional path variable (`p = ...`).
     pub path_var: Option<String>,
+    /// Whether the pattern requests BFS shortest-path matching (`shortestPath(...)`).
+    pub shortest_path: bool,
     /// Starting node of the chain.
     pub start: NodeSpec,
     /// Subsequent `(relationship, node)` segments.
     pub segments: Vec<(RelSpec, NodeSpec)>,
 }
 
-/// Mutation specification for `SET` clauses.
+/// Mutation specification for `SET` clauses (including `MERGE ... ON CREATE/MATCH SET`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SetSpec {
     /// `var.property = value` (setting `Null` removes the property).
@@ -395,16 +752,49 @@ pub enum SetSpec {
         /// Label to add.
         label: String,
     },
+    /// `var += map_expr` (merges map entries into target node/edge properties; nulls remove keys).
+    MergeProperties {
+        /// Target node or edge variable name.
+        variable: String,
+        /// Map or entity expression providing properties to merge.
+        value: PlanExpr,
+    },
+    /// `var = map_expr` (replaces all properties on target node/edge with non-null map entries).
+    ReplaceProperties {
+        /// Target node or edge variable name.
+        variable: String,
+        /// Map or entity expression providing replacement properties.
+        value: PlanExpr,
+    },
 }
 
-/// Single projection item in a `RETURN` clause.
+/// Removal specification for `REMOVE` clauses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RemoveSpec {
+    /// `REMOVE var.property`
+    Property {
+        /// Target node or edge variable name.
+        variable: String,
+        /// Property key to remove.
+        property: String,
+    },
+    /// `REMOVE var:Label`
+    Label {
+        /// Target node variable name.
+        variable: String,
+        /// Label to remove.
+        label: String,
+    },
+}
+
+/// Single projection item in a `RETURN` or `WITH` clause.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReturnSpec {
     /// Projected expression.
     pub expr: PlanExpr,
     /// Optional explicit alias (`AS alias`).
     pub alias: Option<String>,
-    /// Final column header name.
+    /// Final column header or bound variable name.
     pub output_name: String,
 }
 
@@ -429,6 +819,37 @@ pub enum AggregateExpr {
         /// Whether duplicate values are deduplicated per group.
         distinct: bool,
     },
+    /// `SUM([DISTINCT] expr)` — sums numeric non-null evaluations of `expr`.
+    Sum {
+        /// Numeric expression to sum.
+        expr: PlanExpr,
+        /// Whether duplicate values are deduplicated per group.
+        distinct: bool,
+    },
+    /// `AVG([DISTINCT] expr)` — arithmetic mean of numeric non-null evaluations of `expr`.
+    Avg {
+        /// Numeric expression to average.
+        expr: PlanExpr,
+        /// Whether duplicate values are deduplicated per group.
+        distinct: bool,
+    },
+    /// `MIN(expr)` — minimum non-null evaluation of `expr`.
+    Min {
+        /// Expression whose minimum value is computed.
+        expr: PlanExpr,
+    },
+    /// `MAX(expr)` — maximum non-null evaluation of `expr`.
+    Max {
+        /// Expression whose maximum value is computed.
+        expr: PlanExpr,
+    },
+    /// `COLLECT([DISTINCT] expr)` — gathers non-null evaluations of `expr` into a list.
+    Collect {
+        /// Expression whose values are collected.
+        expr: PlanExpr,
+        /// Whether duplicate values are deduplicated per group.
+        distinct: bool,
+    },
 }
 
 impl fmt::Display for AggregateExpr {
@@ -440,6 +861,29 @@ impl fmt::Display for AggregateExpr {
                     write!(f, "count(DISTINCT {expr})")
                 } else {
                     write!(f, "count({expr})")
+                }
+            }
+            Self::Sum { expr, distinct } => {
+                if *distinct {
+                    write!(f, "sum(DISTINCT {expr})")
+                } else {
+                    write!(f, "sum({expr})")
+                }
+            }
+            Self::Avg { expr, distinct } => {
+                if *distinct {
+                    write!(f, "avg(DISTINCT {expr})")
+                } else {
+                    write!(f, "avg({expr})")
+                }
+            }
+            Self::Min { expr } => write!(f, "min({expr})"),
+            Self::Max { expr } => write!(f, "max({expr})"),
+            Self::Collect { expr, distinct } => {
+                if *distinct {
+                    write!(f, "collect(DISTINCT {expr})")
+                } else {
+                    write!(f, "collect({expr})")
                 }
             }
         }
@@ -471,6 +915,52 @@ pub enum LogicalPlan {
         /// Optional `WHERE` predicate.
         predicate: Option<PlanExpr>,
     },
+    /// Left-outer graph pattern matching (`OPTIONAL MATCH`).
+    OptionalMatch {
+        /// Upstream plan providing incoming rows.
+        input: Box<LogicalPlan>,
+        /// Optional patterns to match against each incoming row.
+        patterns: Vec<PatternSpec>,
+        /// Optional `WHERE` predicate attached to the `OPTIONAL MATCH`.
+        predicate: Option<PlanExpr>,
+    },
+    /// Pipeline projection, aggregation, ordering, pagination, and post-filter (`WITH`).
+    With {
+        /// Upstream plan.
+        input: Box<LogicalPlan>,
+        /// Whether `WITH DISTINCT` was requested.
+        distinct: bool,
+        /// Projected items (may include `*`).
+        items: Vec<ReturnSpec>,
+        /// Optional ordering specifications.
+        order_by: Vec<SortSpec>,
+        /// Optional `SKIP` expression.
+        skip: Option<PlanExpr>,
+        /// Optional `LIMIT` expression.
+        limit: Option<PlanExpr>,
+        /// Optional post-`WITH` `WHERE` predicate.
+        where_clause: Option<PlanExpr>,
+    },
+    /// Expands a list expression into rows (`UNWIND expr AS alias`).
+    Unwind {
+        /// Upstream plan.
+        input: Box<LogicalPlan>,
+        /// List expression to unwind.
+        expr: PlanExpr,
+        /// Variable bound to each unwound item.
+        alias: String,
+    },
+    /// Match-or-create pattern (`MERGE ... [ON CREATE SET ...] [ON MATCH SET ...]`).
+    Merge {
+        /// Upstream plan.
+        input: Box<LogicalPlan>,
+        /// Pattern to match or create.
+        pattern: PatternSpec,
+        /// Mutations applied when the pattern is newly created.
+        on_create: Vec<SetSpec>,
+        /// Mutations applied when the pattern already matched.
+        on_match: Vec<SetSpec>,
+    },
     /// Graph creation of nodes and relationships.
     Create {
         /// Upstream plan providing bound variables (or `SingleRow`).
@@ -485,6 +975,13 @@ pub enum LogicalPlan {
         /// Mutations to apply per matched row.
         items: Vec<SetSpec>,
     },
+    /// Property and label removals (`REMOVE`).
+    Remove {
+        /// Upstream plan.
+        input: Box<LogicalPlan>,
+        /// Removals to apply per matched row.
+        items: Vec<RemoveSpec>,
+    },
     /// Node and/or edge deletion.
     Delete {
         /// Upstream plan.
@@ -493,6 +990,24 @@ pub enum LogicalPlan {
         detach: bool,
         /// Expressions identifying nodes/edges to delete.
         exprs: Vec<PlanExpr>,
+    },
+    /// Secondary property index creation DDL.
+    CreateIndex {
+        /// Node label to index.
+        label: String,
+        /// Property key to index.
+        property: String,
+        /// Whether `IF NOT EXISTS` was supplied.
+        if_not_exists: bool,
+    },
+    /// Secondary property index removal DDL.
+    DropIndex {
+        /// Node label whose index is dropped.
+        label: String,
+        /// Property key whose index is dropped.
+        property: String,
+        /// Whether `IF EXISTS` was supplied.
+        if_exists: bool,
     },
     /// `RETURN` projection with optional `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`.
     Project {
@@ -504,10 +1019,19 @@ pub enum LogicalPlan {
         items: Vec<ReturnSpec>,
         /// Ordering specifications.
         order_by: Vec<SortSpec>,
-        /// Optional number of leading rows to skip.
-        skip: Option<usize>,
-        /// Optional maximum number of rows to emit.
-        limit: Option<usize>,
+        /// Optional `SKIP` expression.
+        skip: Option<PlanExpr>,
+        /// Optional `LIMIT` expression.
+        limit: Option<PlanExpr>,
+    },
+    /// Combines two query branches (`UNION` / `UNION ALL`).
+    Union {
+        /// Left query branch.
+        left: Box<LogicalPlan>,
+        /// Right query branch.
+        right: Box<LogicalPlan>,
+        /// `true` for `UNION ALL`, `false` for deduplicating `UNION`.
+        all: bool,
     },
 }
 
@@ -516,10 +1040,14 @@ pub enum LogicalPlan {
 pub enum PhysicalPlan {
     /// Emits one empty binding row.
     SingleRow,
+    /// Emits the current outer argument row inside `OptionalMatch`, `MergeOp`, or `EXISTS(...)`.
+    Argument,
     /// Full scan over all live nodes in the store.
     AllNodesScan {
         /// Variable bound to each scanned node.
         var: String,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
     },
     /// Index scan over all live nodes carrying `label`.
     LabelScan {
@@ -527,6 +1055,8 @@ pub enum PhysicalPlan {
         var: String,
         /// Label to scan.
         label: String,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
     },
     /// Direct lookup via a secondary `(label, property)` equality index.
     PropertyIndexSeek {
@@ -538,6 +1068,8 @@ pub enum PhysicalPlan {
         property: String,
         /// Constant equality target value.
         value: PropertyValue,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
     },
     /// Row-level predicate filter.
     Filter {
@@ -545,6 +1077,8 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         /// Filter predicate (only rows evaluating to `Bool(true)` pass).
         predicate: PlanExpr,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
     },
     /// Single-hop adjacency expansion from an already-bound node.
     Expand {
@@ -566,6 +1100,10 @@ pub enum PhysicalPlan {
         target_bound: bool,
         /// Inline edge property equality checks evaluated during expansion.
         edge_properties: Vec<(String, PlanExpr)>,
+        /// Fused post-expand predicate evaluated inline inside the neighbor loop.
+        post_filter: Option<PlanExpr>,
+        /// Optional pushed-down early-stop row limit (applied AFTER `post_filter`).
+        early_limit: Option<usize>,
     },
     /// Variable-length `*min..max` traversal with edge-isomorphism cycle safety.
     VarLengthExpand {
@@ -591,6 +1129,37 @@ pub enum PhysicalPlan {
         target_bound: bool,
         /// Inline edge property checks applied to every traversed hop.
         edge_properties: Vec<(String, PlanExpr)>,
+        /// Fused post-expand predicate evaluated inline on candidate endpoints.
+        post_filter: Option<PlanExpr>,
+        /// Optional pushed-down early-stop row limit (applied AFTER `post_filter`).
+        early_limit: Option<usize>,
+    },
+    /// Breadth-first shortest path search between already-bound endpoints (`shortestPath(...)`).
+    ShortestPath {
+        /// Upstream plan providing bound `from_var` and `to_var` endpoints.
+        input: Box<PhysicalPlan>,
+        /// Bound start node variable.
+        from_var: String,
+        /// Bound target node variable.
+        to_var: String,
+        /// Optional path variable bound to the shortest `Path`.
+        path_var: Option<String>,
+        /// Optional edge-list variable bound to the traversed edges.
+        edge_list_var: Option<String>,
+        /// Traversal direction from `from_var` toward `to_var`.
+        direction: Direction,
+        /// Allowed relationship types (empty matches any type).
+        rel_types: Vec<String>,
+        /// Minimum hop count.
+        min_hops: usize,
+        /// Optional maximum hop count (`None` uses executor safety limit).
+        max_hops: Option<usize>,
+        /// Inline edge property checks applied to every traversed hop.
+        edge_properties: Vec<(String, PlanExpr)>,
+        /// Fused post-match predicate.
+        post_filter: Option<PlanExpr>,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
     },
     /// Materializes a named path variable from already-bound nodes and edges.
     BindPath {
@@ -610,6 +1179,53 @@ pub enum PhysicalPlan {
         /// Right input subplan.
         right: Box<PhysicalPlan>,
     },
+    /// Left-outer apply for `OPTIONAL MATCH`.
+    OptionalMatch {
+        /// Outer input subplan.
+        input: Box<PhysicalPlan>,
+        /// Inner subplan executed per outer row with `PhysicalPlan::Argument`.
+        inner: Box<PhysicalPlan>,
+        /// Newly introduced user-visible variables set to `Null` when `inner` matches 0 rows.
+        new_vars: Vec<String>,
+    },
+    /// Intermediate projection for `WITH` preserving lightweight `NodeId`/`EdgeId` entity bindings.
+    WithProject {
+        /// Upstream plan.
+        input: Box<PhysicalPlan>,
+        /// Projected `WITH` items.
+        items: Vec<ReturnSpec>,
+        /// When `true`, keeps pre-`WITH` bindings temporarily so downstream `Sort` can reference them.
+        keep_input_bindings: bool,
+    },
+    /// Restricts row bindings to the variables exported by `WITH` and clears `used_edges`.
+    ResetScope {
+        /// Upstream plan.
+        input: Box<PhysicalPlan>,
+        /// Variable names that remain in scope after `WITH`.
+        keep_vars: Vec<String>,
+    },
+    /// Expands a list expression into rows (`UNWIND`).
+    Unwind {
+        /// Upstream plan.
+        input: Box<PhysicalPlan>,
+        /// Expression evaluating to a list (or scalar/null).
+        expr: PlanExpr,
+        /// Variable name bound to each element.
+        alias: String,
+    },
+    /// Match-or-create execution for `MERGE`.
+    MergeOp {
+        /// Upstream plan.
+        input: Box<PhysicalPlan>,
+        /// Pattern to create when `match_plan` yields 0 rows.
+        pattern: PatternSpec,
+        /// Probe subplan (with `PhysicalPlan::Argument` leaf) tested per incoming row.
+        match_plan: Box<PhysicalPlan>,
+        /// `ON CREATE SET` mutations.
+        on_create: Vec<SetSpec>,
+        /// `ON MATCH SET` mutations.
+        on_match: Vec<SetSpec>,
+    },
     /// Creates nodes and edges per input row.
     CreateOp {
         /// Upstream plan.
@@ -624,6 +1240,13 @@ pub enum PhysicalPlan {
         /// Mutations to apply.
         items: Vec<SetSpec>,
     },
+    /// Applies property and label removals per input row.
+    RemoveOp {
+        /// Upstream plan.
+        input: Box<PhysicalPlan>,
+        /// Removals to apply.
+        items: Vec<RemoveSpec>,
+    },
     /// Deletes nodes and/or edges referenced by input rows.
     DeleteOp {
         /// Upstream plan.
@@ -633,7 +1256,25 @@ pub enum PhysicalPlan {
         /// Target node/edge expressions.
         exprs: Vec<PlanExpr>,
     },
-    /// Evaluates projection expressions and builds output columns.
+    /// Creates a secondary property index via `GraphStore`.
+    CreateIndexOp {
+        /// Node label to index.
+        label: String,
+        /// Property key to index.
+        property: String,
+        /// Whether `IF NOT EXISTS` was supplied.
+        if_not_exists: bool,
+    },
+    /// Drops a secondary property index via `GraphStore`.
+    DropIndexOp {
+        /// Node label whose index is dropped.
+        label: String,
+        /// Property key whose index is dropped.
+        property: String,
+        /// Whether `IF EXISTS` was supplied.
+        if_exists: bool,
+    },
+    /// Evaluates `RETURN` projection expressions and builds output columns.
     Project {
         /// Upstream plan.
         input: Box<PhysicalPlan>,
@@ -665,10 +1306,19 @@ pub enum PhysicalPlan {
     SkipLimit {
         /// Upstream plan.
         input: Box<PhysicalPlan>,
-        /// Optional number of leading rows to drop.
-        skip: Option<usize>,
-        /// Optional maximum row count to retain.
-        limit: Option<usize>,
+        /// Optional `SKIP` expression.
+        skip: Option<PlanExpr>,
+        /// Optional `LIMIT` expression.
+        limit: Option<PlanExpr>,
+    },
+    /// Combines rows from two query branches (`UNION` / `UNION ALL`).
+    Union {
+        /// Left query branch.
+        left: Box<PhysicalPlan>,
+        /// Right query branch.
+        right: Box<PhysicalPlan>,
+        /// `true` for `UNION ALL`, `false` for deduplicating `UNION`.
+        all: bool,
     },
 }
 
@@ -689,24 +1339,40 @@ impl PhysicalPlan {
             Self::SingleRow => {
                 out.push_str(&format!("{indent}SingleRow\n"));
             }
-            Self::AllNodesScan { var } => {
-                out.push_str(&format!("{indent}AllNodesScan ({var})\n"));
+            Self::Argument => {
+                out.push_str(&format!("{indent}Argument\n"));
             }
-            Self::LabelScan { var, label } => {
-                out.push_str(&format!("{indent}LabelScan ({var}:{label})\n"));
+            Self::AllNodesScan { var, early_limit } => {
+                let lim = format_limit_tag(*early_limit);
+                out.push_str(&format!("{indent}AllNodesScan ({var}){lim}\n"));
+            }
+            Self::LabelScan {
+                var,
+                label,
+                early_limit,
+            } => {
+                let lim = format_limit_tag(*early_limit);
+                out.push_str(&format!("{indent}LabelScan ({var}:{label}){lim}\n"));
             }
             Self::PropertyIndexSeek {
                 var,
                 label,
                 property,
                 value,
+                early_limit,
             } => {
+                let lim = format_limit_tag(*early_limit);
                 out.push_str(&format!(
-                    "{indent}PropertyIndexSeek ({var}:{label} {{{property} = {value}}})\n"
+                    "{indent}PropertyIndexSeek ({var}:{label} {{{property} = {value}}}){lim}\n"
                 ));
             }
-            Self::Filter { input, predicate } => {
-                out.push_str(&format!("{indent}Filter {predicate}\n"));
+            Self::Filter {
+                input,
+                predicate,
+                early_limit,
+            } => {
+                let lim = format_limit_tag(*early_limit);
+                out.push_str(&format!("{indent}Filter {predicate}{lim}\n"));
                 input.write_explain(out, depth + 1);
             }
             Self::Expand {
@@ -718,13 +1384,17 @@ impl PhysicalPlan {
                 rel_types,
                 to_labels,
                 target_bound,
+                post_filter,
+                early_limit,
                 ..
             } => {
                 let arrow = format_rel_arrow(*direction, edge_var.as_deref(), rel_types, None);
                 let labels = format_labels(to_labels);
                 let bound_tag = if *target_bound { " [bound]" } else { "" };
+                let filter_tag = format_filter_tag(post_filter.as_ref());
+                let lim_tag = format_limit_tag(*early_limit);
                 out.push_str(&format!(
-                    "{indent}Expand ({from_var}){arrow}({to_var}{labels}){bound_tag}\n"
+                    "{indent}Expand ({from_var}){arrow}({to_var}{labels}){bound_tag}{filter_tag}{lim_tag}\n"
                 ));
                 input.write_explain(out, depth + 1);
             }
@@ -739,6 +1409,8 @@ impl PhysicalPlan {
                 max_hops,
                 to_labels,
                 target_bound,
+                post_filter,
+                early_limit,
                 ..
             } => {
                 let arrow = format_rel_arrow(
@@ -749,8 +1421,40 @@ impl PhysicalPlan {
                 );
                 let labels = format_labels(to_labels);
                 let bound_tag = if *target_bound { " [bound]" } else { "" };
+                let filter_tag = format_filter_tag(post_filter.as_ref());
+                let lim_tag = format_limit_tag(*early_limit);
                 out.push_str(&format!(
-                    "{indent}VarLengthExpand ({from_var}){arrow}({to_var}{labels}){bound_tag}\n"
+                    "{indent}VarLengthExpand ({from_var}){arrow}({to_var}{labels}){bound_tag}{filter_tag}{lim_tag}\n"
+                ));
+                input.write_explain(out, depth + 1);
+            }
+            Self::ShortestPath {
+                input,
+                from_var,
+                to_var,
+                path_var,
+                edge_list_var,
+                direction,
+                rel_types,
+                min_hops,
+                max_hops,
+                post_filter,
+                early_limit,
+                ..
+            } => {
+                let arrow = format_rel_arrow(
+                    *direction,
+                    edge_list_var.as_deref(),
+                    rel_types,
+                    Some((*min_hops, *max_hops)),
+                );
+                let pfx = path_var
+                    .as_deref()
+                    .map_or_else(String::new, |p| format!("{p} = "));
+                let filter_tag = format_filter_tag(post_filter.as_ref());
+                let lim_tag = format_limit_tag(*early_limit);
+                out.push_str(&format!(
+                    "{indent}ShortestPath {pfx}({from_var}){arrow}({to_var}){filter_tag}{lim_tag}\n"
                 ));
                 input.write_explain(out, depth + 1);
             }
@@ -771,6 +1475,46 @@ impl PhysicalPlan {
                 left.write_explain(out, depth + 1);
                 right.write_explain(out, depth + 1);
             }
+            Self::OptionalMatch {
+                input,
+                inner,
+                new_vars,
+            } => {
+                out.push_str(&format!(
+                    "{indent}OptionalMatch nullable=[{}]\n",
+                    new_vars.join(", ")
+                ));
+                input.write_explain(out, depth + 1);
+                inner.write_explain(out, depth + 1);
+            }
+            Self::WithProject { input, items, .. } => {
+                let cols: Vec<&str> = items.iter().map(|i| i.output_name.as_str()).collect();
+                out.push_str(&format!("{indent}With [{}]\n", cols.join(", ")));
+                input.write_explain(out, depth + 1);
+            }
+            Self::ResetScope { input, keep_vars } => {
+                out.push_str(&format!("{indent}Scope [{}]\n", keep_vars.join(", ")));
+                input.write_explain(out, depth + 1);
+            }
+            Self::Unwind { input, expr, alias } => {
+                out.push_str(&format!("{indent}Unwind {expr} AS {alias}\n"));
+                input.write_explain(out, depth + 1);
+            }
+            Self::MergeOp {
+                input,
+                match_plan,
+                on_create,
+                on_match,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "{indent}MergeOp (on_create={}, on_match={})\n",
+                    on_create.len(),
+                    on_match.len()
+                ));
+                input.write_explain(out, depth + 1);
+                match_plan.write_explain(out, depth + 1);
+            }
             Self::CreateOp { input, patterns } => {
                 out.push_str(&format!(
                     "{indent}CreateOp ({} pattern{})\n",
@@ -783,6 +1527,10 @@ impl PhysicalPlan {
                 out.push_str(&format!("{indent}SetOp ({} items)\n", items.len()));
                 input.write_explain(out, depth + 1);
             }
+            Self::RemoveOp { input, items } => {
+                out.push_str(&format!("{indent}RemoveOp ({} items)\n", items.len()));
+                input.write_explain(out, depth + 1);
+            }
             Self::DeleteOp {
                 input,
                 detach,
@@ -792,6 +1540,26 @@ impl PhysicalPlan {
                 let targets: Vec<String> = exprs.iter().map(ToString::to_string).collect();
                 out.push_str(&format!("{indent}DeleteOp {kind} [{}]\n", targets.join(", ")));
                 input.write_explain(out, depth + 1);
+            }
+            Self::CreateIndexOp {
+                label,
+                property,
+                if_not_exists,
+            } => {
+                let ine = if *if_not_exists { " IF NOT EXISTS" } else { "" };
+                out.push_str(&format!(
+                    "{indent}CreateIndexOp{ine} (:{label} {{{property}}})\n"
+                ));
+            }
+            Self::DropIndexOp {
+                label,
+                property,
+                if_exists,
+            } => {
+                let ie = if *if_exists { " IF EXISTS" } else { "" };
+                out.push_str(&format!(
+                    "{indent}DropIndexOp{ie} (:{label} {{{property}}})\n"
+                ));
             }
             Self::Project { input, items } => {
                 let cols: Vec<&str> = items.iter().map(|i| i.output_name.as_str()).collect();
@@ -831,12 +1599,38 @@ impl PhysicalPlan {
                 input.write_explain(out, depth + 1);
             }
             Self::SkipLimit { input, skip, limit } => {
+                let skip_s = skip
+                    .as_ref()
+                    .map_or_else(|| "None".to_owned(), |e| format!("Some({e})"));
+                let lim_s = limit
+                    .as_ref()
+                    .map_or_else(|| "None".to_owned(), |e| format!("Some({e})"));
                 out.push_str(&format!(
-                    "{indent}SkipLimit skip={skip:?} limit={limit:?}\n"
+                    "{indent}SkipLimit skip={skip_s} limit={lim_s}\n"
                 ));
                 input.write_explain(out, depth + 1);
             }
+            Self::Union { left, right, all } => {
+                let kind = if *all { "UnionAll" } else { "Union" };
+                out.push_str(&format!("{indent}{kind}\n"));
+                left.write_explain(out, depth + 1);
+                right.write_explain(out, depth + 1);
+            }
         }
+    }
+}
+
+fn format_filter_tag(filter: Option<&PlanExpr>) -> String {
+    match filter {
+        Some(f) => format!(" [filter={f}]"),
+        None => String::new(),
+    }
+}
+
+fn format_limit_tag(limit: Option<usize>) -> String {
+    match limit {
+        Some(n) => format!(" [limit={n}]"),
+        None => String::new(),
     }
 }
 
@@ -901,7 +1695,30 @@ impl Planner {
     pub fn plan<S: GraphStore>(&self, store: &S, logical: &LogicalPlan) -> Result<PhysicalPlan> {
         let mut ctx = PlanBuildContext::default();
         let (plan, _bound_vars) = self.plan_node(store, logical, &mut ctx)?;
-        Ok(plan)
+        Ok(optimize_physical_plan(plan))
+    }
+
+    /// Builds an early-stopping (`limit=1`) physical probe plan for `EXISTS(<pattern>)`
+    /// using the set of variables already bound in the enclosing row.
+    pub(crate) fn plan_exists_probe<S: GraphStore>(
+        &self,
+        store: &S,
+        pattern: &PatternSpec,
+        bound_vars: &BTreeSet<String>,
+    ) -> Result<PhysicalPlan> {
+        let mut ctx = PlanBuildContext::default();
+        let (plan, _) = self.plan_match_over(
+            store,
+            PhysicalPlan::Argument,
+            bound_vars.clone(),
+            bound_vars.is_empty(),
+            std::slice::from_ref(pattern),
+            None,
+            &mut ctx,
+        )?;
+        let mut opt = optimize_physical_plan(plan);
+        try_push_early_limit(&mut opt, 1);
+        Ok(opt)
     }
 
     fn plan_node<S: GraphStore>(
@@ -912,29 +1729,127 @@ impl Planner {
     ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
         match logical {
             LogicalPlan::SingleRow => Ok((PhysicalPlan::SingleRow, BTreeSet::new())),
+
             LogicalPlan::Match {
                 input,
                 patterns,
                 predicate,
-            } => self.plan_match(store, input, patterns, predicate.as_ref(), ctx),
+            } => {
+                let (base_plan, bound_vars) = self.plan_node(store, input, ctx)?;
+                let is_single = matches!(base_plan, PhysicalPlan::SingleRow);
+                self.plan_match_over(
+                    store,
+                    base_plan,
+                    bound_vars,
+                    is_single,
+                    patterns,
+                    predicate.as_ref(),
+                    ctx,
+                )
+            }
+
+            LogicalPlan::OptionalMatch {
+                input,
+                patterns,
+                predicate,
+            } => {
+                let (outer_plan, outer_bound) = self.plan_node(store, input, ctx)?;
+                let (inner_plan, inner_bound) = self.plan_match_over(
+                    store,
+                    PhysicalPlan::Argument,
+                    outer_bound.clone(),
+                    outer_bound.is_empty(),
+                    patterns,
+                    predicate.as_ref(),
+                    ctx,
+                )?;
+                let new_vars: Vec<String> = inner_bound
+                    .iter()
+                    .filter(|v| !v.starts_with("__") && !outer_bound.contains(*v))
+                    .cloned()
+                    .collect();
+                let mut out_bound = outer_bound;
+                for v in &new_vars {
+                    out_bound.insert(v.clone());
+                }
+                Ok((
+                    PhysicalPlan::OptionalMatch {
+                        input: Box::new(outer_plan),
+                        inner: Box::new(optimize_physical_plan(inner_plan)),
+                        new_vars,
+                    },
+                    out_bound,
+                ))
+            }
+
+            LogicalPlan::With {
+                input,
+                distinct,
+                items,
+                order_by,
+                skip,
+                limit,
+                where_clause,
+            } => self.plan_with(
+                store,
+                input,
+                *distinct,
+                items,
+                order_by,
+                skip.as_ref(),
+                limit.as_ref(),
+                where_clause.as_ref(),
+                ctx,
+            ),
+
+            LogicalPlan::Unwind { input, expr, alias } => {
+                let (input_plan, mut bound_vars) = self.plan_node(store, input, ctx)?;
+                bound_vars.insert(alias.clone());
+                Ok((
+                    PhysicalPlan::Unwind {
+                        input: Box::new(input_plan),
+                        expr: expr.clone(),
+                        alias: alias.clone(),
+                    },
+                    bound_vars,
+                ))
+            }
+
+            LogicalPlan::Merge {
+                input,
+                pattern,
+                on_create,
+                on_match,
+            } => {
+                let (input_plan, mut bound_vars) = self.plan_node(store, input, ctx)?;
+                validate_merge_pattern(pattern)?;
+                let (match_plan, _) = self.plan_match_over(
+                    store,
+                    PhysicalPlan::Argument,
+                    bound_vars.clone(),
+                    bound_vars.is_empty(),
+                    std::slice::from_ref(pattern),
+                    None,
+                    ctx,
+                )?;
+                collect_pattern_defined_vars(pattern, &mut bound_vars);
+                Ok((
+                    PhysicalPlan::MergeOp {
+                        input: Box::new(input_plan),
+                        pattern: pattern.clone(),
+                        match_plan: Box::new(optimize_physical_plan(match_plan)),
+                        on_create: on_create.clone(),
+                        on_match: on_match.clone(),
+                    },
+                    bound_vars,
+                ))
+            }
+
             LogicalPlan::Create { input, patterns } => {
                 let (input_plan, mut bound_vars) = self.plan_node(store, input, ctx)?;
                 validate_create_patterns(patterns)?;
                 for pat in patterns {
-                    if let Some(pv) = &pat.path_var {
-                        bound_vars.insert(pv.clone());
-                    }
-                    if let Some(nv) = &pat.start.variable {
-                        bound_vars.insert(nv.clone());
-                    }
-                    for (rel, node) in &pat.segments {
-                        if let Some(rv) = &rel.variable {
-                            bound_vars.insert(rv.clone());
-                        }
-                        if let Some(nv) = &node.variable {
-                            bound_vars.insert(nv.clone());
-                        }
-                    }
+                    collect_pattern_defined_vars(pat, &mut bound_vars);
                 }
                 Ok((
                     PhysicalPlan::CreateOp {
@@ -944,6 +1859,7 @@ impl Planner {
                     bound_vars,
                 ))
             }
+
             LogicalPlan::Set { input, items } => {
                 let (input_plan, bound_vars) = self.plan_node(store, input, ctx)?;
                 Ok((
@@ -954,6 +1870,18 @@ impl Planner {
                     bound_vars,
                 ))
             }
+
+            LogicalPlan::Remove { input, items } => {
+                let (input_plan, bound_vars) = self.plan_node(store, input, ctx)?;
+                Ok((
+                    PhysicalPlan::RemoveOp {
+                        input: Box::new(input_plan),
+                        items: items.clone(),
+                    },
+                    bound_vars,
+                ))
+            }
+
             LogicalPlan::Delete {
                 input,
                 detach,
@@ -969,6 +1897,33 @@ impl Planner {
                     bound_vars,
                 ))
             }
+
+            LogicalPlan::CreateIndex {
+                label,
+                property,
+                if_not_exists,
+            } => Ok((
+                PhysicalPlan::CreateIndexOp {
+                    label: label.clone(),
+                    property: property.clone(),
+                    if_not_exists: *if_not_exists,
+                },
+                BTreeSet::new(),
+            )),
+
+            LogicalPlan::DropIndex {
+                label,
+                property,
+                if_exists,
+            } => Ok((
+                PhysicalPlan::DropIndexOp {
+                    label: label.clone(),
+                    property: property.clone(),
+                    if_exists: *if_exists,
+                },
+                BTreeSet::new(),
+            )),
+
             LogicalPlan::Project {
                 input,
                 distinct,
@@ -982,41 +1937,121 @@ impl Planner {
                 *distinct,
                 items,
                 order_by,
-                *skip,
-                *limit,
+                skip.as_ref(),
+                limit.as_ref(),
                 ctx,
             ),
+
+            LogicalPlan::Union { left, right, all } => {
+                let (left_plan, left_bound) = self.plan_node(store, left, ctx)?;
+                let (right_plan, _right_bound) = self.plan_node(store, right, ctx)?;
+                let left_cols = physical_output_columns(&left_plan);
+                let right_cols = physical_output_columns(&right_plan);
+                if left_cols.is_empty() || right_cols.is_empty() {
+                    return Err(GraphError::Planning(
+                        "all branches of UNION must end with a RETURN clause".to_owned(),
+                    ));
+                }
+                if left_cols != right_cols {
+                    return Err(GraphError::Planning(format!(
+                        "all sub queries in a UNION must have the same return columns (left={left_cols:?}, right={right_cols:?})"
+                    )));
+                }
+                Ok((
+                    PhysicalPlan::Union {
+                        left: Box::new(optimize_physical_plan(left_plan)),
+                        right: Box::new(optimize_physical_plan(right_plan)),
+                        all: *all,
+                    },
+                    left_bound,
+                ))
+            }
         }
     }
 
-    fn plan_match<S: GraphStore>(
+    #[allow(clippy::too_many_arguments)]
+    fn plan_match_over<S: GraphStore>(
         &self,
         store: &S,
-        input: &LogicalPlan,
+        base_plan: PhysicalPlan,
+        mut bound_vars: BTreeSet<String>,
+        mut is_initial_single_row: bool,
         patterns: &[PatternSpec],
         where_predicate: Option<&PlanExpr>,
         ctx: &mut PlanBuildContext,
     ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
-        let (mut current_plan, mut bound_vars) = self.plan_node(store, input, ctx)?;
-        let mut is_initial_single_row = matches!(current_plan, PhysicalPlan::SingleRow);
+        let mut current_plan = base_plan;
 
         if patterns.is_empty() {
             if let Some(pred) = where_predicate {
                 current_plan = PhysicalPlan::Filter {
                     input: Box::new(current_plan),
                     predicate: pred.clone(),
+                    early_limit: None,
                 };
             }
             return Ok((current_plan, bound_vars));
         }
 
-        // 1. Collect normalized nodes, edges, and inline property predicates across all patterns.
+        // 1. Collect normalized nodes, edges, shortestPath specs, and inline property predicates.
         let mut node_infos: BTreeMap<String, PlannedNodeInfo> = BTreeMap::new();
         let mut edges: Vec<PlannedEdge> = Vec::new();
         let mut path_defs: Vec<PlannedPathDef> = Vec::new();
+        let mut shortest_path_defs: Vec<PlannedShortestPath> = Vec::new();
         let mut remaining_predicates: Vec<PlanExpr> = Vec::new();
 
         for pattern in patterns {
+            if pattern.shortest_path {
+                if pattern.segments.len() != 1 {
+                    return Err(GraphError::Planning(
+                        "shortestPath() requires a pattern with exactly one relationship".to_owned(),
+                    ));
+                }
+                let start_var = match &pattern.start.variable {
+                    Some(v) => v.clone(),
+                    None => ctx.next_anon_node(),
+                };
+                register_node_info(
+                    &mut node_infos,
+                    &start_var,
+                    &pattern.start,
+                    &mut remaining_predicates,
+                );
+                let (rel, next_node) = &pattern.segments[0];
+                let end_var = match &next_node.variable {
+                    Some(v) => v.clone(),
+                    None => ctx.next_anon_node(),
+                };
+                register_node_info(
+                    &mut node_infos,
+                    &end_var,
+                    next_node,
+                    &mut remaining_predicates,
+                );
+                let mut dedup_types = Vec::with_capacity(rel.rel_types.len());
+                for rt in &rel.rel_types {
+                    if !dedup_types.iter().any(|existing| existing == rt) {
+                        dedup_types.push(rt.clone());
+                    }
+                }
+                let (min_hops, max_hops) = match rel.length {
+                    Some(len) => (len.min, len.max),
+                    None => (1, Some(1)),
+                };
+                shortest_path_defs.push(PlannedShortestPath {
+                    path_var: pattern.path_var.clone(),
+                    from_var: start_var,
+                    to_var: end_var,
+                    edge_list_var: rel.variable.clone(),
+                    direction: rel.direction,
+                    rel_types: dedup_types,
+                    min_hops,
+                    max_hops,
+                    edge_properties: rel.properties.clone(),
+                });
+                continue;
+            }
+
             let start_var = match &pattern.start.variable {
                 Some(v) => v.clone(),
                 None => ctx.next_anon_node(),
@@ -1043,7 +2078,6 @@ impl Planner {
                     &mut remaining_predicates,
                 );
 
-                // Always assign a binding var when needed for path reconstruction or explicit var.
                 let edge_var = match &rel.variable {
                     Some(v) => Some(v.clone()),
                     None if pattern.path_var.is_some() => Some(ctx.next_anon_edge()),
@@ -1086,8 +2120,6 @@ impl Planner {
         // Split WHERE clause into independent conjuncts for filter pushdown & index seeks.
         if let Some(pred) = where_predicate {
             for conjunct in pred.split_conjuncts() {
-                // If the conjunct is a direct `v:Label`, record it on `node_infos` so
-                // cardinality-aware anchor selection and `PropertyIndexSeek` can leverage it!
                 if let PlanExpr::HasLabel { expr, label } = &conjunct {
                     if let PlanExpr::Variable(v) = expr.as_ref() {
                         if let Some(info) = node_infos.get_mut(v) {
@@ -1136,9 +2168,7 @@ impl Planner {
 
             let (mut subplan, mut sub_bound, attach_directly) = if !already_bound_in_comp.is_empty()
             {
-                // Expand directly on top of the current plan using already-bound variables.
                 let mut sb = bound_vars.clone();
-                // Push down label checks for already-bound variables that gained labels in this MATCH.
                 let mut p = std::mem::replace(&mut current_plan, PhysicalPlan::SingleRow);
                 for v in &already_bound_in_comp {
                     if let Some(info) = node_infos.get(v) {
@@ -1156,7 +2186,6 @@ impl Planner {
                 }
                 (p, sb, true)
             } else {
-                // Choose cardinality-optimal anchor for this new independent component.
                 let anchor_choice = select_best_anchor(
                     store,
                     &comp_nodes,
@@ -1176,9 +2205,7 @@ impl Planner {
                                 remaining_predicates.remove(idx);
                             }
                         }
-                        // Remove redundant HasLabel for the seek label if present.
                         remove_redundant_has_label(&mut remaining_predicates, &anchor_var, &label);
-                        // Ensure any additional labels on anchor_var are checked.
                         add_extra_label_filters(
                             &node_infos,
                             &anchor_var,
@@ -1190,6 +2217,7 @@ impl Planner {
                             label,
                             property,
                             value,
+                            early_limit: None,
                         }
                     }
                     AnchorScan::LabelScan { label } => {
@@ -1203,10 +2231,12 @@ impl Planner {
                         PhysicalPlan::LabelScan {
                             var: anchor_var.clone(),
                             label,
+                            early_limit: None,
                         }
                     }
                     AnchorScan::AllNodesScan => PhysicalPlan::AllNodesScan {
                         var: anchor_var.clone(),
+                        early_limit: None,
                     },
                 };
 
@@ -1238,7 +2268,6 @@ impl Planner {
                     .map(|i| i.labels.clone())
                     .unwrap_or_default();
 
-                // Remove redundant HasLabel predicates for labels enforced directly by Expand.
                 for l in &to_labels {
                     remove_redundant_has_label(&mut remaining_predicates, &to_var, l);
                 }
@@ -1251,23 +2280,33 @@ impl Planner {
                 edges[edge_idx].expanded = true;
                 edges[edge_idx].expanded_reversed = !expand_from_left;
 
+                sub_bound.insert(to_var.clone());
+                if let Some(ev) = &edge_var {
+                    sub_bound.insert(ev.clone());
+                }
+
+                // Fuse predicates that are newly evaluable right into Expand / VarLengthExpand!
+                let post_filter = extract_applicable_predicate(&sub_bound, &mut remaining_predicates);
+
                 subplan = match length {
                     None => PhysicalPlan::Expand {
                         input: Box::new(subplan),
                         from_var,
-                        to_var: to_var.clone(),
-                        edge_var: edge_var.clone(),
+                        to_var,
+                        edge_var,
                         direction: dir,
                         rel_types,
                         to_labels,
                         target_bound,
                         edge_properties,
+                        post_filter,
+                        early_limit: None,
                     },
                     Some(len_spec) => PhysicalPlan::VarLengthExpand {
                         input: Box::new(subplan),
                         from_var,
-                        to_var: to_var.clone(),
-                        edge_list_var: edge_var.clone(),
+                        to_var,
+                        edge_list_var: edge_var,
                         direction: dir,
                         rel_types,
                         min_hops: len_spec.min,
@@ -1275,13 +2314,10 @@ impl Planner {
                         to_labels,
                         target_bound,
                         edge_properties,
+                        post_filter,
+                        early_limit: None,
                     },
                 };
-
-                sub_bound.insert(to_var);
-                if let Some(ev) = edge_var {
-                    sub_bound.insert(ev);
-                }
 
                 // Emit BindPath for any path whose segments are now all expanded.
                 for pd in &mut path_defs {
@@ -1311,7 +2347,7 @@ impl Planner {
                     }
                 }
 
-                // Push down any filters that are now fully bound.
+                // Push down any predicates that newly reference path_var.
                 subplan = pushdown_applicable_filters(subplan, &sub_bound, &mut remaining_predicates);
             }
 
@@ -1348,15 +2384,115 @@ impl Planner {
             }
         }
 
-        // Attach any leftover predicates (e.g., constant predicates like `1 = 2`).
+        // Emit ShortestPath operators once both endpoints are bound.
+        for sp in shortest_path_defs {
+            if let Some(pv) = &sp.path_var {
+                bound_vars.insert(pv.clone());
+            }
+            if let Some(ev) = &sp.edge_list_var {
+                bound_vars.insert(ev.clone());
+            }
+            let post_filter = extract_applicable_predicate(&bound_vars, &mut remaining_predicates);
+            current_plan = PhysicalPlan::ShortestPath {
+                input: Box::new(current_plan),
+                from_var: sp.from_var,
+                to_var: sp.to_var,
+                path_var: sp.path_var,
+                edge_list_var: sp.edge_list_var,
+                direction: sp.direction,
+                rel_types: sp.rel_types,
+                min_hops: sp.min_hops,
+                max_hops: sp.max_hops,
+                edge_properties: sp.edge_properties,
+                post_filter,
+                early_limit: None,
+            };
+        }
+
+        // Attach any leftover predicates (e.g., constant predicates like `1 = 2`, or EXISTS with local vars).
         if let Some(rest) = PlanExpr::and_all(remaining_predicates) {
             current_plan = PhysicalPlan::Filter {
                 input: Box::new(current_plan),
                 predicate: rest,
+                early_limit: None,
             };
         }
 
         Ok((current_plan, bound_vars))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_with<S: GraphStore>(
+        &self,
+        store: &S,
+        input: &LogicalPlan,
+        distinct: bool,
+        items: &[ReturnSpec],
+        order_by: &[SortSpec],
+        skip: Option<&PlanExpr>,
+        limit: Option<&PlanExpr>,
+        where_clause: Option<&PlanExpr>,
+        ctx: &mut PlanBuildContext,
+    ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
+        let (mut plan, bound_vars) = self.plan_node(store, input, ctx)?;
+        let expanded_items = expand_wildcards(items, &bound_vars, "WITH")?;
+
+        let has_aggregate = expanded_items.iter().any(|i| i.expr.contains_aggregate())
+            || order_by.iter().any(|s| s.expr.contains_aggregate());
+
+        let (proj_items, sort_items) = if has_aggregate {
+            build_aggregate_stage(&mut plan, &expanded_items, order_by, ctx)?
+        } else {
+            (expanded_items, order_by.to_vec())
+        };
+
+        let keep_vars: Vec<String> = proj_items.iter().map(|i| i.output_name.clone()).collect();
+        let needs_deferred_scope = !sort_items.is_empty() && !distinct && !has_aggregate;
+
+        plan = PhysicalPlan::WithProject {
+            input: Box::new(plan),
+            items: proj_items,
+            keep_input_bindings: needs_deferred_scope,
+        };
+
+        if distinct {
+            plan = PhysicalPlan::Distinct {
+                input: Box::new(plan),
+            };
+        }
+
+        if !sort_items.is_empty() {
+            plan = PhysicalPlan::Sort {
+                input: Box::new(plan),
+                items: sort_items,
+            };
+        }
+
+        if skip.is_some() || limit.is_some() {
+            plan = PhysicalPlan::SkipLimit {
+                input: Box::new(plan),
+                skip: skip.cloned(),
+                limit: limit.cloned(),
+            };
+        }
+
+        if needs_deferred_scope {
+            plan = PhysicalPlan::ResetScope {
+                input: Box::new(plan),
+                keep_vars: keep_vars.clone(),
+            };
+        }
+
+        if let Some(pred) = where_clause {
+            plan = PhysicalPlan::Filter {
+                input: Box::new(plan),
+                predicate: pred.clone(),
+                early_limit: None,
+            };
+        }
+
+        let new_bound: BTreeSet<String> = keep_vars.into_iter().collect();
+        Ok((plan, new_bound))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1367,73 +2503,20 @@ impl Planner {
         distinct: bool,
         items: &[ReturnSpec],
         order_by: &[SortSpec],
-        skip: Option<usize>,
-        limit: Option<usize>,
+        skip: Option<&PlanExpr>,
+        limit: Option<&PlanExpr>,
         ctx: &mut PlanBuildContext,
     ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
         let (mut plan, bound_vars) = self.plan_node(store, input, ctx)?;
+        let expanded_items = expand_wildcards(items, &bound_vars, "RETURN")?;
 
-        let has_aggregate = items.iter().any(|i| i.expr.contains_aggregate())
+        let has_aggregate = expanded_items.iter().any(|i| i.expr.contains_aggregate())
             || order_by.iter().any(|s| s.expr.contains_aggregate());
 
         let (proj_items, sort_items) = if has_aggregate {
-            let mut group_by: Vec<(String, PlanExpr)> = Vec::new();
-            let mut aggregates: Vec<(String, AggregateExpr)> = Vec::new();
-            let mut rewritten_items = Vec::with_capacity(items.len());
-
-            for item in items {
-                if item.expr.contains_aggregate() {
-                    let rewritten_expr = rewrite_aggregate_expr(
-                        &item.expr,
-                        &mut group_by,
-                        &mut aggregates,
-                        ctx,
-                    )?;
-                    rewritten_items.push(ReturnSpec {
-                        expr: rewritten_expr,
-                        alias: item.alias.clone(),
-                        output_name: item.output_name.clone(),
-                    });
-                } else {
-                    let grp_key = find_or_insert_group_key(&mut group_by, &item.expr, ctx);
-                    rewritten_items.push(ReturnSpec {
-                        expr: PlanExpr::Variable(grp_key),
-                        alias: item.alias.clone(),
-                        output_name: item.output_name.clone(),
-                    });
-                }
-            }
-
-            // Collect explicit alias names so ORDER BY can reference them directly.
-            let aliases: BTreeSet<String> = items
-                .iter()
-                .filter_map(|i| i.alias.clone())
-                .collect();
-
-            let mut rewritten_sort = Vec::with_capacity(order_by.len());
-            for s in order_by {
-                let expr = rewrite_sort_after_aggregate(
-                    &s.expr,
-                    &aliases,
-                    &mut group_by,
-                    &mut aggregates,
-                    ctx,
-                )?;
-                rewritten_sort.push(SortSpec {
-                    expr,
-                    ascending: s.ascending,
-                });
-            }
-
-            plan = PhysicalPlan::Aggregate {
-                input: Box::new(plan),
-                group_by,
-                aggregates,
-            };
-
-            (rewritten_items, rewritten_sort)
+            build_aggregate_stage(&mut plan, &expanded_items, order_by, ctx)?
         } else {
-            (items.to_vec(), order_by.to_vec())
+            (expanded_items, order_by.to_vec())
         };
 
         plan = PhysicalPlan::Project {
@@ -1457,12 +2540,536 @@ impl Planner {
         if skip.is_some() || limit.is_some() {
             plan = PhysicalPlan::SkipLimit {
                 input: Box::new(plan),
-                skip,
-                limit,
+                skip: skip.cloned(),
+                limit: limit.cloned(),
             };
         }
 
         Ok((plan, bound_vars))
+    }
+}
+
+fn expand_wildcards(
+    items: &[ReturnSpec],
+    bound_vars: &BTreeSet<String>,
+    clause_name: &str,
+) -> Result<Vec<ReturnSpec>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if matches!(item.expr, PlanExpr::Wildcard) {
+            let visible: Vec<&String> = bound_vars
+                .iter()
+                .filter(|v| !v.starts_with("__"))
+                .collect();
+            if visible.is_empty() {
+                return Err(GraphError::Planning(format!(
+                    "{clause_name} * cannot be used when no variables are in scope"
+                )));
+            }
+            for var in visible {
+                out.push(ReturnSpec {
+                    expr: PlanExpr::Variable(var.clone()),
+                    alias: None,
+                    output_name: var.clone(),
+                });
+            }
+        } else {
+            out.push(item.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn build_aggregate_stage(
+    plan: &mut PhysicalPlan,
+    items: &[ReturnSpec],
+    order_by: &[SortSpec],
+    ctx: &mut PlanBuildContext,
+) -> Result<(Vec<ReturnSpec>, Vec<SortSpec>)> {
+    let mut group_by: Vec<(String, PlanExpr)> = Vec::new();
+    let mut aggregates: Vec<(String, AggregateExpr)> = Vec::new();
+    let mut rewritten_items = Vec::with_capacity(items.len());
+
+    for item in items {
+        if item.expr.contains_aggregate() {
+            let rewritten_expr =
+                rewrite_aggregate_expr(&item.expr, &mut group_by, &mut aggregates, ctx)?;
+            rewritten_items.push(ReturnSpec {
+                expr: rewritten_expr,
+                alias: item.alias.clone(),
+                output_name: item.output_name.clone(),
+            });
+        } else {
+            let grp_key = find_or_insert_group_key(&mut group_by, &item.expr, ctx);
+            rewritten_items.push(ReturnSpec {
+                expr: PlanExpr::Variable(grp_key),
+                alias: item.alias.clone(),
+                output_name: item.output_name.clone(),
+            });
+        }
+    }
+
+    let aliases: BTreeSet<String> = items
+        .iter()
+        .filter_map(|i| i.alias.clone())
+        .collect();
+
+    let mut rewritten_sort = Vec::with_capacity(order_by.len());
+    for s in order_by {
+        let expr = rewrite_sort_after_aggregate(
+            &s.expr,
+            &aliases,
+            &mut group_by,
+            &mut aggregates,
+            ctx,
+        )?;
+        rewritten_sort.push(SortSpec {
+            expr,
+            ascending: s.ascending,
+        });
+    }
+
+    let prev = std::mem::replace(plan, PhysicalPlan::SingleRow);
+    *plan = PhysicalPlan::Aggregate {
+        input: Box::new(prev),
+        group_by,
+        aggregates,
+    };
+
+    Ok((rewritten_items, rewritten_sort))
+}
+
+/// Post-planning physical optimization pass:
+/// 1. Fuses `Filter` directly into `Expand`, `VarLengthExpand`, and `ShortestPath`.
+/// 2. Combines stacked `Filter` nodes.
+/// 3. Pushes `early_limit` down from `SkipLimit` through 1-to-1 operators into the nearest
+///    filter-complete scan / expand / filter operator (never past unfused filters, `Sort`,
+///    `Distinct`, `Aggregate`, or mutations).
+fn optimize_physical_plan(plan: PhysicalPlan) -> PhysicalPlan {
+    let plan = match plan {
+        PhysicalPlan::Filter {
+            input,
+            predicate,
+            early_limit,
+        } => {
+            let opt_in = optimize_physical_plan(*input);
+            match opt_in {
+                PhysicalPlan::Expand {
+                    input: exp_in,
+                    from_var,
+                    to_var,
+                    edge_var,
+                    direction,
+                    rel_types,
+                    to_labels,
+                    target_bound,
+                    edge_properties,
+                    post_filter,
+                    early_limit: exp_lim,
+                } => PhysicalPlan::Expand {
+                    input: exp_in,
+                    from_var,
+                    to_var,
+                    edge_var,
+                    direction,
+                    rel_types,
+                    to_labels,
+                    target_bound,
+                    edge_properties,
+                    post_filter: PlanExpr::combine_opt(post_filter, Some(predicate)),
+                    early_limit: combine_limits(exp_lim, early_limit),
+                },
+                PhysicalPlan::VarLengthExpand {
+                    input: exp_in,
+                    from_var,
+                    to_var,
+                    edge_list_var,
+                    direction,
+                    rel_types,
+                    min_hops,
+                    max_hops,
+                    to_labels,
+                    target_bound,
+                    edge_properties,
+                    post_filter,
+                    early_limit: exp_lim,
+                } => PhysicalPlan::VarLengthExpand {
+                    input: exp_in,
+                    from_var,
+                    to_var,
+                    edge_list_var,
+                    direction,
+                    rel_types,
+                    min_hops,
+                    max_hops,
+                    to_labels,
+                    target_bound,
+                    edge_properties,
+                    post_filter: PlanExpr::combine_opt(post_filter, Some(predicate)),
+                    early_limit: combine_limits(exp_lim, early_limit),
+                },
+                PhysicalPlan::ShortestPath {
+                    input: sp_in,
+                    from_var,
+                    to_var,
+                    path_var,
+                    edge_list_var,
+                    direction,
+                    rel_types,
+                    min_hops,
+                    max_hops,
+                    edge_properties,
+                    post_filter,
+                    early_limit: sp_lim,
+                } => PhysicalPlan::ShortestPath {
+                    input: sp_in,
+                    from_var,
+                    to_var,
+                    path_var,
+                    edge_list_var,
+                    direction,
+                    rel_types,
+                    min_hops,
+                    max_hops,
+                    edge_properties,
+                    post_filter: PlanExpr::combine_opt(post_filter, Some(predicate)),
+                    early_limit: combine_limits(sp_lim, early_limit),
+                },
+                PhysicalPlan::Filter {
+                    input: inner_in,
+                    predicate: inner_pred,
+                    early_limit: inner_lim,
+                } => PhysicalPlan::Filter {
+                    input: inner_in,
+                    predicate: PlanExpr::Binary {
+                        left: Box::new(inner_pred),
+                        op: PlanBinaryOp::And,
+                        right: Box::new(predicate),
+                    },
+                    early_limit: combine_limits(inner_lim, early_limit),
+                },
+                other => PhysicalPlan::Filter {
+                    input: Box::new(other),
+                    predicate,
+                    early_limit,
+                },
+            }
+        }
+
+        PhysicalPlan::Expand {
+            input,
+            from_var,
+            to_var,
+            edge_var,
+            direction,
+            rel_types,
+            to_labels,
+            target_bound,
+            edge_properties,
+            post_filter,
+            early_limit,
+        } => PhysicalPlan::Expand {
+            input: Box::new(optimize_physical_plan(*input)),
+            from_var,
+            to_var,
+            edge_var,
+            direction,
+            rel_types,
+            to_labels,
+            target_bound,
+            edge_properties,
+            post_filter,
+            early_limit,
+        },
+
+        PhysicalPlan::VarLengthExpand {
+            input,
+            from_var,
+            to_var,
+            edge_list_var,
+            direction,
+            rel_types,
+            min_hops,
+            max_hops,
+            to_labels,
+            target_bound,
+            edge_properties,
+            post_filter,
+            early_limit,
+        } => PhysicalPlan::VarLengthExpand {
+            input: Box::new(optimize_physical_plan(*input)),
+            from_var,
+            to_var,
+            edge_list_var,
+            direction,
+            rel_types,
+            min_hops,
+            max_hops,
+            to_labels,
+            target_bound,
+            edge_properties,
+            post_filter,
+            early_limit,
+        },
+
+        PhysicalPlan::ShortestPath {
+            input,
+            from_var,
+            to_var,
+            path_var,
+            edge_list_var,
+            direction,
+            rel_types,
+            min_hops,
+            max_hops,
+            edge_properties,
+            post_filter,
+            early_limit,
+        } => PhysicalPlan::ShortestPath {
+            input: Box::new(optimize_physical_plan(*input)),
+            from_var,
+            to_var,
+            path_var,
+            edge_list_var,
+            direction,
+            rel_types,
+            min_hops,
+            max_hops,
+            edge_properties,
+            post_filter,
+            early_limit,
+        },
+
+        PhysicalPlan::BindPath {
+            input,
+            path_var,
+            start_var,
+            segments,
+        } => PhysicalPlan::BindPath {
+            input: Box::new(optimize_physical_plan(*input)),
+            path_var,
+            start_var,
+            segments,
+        },
+
+        PhysicalPlan::CartesianProduct { left, right } => PhysicalPlan::CartesianProduct {
+            left: Box::new(optimize_physical_plan(*left)),
+            right: Box::new(optimize_physical_plan(*right)),
+        },
+
+        PhysicalPlan::OptionalMatch {
+            input,
+            inner,
+            new_vars,
+        } => PhysicalPlan::OptionalMatch {
+            input: Box::new(optimize_physical_plan(*input)),
+            inner: Box::new(optimize_physical_plan(*inner)),
+            new_vars,
+        },
+
+        PhysicalPlan::WithProject {
+            input,
+            items,
+            keep_input_bindings,
+        } => PhysicalPlan::WithProject {
+            input: Box::new(optimize_physical_plan(*input)),
+            items,
+            keep_input_bindings,
+        },
+
+        PhysicalPlan::ResetScope { input, keep_vars } => PhysicalPlan::ResetScope {
+            input: Box::new(optimize_physical_plan(*input)),
+            keep_vars,
+        },
+
+        PhysicalPlan::Unwind { input, expr, alias } => PhysicalPlan::Unwind {
+            input: Box::new(optimize_physical_plan(*input)),
+            expr,
+            alias,
+        },
+
+        PhysicalPlan::MergeOp {
+            input,
+            pattern,
+            match_plan,
+            on_create,
+            on_match,
+        } => PhysicalPlan::MergeOp {
+            input: Box::new(optimize_physical_plan(*input)),
+            pattern,
+            match_plan: Box::new(optimize_physical_plan(*match_plan)),
+            on_create,
+            on_match,
+        },
+
+        PhysicalPlan::CreateOp { input, patterns } => PhysicalPlan::CreateOp {
+            input: Box::new(optimize_physical_plan(*input)),
+            patterns,
+        },
+
+        PhysicalPlan::SetOp { input, items } => PhysicalPlan::SetOp {
+            input: Box::new(optimize_physical_plan(*input)),
+            items,
+        },
+
+        PhysicalPlan::RemoveOp { input, items } => PhysicalPlan::RemoveOp {
+            input: Box::new(optimize_physical_plan(*input)),
+            items,
+        },
+
+        PhysicalPlan::DeleteOp {
+            input,
+            detach,
+            exprs,
+        } => PhysicalPlan::DeleteOp {
+            input: Box::new(optimize_physical_plan(*input)),
+            detach,
+            exprs,
+        },
+
+        PhysicalPlan::Project { input, items } => PhysicalPlan::Project {
+            input: Box::new(optimize_physical_plan(*input)),
+            items,
+        },
+
+        PhysicalPlan::Aggregate {
+            input,
+            group_by,
+            aggregates,
+        } => PhysicalPlan::Aggregate {
+            input: Box::new(optimize_physical_plan(*input)),
+            group_by,
+            aggregates,
+        },
+
+        PhysicalPlan::Distinct { input } => PhysicalPlan::Distinct {
+            input: Box::new(optimize_physical_plan(*input)),
+        },
+
+        PhysicalPlan::Sort { input, items } => PhysicalPlan::Sort {
+            input: Box::new(optimize_physical_plan(*input)),
+            items,
+        },
+
+        PhysicalPlan::SkipLimit { input, skip, limit } => {
+            let mut opt_in = optimize_physical_plan(*input);
+            if let Some(needed) = try_static_needed(skip.as_ref(), limit.as_ref()) {
+                try_push_early_limit(&mut opt_in, needed);
+            }
+            PhysicalPlan::SkipLimit {
+                input: Box::new(opt_in),
+                skip,
+                limit,
+            }
+        }
+
+        PhysicalPlan::Union { left, right, all } => PhysicalPlan::Union {
+            left: Box::new(optimize_physical_plan(*left)),
+            right: Box::new(optimize_physical_plan(*right)),
+            all,
+        },
+
+        leaf => leaf,
+    };
+
+    plan
+}
+
+fn combine_limits(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn try_static_needed(skip: Option<&PlanExpr>, limit: Option<&PlanExpr>) -> Option<usize> {
+    let lim_val = limit?.try_eval_const()?.as_i64()?;
+    if lim_val < 0 {
+        return None;
+    }
+    let skip_val = match skip {
+        None => 0_i64,
+        Some(se) => {
+            let v = se.try_eval_const()?.as_i64()?;
+            if v < 0 {
+                return None;
+            }
+            v
+        }
+    };
+    Some((skip_val as usize).saturating_add(lim_val as usize))
+}
+
+/// Pushes an early-stop row limit down through strictly 1-to-1 operators (`Project`, `WithProject`,
+/// `ResetScope`, `BindPath`) into the first operator whose output rows have already passed all
+/// filters (`Expand`, `VarLengthExpand`, `ShortestPath`, `Filter`, or leaf scans).
+///
+/// Correctness invariant: NEVER pushes `needed` below an unfused `Filter`, `Sort`, `Distinct`,
+/// `Aggregate`, `CartesianProduct`, `OptionalMatch`, `Unwind`, `Union`, or mutation operator.
+fn try_push_early_limit(plan: &mut PhysicalPlan, needed: usize) {
+    match plan {
+        PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::WithProject { input, .. }
+        | PhysicalPlan::ResetScope { input, .. }
+        | PhysicalPlan::BindPath { input, .. } => {
+            try_push_early_limit(input, needed);
+        }
+        PhysicalPlan::AllNodesScan { early_limit, .. }
+        | PhysicalPlan::LabelScan { early_limit, .. }
+        | PhysicalPlan::PropertyIndexSeek { early_limit, .. }
+        | PhysicalPlan::Filter { early_limit, .. }
+        | PhysicalPlan::Expand { early_limit, .. }
+        | PhysicalPlan::VarLengthExpand { early_limit, .. }
+        | PhysicalPlan::ShortestPath { early_limit, .. } => {
+            *early_limit = combine_limits(*early_limit, Some(needed));
+        }
+        // Pipeline breakers, mutations, and multi-row join/union operators stop pushdown.
+        PhysicalPlan::SingleRow
+        | PhysicalPlan::Argument
+        | PhysicalPlan::CartesianProduct { .. }
+        | PhysicalPlan::OptionalMatch { .. }
+        | PhysicalPlan::Unwind { .. }
+        | PhysicalPlan::MergeOp { .. }
+        | PhysicalPlan::CreateOp { .. }
+        | PhysicalPlan::SetOp { .. }
+        | PhysicalPlan::RemoveOp { .. }
+        | PhysicalPlan::DeleteOp { .. }
+        | PhysicalPlan::CreateIndexOp { .. }
+        | PhysicalPlan::DropIndexOp { .. }
+        | PhysicalPlan::Aggregate { .. }
+        | PhysicalPlan::Distinct { .. }
+        | PhysicalPlan::Sort { .. }
+        | PhysicalPlan::SkipLimit { .. }
+        | PhysicalPlan::Union { .. } => {}
+    }
+}
+
+pub(crate) fn physical_output_columns(plan: &PhysicalPlan) -> Vec<String> {
+    match plan {
+        PhysicalPlan::Project { items, .. } => items.iter().map(|i| i.output_name.clone()).collect(),
+        PhysicalPlan::Distinct { input }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::SkipLimit { input, .. } => physical_output_columns(input),
+        PhysicalPlan::Union { left, .. } => physical_output_columns(left),
+        _ => Vec::new(),
+    }
+}
+
+fn collect_pattern_defined_vars(pat: &PatternSpec, out: &mut BTreeSet<String>) {
+    if let Some(pv) = &pat.path_var {
+        out.insert(pv.clone());
+    }
+    if let Some(nv) = &pat.start.variable {
+        out.insert(nv.clone());
+    }
+    for (rel, node) in &pat.segments {
+        if let Some(rv) = &rel.variable {
+            out.insert(rv.clone());
+        }
+        if let Some(nv) = &node.variable {
+            out.insert(nv.clone());
+        }
     }
 }
 
@@ -1527,6 +3134,19 @@ struct PlannedPathDef {
 }
 
 #[derive(Debug)]
+struct PlannedShortestPath {
+    path_var: Option<String>,
+    from_var: String,
+    to_var: String,
+    edge_list_var: Option<String>,
+    direction: Direction,
+    rel_types: Vec<String>,
+    min_hops: usize,
+    max_hops: Option<usize>,
+    edge_properties: Vec<(String, PlanExpr)>,
+}
+
+#[derive(Debug)]
 enum AnchorScan {
     PropertyIndexSeek {
         label: String,
@@ -1548,7 +3168,7 @@ struct AnchorCandidate {
     tier: u8,
     /// Estimated rows touched.
     cardinality: usize,
-    /// Tie-breaker: higher selectivity (more single-var predicates) lowers rank.
+    /// Tie-breaker: higher selectivity (equality predicate on anchor) lowers rank.
     has_eq_filter: bool,
 }
 
@@ -1678,7 +3298,6 @@ fn estimate_anchor<S: GraphStore>(
         .map(|i| i.labels.as_slice())
         .unwrap_or(&[]);
 
-    // Collect equality predicates targeting `var`.
     let mut eq_preds: Vec<(usize, &str, PropertyValue)> = Vec::new();
     for (idx, pred) in predicates.iter().enumerate() {
         if let Some((pvar, key, val)) = extract_var_prop_eq(pred) {
@@ -1689,7 +3308,6 @@ fn estimate_anchor<S: GraphStore>(
     }
     let has_eq_filter = !eq_preds.is_empty();
 
-    // 1. Check for secondary PropertyIndexSeek across all `(label, eq_prop)` pairs.
     let mut best_seek: Option<(usize, String, String, PropertyValue, usize)> = None;
     for label in labels {
         let lcount = store.label_count(label);
@@ -1727,7 +3345,6 @@ fn estimate_anchor<S: GraphStore>(
         };
     }
 
-    // 2. Otherwise pick the label with the smallest `store.label_count(label)`.
     if let Some((best_label, best_count)) = labels
         .iter()
         .map(|l| (l, store.label_count(l)))
@@ -1744,7 +3361,6 @@ fn estimate_anchor<S: GraphStore>(
         };
     }
 
-    // 3. Fallback: full node scan.
     AnchorCandidate {
         var: var.to_owned(),
         scan: AnchorScan::AllNodesScan,
@@ -1815,11 +3431,10 @@ fn add_extra_label_filters(
     }
 }
 
-fn pushdown_applicable_filters(
-    plan: PhysicalPlan,
+fn extract_applicable_predicate(
     bound_vars: &BTreeSet<String>,
     remaining_predicates: &mut Vec<PlanExpr>,
-) -> PhysicalPlan {
+) -> Option<PlanExpr> {
     let mut pushed = Vec::new();
     let mut kept = Vec::new();
 
@@ -1833,11 +3448,19 @@ fn pushdown_applicable_filters(
     }
 
     *remaining_predicates = kept;
+    PlanExpr::and_all(pushed)
+}
 
-    match PlanExpr::and_all(pushed) {
+fn pushdown_applicable_filters(
+    plan: PhysicalPlan,
+    bound_vars: &BTreeSet<String>,
+    remaining_predicates: &mut Vec<PlanExpr>,
+) -> PhysicalPlan {
+    match extract_applicable_predicate(bound_vars, remaining_predicates) {
         Some(predicate) => PhysicalPlan::Filter {
             input: Box::new(plan),
             predicate,
+            early_limit: None,
         },
         None => plan,
     }
@@ -1870,8 +3493,6 @@ fn pick_next_edge<S: GraphStore>(
             (false, &edge.left, false)
         };
 
-        // Prefer: (1) fixed-length over var-length, (2) cycle-closing edges (both bound),
-        // (3) targets with smaller label cardinality.
         let is_var_len = u8::from(edge.length.is_some());
         let not_cycle_close = u8::from(!both_bound);
         let target_card = node_infos
@@ -1920,6 +3541,22 @@ fn validate_create_patterns(patterns: &[PatternSpec]) -> Result<()> {
     Ok(())
 }
 
+fn validate_merge_pattern(pat: &PatternSpec) -> Result<()> {
+    for (rel, _node) in &pat.segments {
+        if rel.length.is_some() {
+            return Err(GraphError::Planning(
+                "variable-length relationships are not allowed in MERGE".to_owned(),
+            ));
+        }
+        if rel.rel_types.len() != 1 {
+            return Err(GraphError::Planning(
+                "MERGE relationships must specify exactly one relationship type".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn find_or_insert_group_key(
     group_by: &mut Vec<(String, PlanExpr)>,
     expr: &PlanExpr,
@@ -1961,10 +3598,10 @@ fn rewrite_aggregate_expr(
             name,
             distinct,
             args,
-        } if name.eq_ignore_ascii_case("count") => {
+        } if is_aggregate_function_name(name) => {
             if args.len() != 1 {
                 return Err(GraphError::Planning(format!(
-                    "count() expects 1 argument, got {}",
+                    "{name}() expects 1 argument, got {}",
                     args.len()
                 )));
             }
@@ -1973,14 +3610,33 @@ fn rewrite_aggregate_expr(
                     "nested aggregate functions are not allowed".to_owned(),
                 ));
             }
-            let key = find_or_insert_aggregate(
-                aggregates,
+            let inner = args[0].clone();
+            let agg = if name.eq_ignore_ascii_case("count") {
                 AggregateExpr::Count {
-                    expr: args[0].clone(),
+                    expr: inner,
                     distinct: *distinct,
-                },
-                ctx,
-            );
+                }
+            } else if name.eq_ignore_ascii_case("sum") {
+                AggregateExpr::Sum {
+                    expr: inner,
+                    distinct: *distinct,
+                }
+            } else if name.eq_ignore_ascii_case("avg") {
+                AggregateExpr::Avg {
+                    expr: inner,
+                    distinct: *distinct,
+                }
+            } else if name.eq_ignore_ascii_case("min") {
+                AggregateExpr::Min { expr: inner }
+            } else if name.eq_ignore_ascii_case("max") {
+                AggregateExpr::Max { expr: inner }
+            } else {
+                AggregateExpr::Collect {
+                    expr: inner,
+                    distinct: *distinct,
+                }
+            };
+            let key = find_or_insert_aggregate(aggregates, agg, ctx);
             Ok(PlanExpr::Variable(key))
         }
         other if !other.contains_aggregate() => {
@@ -2014,6 +3670,104 @@ fn rewrite_aggregate_expr(
             }
             Ok(PlanExpr::List(out))
         }
+        PlanExpr::Map(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.push((
+                    k.clone(),
+                    rewrite_aggregate_expr(v, group_by, aggregates, ctx)?,
+                ));
+            }
+            Ok(PlanExpr::Map(out))
+        }
+        PlanExpr::Index { expr: inner, index } => Ok(PlanExpr::Index {
+            expr: Box::new(rewrite_aggregate_expr(inner, group_by, aggregates, ctx)?),
+            index: Box::new(rewrite_aggregate_expr(index, group_by, aggregates, ctx)?),
+        }),
+        PlanExpr::Slice {
+            expr: inner,
+            start,
+            end,
+        } => Ok(PlanExpr::Slice {
+            expr: Box::new(rewrite_aggregate_expr(inner, group_by, aggregates, ctx)?),
+            start: match start {
+                Some(s) => Some(Box::new(rewrite_aggregate_expr(
+                    s, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            },
+            end: match end {
+                Some(e) => Some(Box::new(rewrite_aggregate_expr(
+                    e, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            },
+        }),
+        PlanExpr::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            let op = match operand {
+                Some(o) => Some(Box::new(rewrite_aggregate_expr(
+                    o, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            };
+            let mut whens = Vec::with_capacity(when_clauses.len());
+            for (w, t) in when_clauses {
+                whens.push((
+                    rewrite_aggregate_expr(w, group_by, aggregates, ctx)?,
+                    rewrite_aggregate_expr(t, group_by, aggregates, ctx)?,
+                ));
+            }
+            let el = match else_expr {
+                Some(e) => Some(Box::new(rewrite_aggregate_expr(
+                    e, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            };
+            Ok(PlanExpr::Case {
+                operand: op,
+                when_clauses: whens,
+                else_expr: el,
+            })
+        }
+        PlanExpr::ListComprehension {
+            variable,
+            list,
+            filter,
+            map,
+        } => Ok(PlanExpr::ListComprehension {
+            variable: variable.clone(),
+            list: Box::new(rewrite_aggregate_expr(list, group_by, aggregates, ctx)?),
+            filter: match filter {
+                Some(f) => Some(Box::new(rewrite_aggregate_expr(
+                    f, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            },
+            map: match map {
+                Some(m) => Some(Box::new(rewrite_aggregate_expr(
+                    m, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            },
+        }),
+        PlanExpr::ListPredicate {
+            kind,
+            variable,
+            list,
+            predicate,
+        } => Ok(PlanExpr::ListPredicate {
+            kind: *kind,
+            variable: variable.clone(),
+            list: Box::new(rewrite_aggregate_expr(list, group_by, aggregates, ctx)?),
+            predicate: Box::new(rewrite_aggregate_expr(predicate, group_by, aggregates, ctx)?),
+        }),
+        PlanExpr::ExistsExpr(inner) => Ok(PlanExpr::ExistsExpr(Box::new(
+            rewrite_aggregate_expr(inner, group_by, aggregates, ctx)?,
+        ))),
         PlanExpr::FunctionCall {
             name,
             distinct,
@@ -2037,7 +3791,10 @@ fn rewrite_aggregate_expr(
             expr: Box::new(rewrite_aggregate_expr(inner, group_by, aggregates, ctx)?),
             label: label.clone(),
         }),
-        PlanExpr::Literal(_) | PlanExpr::Variable(_) => Ok(expr.clone()),
+        PlanExpr::Literal(_)
+        | PlanExpr::Variable(_)
+        | PlanExpr::Wildcard
+        | PlanExpr::ExistsPattern(_) => Ok(expr.clone()),
     }
 }
 
@@ -2075,6 +3832,59 @@ fn rewrite_sort_after_aggregate(
                 right, aliases, group_by, aggregates, ctx,
             )?),
         }),
+        PlanExpr::FunctionCall {
+            name,
+            distinct,
+            args,
+        } => {
+            let mut out = Vec::with_capacity(args.len());
+            for arg in args {
+                out.push(rewrite_sort_after_aggregate(
+                    arg, aliases, group_by, aggregates, ctx,
+                )?);
+            }
+            Ok(PlanExpr::FunctionCall {
+                name: name.clone(),
+                distinct: *distinct,
+                args: out,
+            })
+        }
+        PlanExpr::Property { expr: inner, key } => Ok(PlanExpr::Property {
+            expr: Box::new(rewrite_sort_after_aggregate(
+                inner, aliases, group_by, aggregates, ctx,
+            )?),
+            key: key.clone(),
+        }),
+        PlanExpr::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            let op = match operand {
+                Some(o) => Some(Box::new(rewrite_sort_after_aggregate(
+                    o, aliases, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            };
+            let mut whens = Vec::with_capacity(when_clauses.len());
+            for (w, t) in when_clauses {
+                whens.push((
+                    rewrite_sort_after_aggregate(w, aliases, group_by, aggregates, ctx)?,
+                    rewrite_sort_after_aggregate(t, aliases, group_by, aggregates, ctx)?,
+                ));
+            }
+            let el = match else_expr {
+                Some(e) => Some(Box::new(rewrite_sort_after_aggregate(
+                    e, aliases, group_by, aggregates, ctx,
+                )?)),
+                None => None,
+            };
+            Ok(PlanExpr::Case {
+                operand: op,
+                when_clauses: whens,
+                else_expr: el,
+            })
+        }
         _ => Ok(expr.clone()),
     }
 }

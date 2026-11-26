@@ -14,11 +14,11 @@ Bu skill, `crates/graph-storage` içinde veri yapısı, indeks veya WAL (Write-A
 - Crash-recovery veya `fsync` politikasını değiştirirken.
 
 ## Gerçek Dosya Haritası ve Semboller
-- `crates/graph-core/src/store.rs` — `GraphStore` trait sözleşmesi (`for_each_*`, `create_*_batch`, `has_property_index`, `for_each_node_by_property`)
+- `crates/graph-core/src/store.rs` — `GraphStore` trait sözleşmesi (`for_each_*`, `create_*_batch`, `has_property_index`, `create_property_index`, `drop_property_index`, `list_labels`, `list_rel_types`, `list_property_indexes`, `for_each_node_by_property`)
 - `crates/graph-storage/src/lib.rs` — Kök re-export'lar (`InMemoryGraphStore`, `StorageConfig`, `SyncMode`, `WalRecord`, vb.)
 - `crates/graph-storage/src/config.rs` — `StorageConfig::{in_memory, persistent}`, `SyncMode::{Fsync, Buffered}` (varsayılan: `Fsync`)
-- `crates/graph-storage/src/store.rs` — `InMemoryGraphStore` (yoğun arena, interned `rel_type_id` komşuluk listeleri, canlı yazma + WAL replay için paylaşılan `apply_*` yardımcıları, `create_property_index`, `drop_property_index`)
-- `crates/graph-storage/src/index.rs` — `NodeIdSet`, `LabelIndex`, `IndexKey`, `PropertyIndex`
+- `crates/graph-storage/src/store.rs` — `InMemoryGraphStore` (yoğun arena, interned `rel_type_id` komşuluk listeleri, canlı yazma + WAL replay için paylaşılan `apply_*` yardımcıları, `create_property_index`, `drop_property_index`, `GraphStore` indeks/meta veri metodları `list_labels`/`list_property_indexes`)
+- `crates/graph-storage/src/index.rs` — `NodeIdSet`, `LabelIndex` (`list_counts`), `IndexKey`, `PropertyIndex` (`list_indexes`)
 - `crates/graph-storage/src/wal.rs` — CRC32 korumalı ikili WAL (`WAL_MAGIC`, `WAL_VERSION`, `WAL_HEADER_LEN`, `WAL_FRAME_HEADER_LEN`, `WalRecord`, `encode_record`, `decode_record`, ödünç alınmış sıfır-klonlu yazıcılar)
 - `crates/graph-storage/tests/storage_tests.rs` — Kapsamlı kalıcılık, indeks ve crash-recovery entegrasyon testleri
 

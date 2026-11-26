@@ -3,12 +3,13 @@
 use graph_core::{Edge, EdgeId, Node, NodeId, PropertyValue};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Runtime value produced by Cypher expression evaluation and returned in query result cells.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EvalValue {
-    /// Scalar or list property value (including `PropertyValue::Null`).
+    /// Scalar or scalar-list property value (including `PropertyValue::Null`).
     Scalar(PropertyValue),
     /// Full materialized graph node.
     Node(Node),
@@ -21,6 +22,10 @@ pub enum EvalValue {
         /// Ordered edge identifiers traversed along the path.
         edges: Vec<EdgeId>,
     },
+    /// First-class Cypher map literal or `properties(...)` result.
+    Map(BTreeMap<String, EvalValue>),
+    /// Heterogeneous list containing non-scalar values (e.g. nodes, relationships, maps, or paths).
+    List(Vec<EvalValue>),
 }
 
 impl EvalValue {
@@ -30,10 +35,33 @@ impl EvalValue {
         Self::Scalar(PropertyValue::Null)
     }
 
+    /// Constructs a Cypher list value, collapsing to `Scalar(PropertyValue::List)` when all
+    /// elements are scalar property values (preserving compatibility with property storage).
+    pub fn from_list(items: Vec<Self>) -> Self {
+        if items.iter().all(|v| matches!(v, Self::Scalar(_))) {
+            let scalars = items
+                .into_iter()
+                .filter_map(|v| match v {
+                    Self::Scalar(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            Self::Scalar(PropertyValue::List(scalars))
+        } else {
+            Self::List(items)
+        }
+    }
+
     /// Returns `true` if this value is `EvalValue::Scalar(PropertyValue::Null)`.
     #[inline]
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Scalar(PropertyValue::Null))
+    }
+
+    /// Returns `true` if this value is either a scalar list or heterogeneous `EvalValue::List`.
+    #[inline]
+    pub const fn is_list(&self) -> bool {
+        matches!(self, Self::List(_) | Self::Scalar(PropertyValue::List(_)))
     }
 
     /// Returns the underlying `PropertyValue` if this is `EvalValue::Scalar`.
@@ -68,6 +96,26 @@ impl EvalValue {
     pub fn as_path(&self) -> Option<(&[NodeId], &[EdgeId])> {
         match self {
             Self::Path { nodes, edges } => Some((nodes.as_slice(), edges.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// Returns the underlying map if this is `EvalValue::Map`.
+    #[inline]
+    pub const fn as_map(&self) -> Option<&BTreeMap<String, EvalValue>> {
+        match self {
+            Self::Map(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Converts either a scalar list or heterogeneous list into a `Vec<EvalValue>`.
+    pub fn to_list_items(&self) -> Option<Vec<Self>> {
+        match self {
+            Self::List(items) => Some(items.clone()),
+            Self::Scalar(PropertyValue::List(items)) => {
+                Some(items.iter().cloned().map(Self::Scalar).collect())
+            }
             _ => None,
         }
     }
@@ -116,6 +164,8 @@ impl EvalValue {
             Self::Node(_) => "Node",
             Self::Edge(_) => "Relationship",
             Self::Path { .. } => "Path",
+            Self::Map(_) => "Map",
+            Self::List(_) => "List",
         }
     }
 
@@ -138,20 +188,50 @@ impl EvalValue {
                     edges: eb,
                 },
             ) => Some(na == nb && ea == eb),
+            (Self::Map(a), Self::Map(b)) => {
+                if a.len() != b.len() {
+                    return Some(false);
+                }
+                let mut saw_null = false;
+                for (k, va) in a {
+                    let Some(vb) = b.get(k) else {
+                        return Some(false);
+                    };
+                    match va.eq_cypher(vb) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => saw_null = true,
+                    }
+                }
+                if saw_null {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            (Self::List(a), Self::List(b)) => eq_eval_lists(a, b),
+            (Self::List(a), Self::Scalar(PropertyValue::List(b))) => eq_eval_prop_lists(a, b),
+            (Self::Scalar(PropertyValue::List(a)), Self::List(b)) => eq_eval_prop_lists(b, a),
             _ => Some(false),
         }
     }
 
     /// Deterministic total ordering used by `ORDER BY`.
     ///
-    /// Type precedence follows Cypher conventions: `Node < Relationship < Path < Scalar`.
+    /// Type precedence follows Cypher conventions:
+    /// `Node < Relationship < Path < Map < List < String < Bool < Number < Null`.
     pub fn cmp_order_by(&self, other: &Self) -> Ordering {
         let rank = |v: &Self| -> u8 {
             match v {
                 Self::Node(_) => 0,
                 Self::Edge(_) => 1,
                 Self::Path { .. } => 2,
-                Self::Scalar(_) => 3,
+                Self::Map(_) => 3,
+                Self::List(_) | Self::Scalar(PropertyValue::List(_)) => 4,
+                Self::Scalar(PropertyValue::String(_)) => 5,
+                Self::Scalar(PropertyValue::Bool(_)) => 6,
+                Self::Scalar(PropertyValue::Int(_) | PropertyValue::Float(_)) => 7,
+                Self::Scalar(PropertyValue::Null) => 8,
             }
         };
 
@@ -174,9 +254,106 @@ impl EvalValue {
                     edges: eb,
                 },
             ) => na.cmp(nb).then_with(|| ea.cmp(eb)),
+            (Self::Map(a), Self::Map(b)) => {
+                for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+                    let ord = ka.cmp(kb).then_with(|| va.cmp_order_by(vb));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            (Self::List(a), Self::List(b)) => cmp_eval_lists(a, b),
+            (Self::List(a), Self::Scalar(PropertyValue::List(b))) => cmp_eval_prop_lists(a, b),
+            (Self::Scalar(PropertyValue::List(a)), Self::List(b)) => {
+                cmp_eval_prop_lists(b, a).reverse()
+            }
             (Self::Scalar(a), Self::Scalar(b)) => a.cmp_order_by(b),
             _ => Ordering::Equal,
         }
+    }
+}
+
+fn eq_eval_lists(a: &[EvalValue], b: &[EvalValue]) -> Option<bool> {
+    if a.len() != b.len() {
+        return Some(false);
+    }
+    let mut saw_null = false;
+    for (lhs, rhs) in a.iter().zip(b.iter()) {
+        match lhs.eq_cypher(rhs) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => saw_null = true,
+        }
+    }
+    if saw_null {
+        None
+    } else {
+        Some(true)
+    }
+}
+
+fn eq_eval_prop_lists(a: &[EvalValue], b: &[PropertyValue]) -> Option<bool> {
+    if a.len() != b.len() {
+        return Some(false);
+    }
+    let mut saw_null = false;
+    for (lhs, rhs) in a.iter().zip(b.iter()) {
+        let eq = match lhs {
+            EvalValue::Scalar(p) => p.eq_cypher(rhs),
+            EvalValue::List(inner) => match rhs {
+                PropertyValue::List(rhs_inner) => eq_eval_prop_lists(inner, rhs_inner),
+                PropertyValue::Null => None,
+                _ => Some(false),
+            },
+            _ => {
+                if rhs.is_null() {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+        };
+        match eq {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => saw_null = true,
+        }
+    }
+    if saw_null {
+        None
+    } else {
+        Some(true)
+    }
+}
+
+fn cmp_eval_lists(a: &[EvalValue], b: &[EvalValue]) -> Ordering {
+    for (lhs, rhs) in a.iter().zip(b.iter()) {
+        let ord = lhs.cmp_order_by(rhs);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn cmp_eval_prop_lists(a: &[EvalValue], b: &[PropertyValue]) -> Ordering {
+    for (lhs, rhs) in a.iter().zip(b.iter()) {
+        let ord = match lhs {
+            EvalValue::Scalar(p) => p.cmp_order_by(rhs),
+            _ => lhs.cmp_order_by(&EvalValue::Scalar(rhs.clone())),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+impl From<BTreeMap<String, EvalValue>> for EvalValue {
+    #[inline]
+    fn from(map: BTreeMap<String, EvalValue>) -> Self {
+        Self::Map(map)
     }
 }
 
@@ -293,6 +470,26 @@ impl fmt::Display for EvalValue {
                     write!(f, "(#{})", nid.as_u64())?;
                 }
                 write!(f, ")")
+            }
+            Self::Map(map) => {
+                write!(f, "{{")?;
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if idx > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, "}}")
+            }
+            Self::List(items) => {
+                write!(f, "[")?;
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, "]")
             }
         }
     }

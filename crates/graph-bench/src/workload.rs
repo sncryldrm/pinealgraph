@@ -6,9 +6,14 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 
 /// Canonical deterministic RNG seed for reproducible synthetic graphs.
 pub const DEFAULT_SEED: u64 = 42;
+
+/// Offset added above `graph.nodes.len()` for synthetic `MERGE ON CREATE` UIDs so they
+/// never collide with pre-populated `Person.uid` values (`0..node_count`).
+pub const MERGE_SYNTHETIC_UID_OFFSET: i64 = 1_000_000;
 
 /// Fixed city catalog (10 values => ~10% equality selectivity on `city`).
 pub const CITIES: &[&str] = &[
@@ -297,6 +302,122 @@ impl SyntheticGraph {
             .map(PersonSpec::to_labels_and_props)
             .collect()
     }
+
+    /// Deterministically selects `count` `(src_uid, dst_uid)` pairs drawn from `anchor_uids`
+    /// (with a ring-backbone fallback for tiny graphs) such that `dst_uid` is guaranteed
+    /// reachable from `src_uid` within `1..=5` directed `:KNOWS` hops.
+    pub fn shortest_path_pairs(&self, count: usize) -> Vec<(i64, i64)> {
+        let n = self.nodes.len();
+        if count == 0 || n < 2 || self.anchor_uids.is_empty() {
+            return Vec::new();
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for edge in &self.edges {
+            if let (Ok(src), Ok(dst)) = (usize::try_from(edge.src_uid), usize::try_from(edge.dst_uid))
+            {
+                if let Some(neighbors) = adj.get_mut(src) {
+                    if dst < n {
+                        neighbors.push(dst);
+                    }
+                }
+            }
+        }
+
+        let mut is_anchor = vec![false; n];
+        for &uid in &self.anchor_uids {
+            if let Ok(idx) = usize::try_from(uid) {
+                if let Some(flag) = is_anchor.get_mut(idx) {
+                    *flag = true;
+                }
+            }
+        }
+
+        let mut seen_stamp = vec![0_u32; n];
+        let mut stamp = 0_u32;
+        let mut queue: VecDeque<(usize, u8)> = VecDeque::new();
+        let mut pairs = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let src_uid = self.anchor_uids[i % self.anchor_uids.len()];
+            let Ok(src) = usize::try_from(src_uid) else {
+                continue;
+            };
+            if src >= n {
+                continue;
+            }
+
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen_stamp.fill(0);
+                stamp = 1;
+            }
+            queue.clear();
+            seen_stamp[src] = stamp;
+            queue.push_back((src, 0));
+
+            // Prefer realistic multi-hop anchor targets at depth 3..=4 before 2, 5, or 1.
+            let mut anchor_by_depth: [Option<usize>; 6] = [None; 6];
+            while let Some((cur, depth)) = queue.pop_front() {
+                if depth >= 5 {
+                    continue;
+                }
+                let next_depth = depth + 1;
+                for &nxt in &adj[cur] {
+                    if seen_stamp[nxt] == stamp {
+                        continue;
+                    }
+                    seen_stamp[nxt] = stamp;
+                    if nxt != src && is_anchor[nxt] && anchor_by_depth[next_depth as usize].is_none()
+                    {
+                        anchor_by_depth[next_depth as usize] = Some(nxt);
+                    }
+                    if next_depth < 5 {
+                        queue.push_back((nxt, next_depth));
+                    }
+                }
+                if anchor_by_depth[3].is_some() {
+                    break;
+                }
+            }
+
+            let dst = anchor_by_depth[3]
+                .or(anchor_by_depth[4])
+                .or(anchor_by_depth[2])
+                .or(anchor_by_depth[5])
+                .or(anchor_by_depth[1])
+                .unwrap_or_else(|| (src + 3.min(n - 1)) % n);
+
+            pairs.push((src as i64, dst as i64));
+        }
+
+        pairs
+    }
+
+    /// Generates `count` deterministic `Person.uid` inputs for `MERGE` upsert benchmarking,
+    /// alternating existing `anchor_uids` (`ON MATCH`) and fresh synthetic UIDs (`ON CREATE`).
+    ///
+    /// Returns `(all_uids, created_synthetic_uids)` so callers can cleanly remove synthetic
+    /// nodes after timed measurements.
+    pub fn merge_upsert_uids(&self, count: usize) -> (Vec<i64>, Vec<i64>) {
+        if count == 0 || self.anchor_uids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let base_synthetic = (self.nodes.len() as i64) + MERGE_SYNTHETIC_UID_OFFSET;
+        let mut all_uids = Vec::with_capacity(count);
+        let mut created_uids = Vec::with_capacity(count / 2 + 1);
+        for i in 0..count {
+            if i % 2 == 0 {
+                let existing = self.anchor_uids[(i / 2) % self.anchor_uids.len()];
+                all_uids.push(existing);
+            } else {
+                let synthetic = base_synthetic + ((i / 2) as i64);
+                all_uids.push(synthetic);
+                created_uids.push(synthetic);
+            }
+        }
+        (all_uids, created_uids)
+    }
 }
 
 #[cfg(test)]
@@ -360,5 +481,31 @@ mod tests {
         assert!(eprops.contains_key("weight"));
         let erow = edge.to_json_row();
         assert_eq!(erow.get("src").and_then(Value::as_i64), Some(edge.src_uid));
+    }
+
+    #[test]
+    fn shortest_path_pairs_and_merge_uids_are_deterministic_and_valid() {
+        let g = SyntheticGraph::generate(500, 6, DEFAULT_SEED);
+        let pairs_a = g.shortest_path_pairs(25);
+        let pairs_b = g.shortest_path_pairs(25);
+        assert_eq!(pairs_a, pairs_b);
+        assert_eq!(pairs_a.len(), 25);
+        for &(src, dst) in &pairs_a {
+            assert_ne!(src, dst);
+            assert!(g.anchor_uids.contains(&src));
+            assert!(g.anchor_uids.contains(&dst));
+        }
+
+        let (all_uids, created_uids) = g.merge_upsert_uids(20);
+        assert_eq!(all_uids.len(), 20);
+        assert_eq!(created_uids.len(), 10);
+        for (idx, &uid) in all_uids.iter().enumerate() {
+            if idx % 2 == 0 {
+                assert!((0..500).contains(&uid));
+            } else {
+                assert!(uid >= 500 + MERGE_SYNTHETIC_UID_OFFSET);
+                assert!(created_uids.contains(&uid));
+            }
+        }
     }
 }

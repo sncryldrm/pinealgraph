@@ -86,6 +86,45 @@ pub trait GraphStore {
         false
     }
 
+    /// Registers a secondary equality index for `(label, key)` if supported by the backend.
+    fn create_property_index(&mut self, _label: &str, _key: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Drops a secondary equality index for `(label, key)`, returning `true` if it existed.
+    fn drop_property_index(&mut self, _label: &str, _key: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Lists all active `(label, node_count)` pairs sorted by label name.
+    fn list_labels(&self) -> Vec<(String, usize)> {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for id in self.all_node_ids() {
+            if let Some(node) = self.get_node(id) {
+                for label in &node.labels {
+                    *counts.entry(label.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Lists all active `(rel_type, edge_count)` pairs sorted by relationship type.
+    fn list_rel_types(&self) -> Vec<(String, usize)> {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for id in self.all_edge_ids() {
+            if let Some(edge) = self.get_edge(id) {
+                *counts.entry(edge.rel_type.clone()).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Lists all registered `(label, property_key)` secondary indexes sorted lexicographically.
+    fn list_property_indexes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Visits all live nodes carrying `label` whose property `key` equals `value` under Cypher equality.
     ///
     /// Storage backends with a matching secondary index override this for $O(1)$ lookup;

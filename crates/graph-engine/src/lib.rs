@@ -1,5 +1,6 @@
 //! Logical/physical Cypher query planner and pattern-matching executor over `GraphStore`.
 
+mod eval;
 pub mod executor;
 pub mod frontend;
 pub mod plan;
@@ -14,6 +15,7 @@ pub use graph_core;
 pub use graph_cypher;
 pub use plan::{
     AggregateExpr, LengthSpec, LogicalPlan, NodeSpec, PathSegmentRef, PatternSpec, PhysicalPlan,
-    PlanBinaryOp, PlanExpr, PlanUnaryOp, Planner, RelSpec, ReturnSpec, SetSpec, SortSpec,
+    PlanBinaryOp, PlanExpr, PlanListPredicateKind, PlanUnaryOp, Planner, RelSpec, RemoveSpec,
+    ReturnSpec, SetSpec, SortSpec,
 };
 pub use result::{EvalValue, ExecutionStats, QueryResult};

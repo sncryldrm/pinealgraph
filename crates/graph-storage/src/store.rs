@@ -777,6 +777,23 @@ impl GraphStore for InMemoryGraphStore {
         self.property_index.has_index(label, key)
     }
 
+    fn create_property_index(&mut self, label: &str, key: &str) -> Result<()> {
+        InMemoryGraphStore::create_property_index(self, label, key);
+        Ok(())
+    }
+
+    fn drop_property_index(&mut self, label: &str, key: &str) -> Result<bool> {
+        Ok(InMemoryGraphStore::drop_property_index(self, label, key))
+    }
+
+    fn list_labels(&self) -> Vec<(String, usize)> {
+        self.label_index.list_counts()
+    }
+
+    fn list_property_indexes(&self) -> Vec<(String, String)> {
+        self.property_index.list_indexes()
+    }
+
     fn for_each_node_by_property(
         &self,
         label: &str,

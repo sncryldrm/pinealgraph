@@ -4,13 +4,15 @@
 use crate::executor::{ExecutionConfig, Executor};
 use crate::plan::{
     LengthSpec, LogicalPlan, NodeSpec, PatternSpec, PhysicalPlan, PlanBinaryOp, PlanExpr,
-    PlanUnaryOp, Planner, RelSpec, ReturnSpec, SetSpec, SortSpec,
+    PlanListPredicateKind, PlanUnaryOp, Planner, RelSpec, RemoveSpec, ReturnSpec, SetSpec,
+    SortSpec,
 };
-use crate::result::QueryResult;
+use crate::result::{EvalValue, ExecutionStats, QueryResult};
 use graph_core::{GraphError, GraphStore, Result};
 use graph_cypher::ast::{
-    BinaryOp, Clause, Expr, LengthRange, NodePattern, OrderByItem, Pattern, Query, RelPattern,
-    ReturnClause, ReturnItem, SetItem, SortDirection, UnaryOp,
+    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, NodePattern, OrderByItem, Pattern,
+    Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem, SortDirection, UnaryOp,
+    WithClause,
 };
 use graph_cypher::parse_query;
 
@@ -55,6 +57,8 @@ impl QueryEngine {
 
     /// Parses and compiles a Cypher query into an optimized `PhysicalPlan` using live store
     /// cardinality metadata and secondary index information.
+    ///
+    /// Works identically whether or not the query string begins with an `EXPLAIN` prefix.
     pub fn explain<S: GraphStore>(&self, store: &S, cypher: &str) -> Result<PhysicalPlan> {
         let logical = self.parse_to_logical(cypher)?;
         self.planner.plan(store, &logical)
@@ -70,24 +74,88 @@ impl QueryEngine {
     }
 
     /// Parses, plans, and executes a Cypher query against `store`.
+    ///
+    /// When the query is prefixed with `EXPLAIN`, mutations are NOT executed; instead a single
+    /// `"plan"` column containing [`PhysicalPlan::explain`] is returned.
     pub fn execute<S: GraphStore>(&self, store: &mut S, cypher: &str) -> Result<QueryResult> {
-        let plan = self.explain(store, cypher)?;
+        let ast = parse_query(cypher)?;
+        let logical = query_to_logical(&ast)?;
+        let plan = self.planner.plan(store, &logical)?;
+
+        if ast.explain {
+            return Ok(QueryResult {
+                columns: vec!["plan".to_owned()],
+                rows: vec![vec![EvalValue::from(plan.explain())]],
+                stats: ExecutionStats::default(),
+            });
+        }
+
         self.executor.execute(store, &plan)
     }
 }
 
 /// Translates a parsed `graph_cypher::ast::Query` into an engine `LogicalPlan`.
 pub fn query_to_logical(query: &Query) -> Result<LogicalPlan> {
-    if query.clauses.is_empty() {
+    let mut plan = single_query_to_logical(&query.clauses)?;
+
+    let mut next_union = query.union.as_deref();
+    while let Some(branch) = next_union {
+        let right = single_query_to_logical(&branch.query.clauses)?;
+        plan = LogicalPlan::Union {
+            left: Box::new(plan),
+            right: Box::new(right),
+            all: branch.all,
+        };
+        next_union = branch.query.union.as_deref();
+    }
+
+    Ok(plan)
+}
+
+fn single_query_to_logical(clauses: &[Clause]) -> Result<LogicalPlan> {
+    if clauses.is_empty() {
         return Err(GraphError::Planning("query contains no clauses".to_owned()));
     }
 
     let mut plan = LogicalPlan::SingleRow;
-    let total = query.clauses.len();
+    let total = clauses.len();
 
-    for (idx, clause) in query.clauses.iter().enumerate() {
+    for (idx, clause) in clauses.iter().enumerate() {
         match clause {
+            Clause::CreateIndex {
+                label,
+                property,
+                if_not_exists,
+            } => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "CREATE INDEX cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::CreateIndex {
+                    label: label.clone(),
+                    property: property.clone(),
+                    if_not_exists: *if_not_exists,
+                });
+            }
+            Clause::DropIndex {
+                label,
+                property,
+                if_exists,
+            } => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "DROP INDEX cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::DropIndex {
+                    label: label.clone(),
+                    property: property.clone(),
+                    if_exists: *if_exists,
+                });
+            }
             Clause::Match {
+                optional,
                 patterns,
                 where_clause,
             } => {
@@ -97,20 +165,62 @@ pub fn query_to_logical(query: &Query) -> Result<LogicalPlan> {
                     .collect::<Result<Vec<_>>>()?;
                 let predicate = match where_clause {
                     Some(expr) => {
-                        let pe = convert_expr(expr);
-                        if pe.contains_aggregate() {
-                            return Err(GraphError::Planning(
-                                "aggregate functions are not allowed in WHERE clauses".to_owned(),
-                            ));
-                        }
+                        let pe = convert_expr(expr)?;
+                        reject_agg_and_wildcard(&pe, "WHERE clauses")?;
                         Some(pe)
                     }
                     None => None,
                 };
-                plan = LogicalPlan::Match {
+                plan = if *optional {
+                    LogicalPlan::OptionalMatch {
+                        input: Box::new(plan),
+                        patterns: converted_patterns,
+                        predicate,
+                    }
+                } else {
+                    LogicalPlan::Match {
+                        input: Box::new(plan),
+                        patterns: converted_patterns,
+                        predicate,
+                    }
+                };
+            }
+            Clause::With(with) => {
+                plan = convert_with(plan, with)?;
+            }
+            Clause::Unwind { expr, alias } => {
+                let pe = convert_expr(expr)?;
+                reject_agg_and_wildcard(&pe, "UNWIND clauses")?;
+                plan = LogicalPlan::Unwind {
                     input: Box::new(plan),
-                    patterns: converted_patterns,
-                    predicate,
+                    expr: pe,
+                    alias: alias.clone(),
+                };
+            }
+            Clause::Merge {
+                pattern,
+                on_create,
+                on_match,
+            } => {
+                let converted_pattern = convert_pattern(pattern)?;
+                if converted_pattern.shortest_path {
+                    return Err(GraphError::Planning(
+                        "shortestPath() is not allowed in MERGE clauses".to_owned(),
+                    ));
+                }
+                let converted_on_create = on_create
+                    .iter()
+                    .map(convert_set_item)
+                    .collect::<Result<Vec<_>>>()?;
+                let converted_on_match = on_match
+                    .iter()
+                    .map(convert_set_item)
+                    .collect::<Result<Vec<_>>>()?;
+                plan = LogicalPlan::Merge {
+                    input: Box::new(plan),
+                    pattern: converted_pattern,
+                    on_create: converted_on_create,
+                    on_match: converted_on_match,
                 };
             }
             Clause::Create(patterns) => {
@@ -118,18 +228,29 @@ pub fn query_to_logical(query: &Query) -> Result<LogicalPlan> {
                     .iter()
                     .map(convert_pattern)
                     .collect::<Result<Vec<_>>>()?;
+                if converted_patterns.iter().any(|p| p.shortest_path) {
+                    return Err(GraphError::Planning(
+                        "shortestPath() is not allowed in CREATE clauses".to_owned(),
+                    ));
+                }
                 plan = LogicalPlan::Create {
                     input: Box::new(plan),
                     patterns: converted_patterns,
                 };
             }
             Clause::Set(items) => {
-                let mut specs = Vec::with_capacity(items.len());
-                for item in items {
-                    let spec = convert_set_item(item)?;
-                    specs.push(spec);
-                }
+                let specs = items
+                    .iter()
+                    .map(convert_set_item)
+                    .collect::<Result<Vec<_>>>()?;
                 plan = LogicalPlan::Set {
+                    input: Box::new(plan),
+                    items: specs,
+                };
+            }
+            Clause::Remove(items) => {
+                let specs = items.iter().map(convert_remove_item).collect();
+                plan = LogicalPlan::Remove {
                     input: Box::new(plan),
                     items: specs,
                 };
@@ -137,12 +258,8 @@ pub fn query_to_logical(query: &Query) -> Result<LogicalPlan> {
             Clause::Delete { detach, exprs } => {
                 let mut converted = Vec::with_capacity(exprs.len());
                 for expr in exprs {
-                    let pe = convert_expr(expr);
-                    if pe.contains_aggregate() {
-                        return Err(GraphError::Planning(
-                            "aggregate functions are not allowed in DELETE clauses".to_owned(),
-                        ));
-                    }
+                    let pe = convert_expr(expr)?;
+                    reject_agg_and_wildcard(&pe, "DELETE clauses")?;
                     converted.push(pe);
                 }
                 plan = LogicalPlan::Delete {
@@ -165,6 +282,20 @@ pub fn query_to_logical(query: &Query) -> Result<LogicalPlan> {
     Ok(plan)
 }
 
+fn reject_agg_and_wildcard(expr: &PlanExpr, context: &str) -> Result<()> {
+    if expr.contains_aggregate() {
+        return Err(GraphError::Planning(format!(
+            "aggregate functions are not allowed in {context}"
+        )));
+    }
+    if expr.contains_wildcard() {
+        return Err(GraphError::Planning(format!(
+            "wildcard `*` is not allowed in {context}"
+        )));
+    }
+    Ok(())
+}
+
 fn convert_pattern(pat: &Pattern) -> Result<PatternSpec> {
     let start = convert_node_pattern(&pat.start)?;
     let mut segments = Vec::with_capacity(pat.segments.len());
@@ -173,6 +304,7 @@ fn convert_pattern(pat: &Pattern) -> Result<PatternSpec> {
     }
     Ok(PatternSpec {
         path_var: pat.path_var.clone(),
+        shortest_path: pat.shortest_path,
         start,
         segments,
     })
@@ -181,12 +313,8 @@ fn convert_pattern(pat: &Pattern) -> Result<PatternSpec> {
 fn convert_node_pattern(node: &NodePattern) -> Result<NodeSpec> {
     let mut properties = Vec::with_capacity(node.properties.len());
     for (key, expr) in &node.properties {
-        let pe = convert_expr(expr);
-        if pe.contains_aggregate() {
-            return Err(GraphError::Planning(
-                "aggregate functions are not allowed in pattern properties".to_owned(),
-            ));
-        }
+        let pe = convert_expr(expr)?;
+        reject_agg_and_wildcard(&pe, "pattern properties")?;
         properties.push((key.clone(), pe));
     }
     Ok(NodeSpec {
@@ -199,12 +327,8 @@ fn convert_node_pattern(node: &NodePattern) -> Result<NodeSpec> {
 fn convert_rel_pattern(rel: &RelPattern) -> Result<RelSpec> {
     let mut properties = Vec::with_capacity(rel.properties.len());
     for (key, expr) in &rel.properties {
-        let pe = convert_expr(expr);
-        if pe.contains_aggregate() {
-            return Err(GraphError::Planning(
-                "aggregate functions are not allowed in relationship properties".to_owned(),
-            ));
-        }
+        let pe = convert_expr(expr)?;
+        reject_agg_and_wildcard(&pe, "relationship properties")?;
         properties.push((key.clone(), pe));
     }
     let length = rel.length.map(convert_length_range);
@@ -231,12 +355,8 @@ fn convert_set_item(item: &SetItem) -> Result<SetSpec> {
             property,
             value,
         } => {
-            let pe = convert_expr(value);
-            if pe.contains_aggregate() {
-                return Err(GraphError::Planning(
-                    "aggregate functions are not allowed in SET clauses".to_owned(),
-                ));
-            }
+            let pe = convert_expr(value)?;
+            reject_agg_and_wildcard(&pe, "SET clauses")?;
             Ok(SetSpec::Property {
                 variable: variable.clone(),
                 property: property.clone(),
@@ -247,7 +367,88 @@ fn convert_set_item(item: &SetItem) -> Result<SetSpec> {
             variable: variable.clone(),
             label: label.clone(),
         }),
+        SetItem::MergeProperties { variable, value } => {
+            let pe = convert_expr(value)?;
+            reject_agg_and_wildcard(&pe, "SET clauses")?;
+            Ok(SetSpec::MergeProperties {
+                variable: variable.clone(),
+                value: pe,
+            })
+        }
+        SetItem::ReplaceProperties { variable, value } => {
+            let pe = convert_expr(value)?;
+            reject_agg_and_wildcard(&pe, "SET clauses")?;
+            Ok(SetSpec::ReplaceProperties {
+                variable: variable.clone(),
+                value: pe,
+            })
+        }
     }
+}
+
+fn convert_remove_item(item: &RemoveItem) -> RemoveSpec {
+    match item {
+        RemoveItem::Property { variable, property } => RemoveSpec::Property {
+            variable: variable.clone(),
+            property: property.clone(),
+        },
+        RemoveItem::Label { variable, label } => RemoveSpec::Label {
+            variable: variable.clone(),
+            label: label.clone(),
+        },
+    }
+}
+
+fn convert_with(input: LogicalPlan, with: &WithClause) -> Result<LogicalPlan> {
+    if with.items.is_empty() {
+        return Err(GraphError::Planning(
+            "WITH clause must project at least one expression".to_owned(),
+        ));
+    }
+    let items = with
+        .items
+        .iter()
+        .map(convert_return_item)
+        .collect::<Result<Vec<_>>>()?;
+    let order_by = with
+        .order_by
+        .iter()
+        .map(convert_order_by_item)
+        .collect::<Result<Vec<_>>>()?;
+    let skip = match &with.skip {
+        Some(expr) => {
+            let pe = convert_expr(expr)?;
+            reject_agg_and_wildcard(&pe, "SKIP clauses")?;
+            Some(pe)
+        }
+        None => None,
+    };
+    let limit = match &with.limit {
+        Some(expr) => {
+            let pe = convert_expr(expr)?;
+            reject_agg_and_wildcard(&pe, "LIMIT clauses")?;
+            Some(pe)
+        }
+        None => None,
+    };
+    let where_clause = match &with.where_clause {
+        Some(expr) => {
+            let pe = convert_expr(expr)?;
+            reject_agg_and_wildcard(&pe, "WITH WHERE clauses")?;
+            Some(pe)
+        }
+        None => None,
+    };
+
+    Ok(LogicalPlan::With {
+        input: Box::new(input),
+        distinct: with.distinct,
+        items,
+        order_by,
+        skip,
+        limit,
+        where_clause,
+    })
 }
 
 fn convert_return(input: LogicalPlan, ret: &ReturnClause) -> Result<LogicalPlan> {
@@ -256,56 +457,111 @@ fn convert_return(input: LogicalPlan, ret: &ReturnClause) -> Result<LogicalPlan>
             "RETURN clause must project at least one expression".to_owned(),
         ));
     }
-    let items = ret.items.iter().map(convert_return_item).collect();
-    let order_by = ret.order_by.iter().map(convert_order_by_item).collect();
+    let items = ret
+        .items
+        .iter()
+        .map(convert_return_item)
+        .collect::<Result<Vec<_>>>()?;
+    let order_by = ret
+        .order_by
+        .iter()
+        .map(convert_order_by_item)
+        .collect::<Result<Vec<_>>>()?;
+    let skip = match &ret.skip {
+        Some(expr) => {
+            let pe = convert_expr(expr)?;
+            reject_agg_and_wildcard(&pe, "SKIP clauses")?;
+            Some(pe)
+        }
+        None => None,
+    };
+    let limit = match &ret.limit {
+        Some(expr) => {
+            let pe = convert_expr(expr)?;
+            reject_agg_and_wildcard(&pe, "LIMIT clauses")?;
+            Some(pe)
+        }
+        None => None,
+    };
     Ok(LogicalPlan::Project {
         input: Box::new(input),
         distinct: ret.distinct,
         items,
         order_by,
-        skip: ret.skip,
-        limit: ret.limit,
+        skip,
+        limit,
     })
 }
 
-fn convert_return_item(item: &ReturnItem) -> ReturnSpec {
-    let expr = convert_expr(&item.expr);
+fn convert_return_item(item: &ReturnItem) -> Result<ReturnSpec> {
+    let expr = convert_expr(&item.expr)?;
+    // Wildcard `*` is only permitted as the entire projection expression, never nested.
+    if !matches!(expr, PlanExpr::Wildcard) && expr.contains_wildcard() {
+        return Err(GraphError::Planning(
+            "wildcard `*` cannot be nested inside another expression".to_owned(),
+        ));
+    }
+    if matches!(expr, PlanExpr::Wildcard) && item.alias.is_some() {
+        return Err(GraphError::Planning(
+            "wildcard `*` cannot have an alias".to_owned(),
+        ));
+    }
     let output_name = item
         .alias
         .clone()
         .unwrap_or_else(|| expr.to_string());
-    ReturnSpec {
+    Ok(ReturnSpec {
         expr,
         alias: item.alias.clone(),
         output_name,
-    }
+    })
 }
 
-fn convert_order_by_item(item: &OrderByItem) -> SortSpec {
-    SortSpec {
-        expr: convert_expr(&item.expr),
+fn convert_order_by_item(item: &OrderByItem) -> Result<SortSpec> {
+    let expr = convert_expr(&item.expr)?;
+    if expr.contains_wildcard() {
+        return Err(GraphError::Planning(
+            "wildcard `*` is not allowed in ORDER BY clauses".to_owned(),
+        ));
+    }
+    Ok(SortSpec {
+        expr,
         ascending: matches!(item.direction, SortDirection::Asc),
-    }
+    })
 }
 
-fn convert_expr(expr: &Expr) -> PlanExpr {
+fn convert_expr(expr: &Expr) -> Result<PlanExpr> {
     match expr {
-        Expr::Literal(v) => PlanExpr::Literal(v.clone()),
-        Expr::Variable(name) => PlanExpr::Variable(name.clone()),
-        Expr::Property { expr: inner, key } => PlanExpr::Property {
-            expr: Box::new(convert_expr(inner)),
+        Expr::Literal(v) => Ok(PlanExpr::Literal(v.clone())),
+        Expr::Variable(name) => Ok(PlanExpr::Variable(name.clone())),
+        Expr::Wildcard => Ok(PlanExpr::Wildcard),
+        Expr::Property { expr: inner, key } => Ok(PlanExpr::Property {
+            expr: Box::new(convert_expr(inner)?),
             key: key.clone(),
-        },
-        Expr::List(items) => PlanExpr::List(items.iter().map(convert_expr).collect()),
-        Expr::Unary { op, expr: inner } => PlanExpr::Unary {
+        }),
+        Expr::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(convert_expr(item)?);
+            }
+            Ok(PlanExpr::List(out))
+        }
+        Expr::Map(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.push((k.clone(), convert_expr(v)?));
+            }
+            Ok(PlanExpr::Map(out))
+        }
+        Expr::Unary { op, expr: inner } => Ok(PlanExpr::Unary {
             op: match op {
                 UnaryOp::Not => PlanUnaryOp::Not,
                 UnaryOp::Neg => PlanUnaryOp::Neg,
             },
-            expr: Box::new(convert_expr(inner)),
-        },
-        Expr::Binary { left, op, right } => PlanExpr::Binary {
-            left: Box::new(convert_expr(left)),
+            expr: Box::new(convert_expr(inner)?),
+        }),
+        Expr::Binary { left, op, right } => Ok(PlanExpr::Binary {
+            left: Box::new(convert_expr(left)?),
             op: match op {
                 BinaryOp::Or => PlanBinaryOp::Or,
                 BinaryOp::Xor => PlanBinaryOp::Xor,
@@ -316,6 +572,7 @@ fn convert_expr(expr: &Expr) -> PlanExpr {
                 BinaryOp::LtEq => PlanBinaryOp::Lte,
                 BinaryOp::Gt => PlanBinaryOp::Gt,
                 BinaryOp::GtEq => PlanBinaryOp::Gte,
+                BinaryOp::RegexMatch => PlanBinaryOp::RegexMatch,
                 BinaryOp::In => PlanBinaryOp::In,
                 BinaryOp::Contains => PlanBinaryOp::Contains,
                 BinaryOp::StartsWith => PlanBinaryOp::StartsWith,
@@ -326,31 +583,114 @@ fn convert_expr(expr: &Expr) -> PlanExpr {
                 BinaryOp::Div => PlanBinaryOp::Div,
                 BinaryOp::Mod => PlanBinaryOp::Mod,
             },
-            right: Box::new(convert_expr(right)),
-        },
+            right: Box::new(convert_expr(right)?),
+        }),
         Expr::IsNull {
             expr: inner,
             negated,
-        } => PlanExpr::IsNull {
-            expr: Box::new(convert_expr(inner)),
+        } => Ok(PlanExpr::IsNull {
+            expr: Box::new(convert_expr(inner)?),
             negated: *negated,
-        },
+        }),
         Expr::HasLabel {
             expr: inner,
             label,
-        } => PlanExpr::HasLabel {
-            expr: Box::new(convert_expr(inner)),
+        } => Ok(PlanExpr::HasLabel {
+            expr: Box::new(convert_expr(inner)?),
             label: label.clone(),
-        },
+        }),
+        Expr::Index { expr: inner, index } => Ok(PlanExpr::Index {
+            expr: Box::new(convert_expr(inner)?),
+            index: Box::new(convert_expr(index)?),
+        }),
+        Expr::Slice {
+            expr: inner,
+            start,
+            end,
+        } => Ok(PlanExpr::Slice {
+            expr: Box::new(convert_expr(inner)?),
+            start: match start {
+                Some(s) => Some(Box::new(convert_expr(s)?)),
+                None => None,
+            },
+            end: match end {
+                Some(e) => Some(Box::new(convert_expr(e)?)),
+                None => None,
+            },
+        }),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            let op = match operand {
+                Some(o) => Some(Box::new(convert_expr(o)?)),
+                None => None,
+            };
+            let mut whens = Vec::with_capacity(when_clauses.len());
+            for (w, t) in when_clauses {
+                whens.push((convert_expr(w)?, convert_expr(t)?));
+            }
+            let el = match else_expr {
+                Some(e) => Some(Box::new(convert_expr(e)?)),
+                None => None,
+            };
+            Ok(PlanExpr::Case {
+                operand: op,
+                when_clauses: whens,
+                else_expr: el,
+            })
+        }
+        Expr::ListComprehension {
+            variable,
+            list,
+            filter,
+            map,
+        } => Ok(PlanExpr::ListComprehension {
+            variable: variable.clone(),
+            list: Box::new(convert_expr(list)?),
+            filter: match filter {
+                Some(f) => Some(Box::new(convert_expr(f)?)),
+                None => None,
+            },
+            map: match map {
+                Some(m) => Some(Box::new(convert_expr(m)?)),
+                None => None,
+            },
+        }),
+        Expr::ListPredicate {
+            kind,
+            variable,
+            list,
+            predicate,
+        } => Ok(PlanExpr::ListPredicate {
+            kind: match kind {
+                ListPredicateKind::All => PlanListPredicateKind::All,
+                ListPredicateKind::Any => PlanListPredicateKind::Any,
+                ListPredicateKind::None => PlanListPredicateKind::None,
+                ListPredicateKind::Single => PlanListPredicateKind::Single,
+            },
+            variable: variable.clone(),
+            list: Box::new(convert_expr(list)?),
+            predicate: Box::new(convert_expr(predicate)?),
+        }),
+        Expr::ExistsPattern(pat) => Ok(PlanExpr::ExistsPattern(Box::new(convert_pattern(pat)?))),
+        Expr::ExistsExpr(inner) => Ok(PlanExpr::ExistsExpr(Box::new(convert_expr(inner)?))),
         Expr::FunctionCall {
             name,
             distinct,
             args,
-        } => PlanExpr::FunctionCall {
-            name: name.clone(),
-            distinct: *distinct,
-            args: args.iter().map(convert_expr).collect(),
-        },
-        Expr::CountStar => PlanExpr::CountStar,
+        } => {
+            let mut out = Vec::with_capacity(args.len());
+            for arg in args {
+                out.push(convert_expr(arg)?);
+            }
+            Ok(PlanExpr::FunctionCall {
+                name: name.clone(),
+                distinct: *distinct,
+                args: out,
+            })
+        }
+        Expr::CountStar => Ok(PlanExpr::CountStar),
     }
 }

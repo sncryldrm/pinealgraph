@@ -18,8 +18,8 @@
 - `Edge`: `{ id: EdgeId, src: NodeId, dst: NodeId, rel_type: String, properties: PropertyMap }`.
 - `AdjEntry`: `{ edge_id: EdgeId, neighbor_id: NodeId, direction: Direction }` — tek makine sözcüğü kadar hafif, `Copy` komşuluk kaydı.
 - `GraphStore` trait'i:
-  - Okuma: `get_node`, `get_edge`, `all_node_ids`, `all_edge_ids`, `nodes_by_label`, `neighbors`, `node_count`, `edge_count`, `label_count`, `degree` ve sıfır-tahsisli `for_each_node_id`, `for_each_node_with_label`, `for_each_neighbor`, `for_each_node_by_property`.
-  - Yazma: `create_node`, `create_nodes_batch`, `create_edge`, `create_edges_batch`, `set_node_property`, `set_node_properties`, `remove_node_property`, `add_node_label`, `remove_node_label`, `set_edge_property`, `set_edge_properties`, `remove_edge_property`, `delete_edge`, `delete_node`, `detach_delete_node`, `flush`.
+  - Okuma & Meta Veri: `get_node`, `get_edge`, `all_node_ids`, `all_edge_ids`, `nodes_by_label`, `neighbors`, `node_count`, `edge_count`, `label_count`, `degree`, `has_property_index`, `list_labels`, `list_rel_types`, `list_property_indexes` ve sıfır-tahsisli `for_each_node_id`, `for_each_node_with_label`, `for_each_neighbor`, `for_each_node_by_property`.
+  - Yazma & İndeks DDL: `create_node`, `create_nodes_batch`, `create_edge`, `create_edges_batch`, `set_node_property`, `set_node_properties`, `remove_node_property`, `add_node_label`, `remove_node_label`, `set_edge_property`, `set_edge_properties`, `remove_edge_property`, `delete_edge`, `delete_node`, `detach_delete_node`, `create_property_index`, `drop_property_index`, `flush`.
 
 ---
 
@@ -56,32 +56,43 @@ Kalıcılık etkinleştirildiğinde (`StorageConfig::persistent(path, SyncMode)`
 
 ## 4. Cypher Parser ve AST (`crates/graph-cypher`)
 
-Desteklenen Cypher alt kümesi:
-- **Yazma:** `CREATE (a:Label {k: v})-[r:TYPE {w: 1}]->(b:Label)` (zincir ve virgülle ayrılmış çoklu kalıplar).
-- **Okuma:** `MATCH (a:Person)-[r:KNOWS*1..3]->(b:Person)` (yönlü `->`, `<-`, yönsüz `--`, isteğe bağlı tip `:A|B`, değişken uzunluk `*`, `*2`, `*1..3`, `*..3`, `*2..`).
-- **Filtreleme:** `WHERE` — `AND`, `OR`, `NOT`, `=`, `<>` / `!=`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `IN [...]`, parantezli gruplama, aritmetik (`+`, `-`, `*`, `/`, `%`), `id(n)`, `labels(n)`, `type(r)`.
-- **Güncelleme ve Silme:** `SET n.prop = expr, n:NewLabel`, `DELETE r, n`, `DETACH DELETE n`.
-- **Projeksiyon:** `RETURN [DISTINCT] expr [AS alias], ... [ORDER BY expr [ASC|DESC]] [SKIP n] [LIMIT n]`, temel `COUNT(*)` / `COUNT(expr)` agregasyonu.
-- Her sözcük (token) satır ve sütun bilgisi taşır; tüm sözdizimi hataları `GraphError::Parse { line, column, message }` ile raporlanır.
+Desteklenen kapsamlı Cypher alt kümesi (52 case-insensitive anahtar sözcük):
+- **Yazma ve Upsert:** `CREATE`, `MERGE <pattern> [ON CREATE SET ...] [ON MATCH SET ...]`, `SET n.prop = expr`, `SET n:Label`, `SET n += {k: v}`, `SET n = {k: v}`, `REMOVE n.prop, n:Label`, `DELETE`, `DETACH DELETE`.
+- **Okuma ve Boru Hattı:** `MATCH`, `OPTIONAL MATCH`, `WITH [DISTINCT] ... [ORDER BY] [SKIP] [LIMIT] [WHERE]`, `UNWIND expr AS var`, `UNION` / `UNION ALL`, `EXPLAIN <query>`, `shortestPath((a)-[*min..max]->(b))`, yönlü/yönsüz/değişken uzunluklu (`*`, `*2`, `*1..3`, `*..3`, `*2..`) ve çoklu tip (`:A|B`) kalıplar.
+- **DDL:** `CREATE INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.prop)` ve `DROP INDEX [name] [IF EXISTS] FOR (n:Label) ON (n.prop)`.
+- **İfadeler ve Operatörler:** `AND`, `OR`, `XOR`, `NOT`, `=`, `<>` / `!=`, `<`, `<=`, `>`, `>=`, `=~` (regex), `IS [NOT] NULL`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `IN`, aritmetik (`+`, `-`, `*`, `/`, `%`), `CASE ... WHEN ... THEN ... ELSE ... END`, map literalleri `{k: v}`, liste indeksleme (`xs[i]`) & dilimleme (`xs[a..b]`), liste comprehension (`[x IN xs WHERE ... | ...]`), liste yüklemleri (`ALL`/`ANY`/`NONE`/`SINGLE`), `EXISTS(pattern)` / `EXISTS(expr)`.
+- **Projeksiyon, Agregasyon & Fonksiyonlar:** `RETURN [* | DISTINCT] ... [ORDER BY ... ASC/DESC] [SKIP expr] [LIMIT expr]`; 7 agregasyon (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COLLECT` + `DISTINCT` ve `GROUP BY`); 39 yerleşik skaler/varlık/yol/metin/liste/matematik fonksiyonu.
+- Her sözcük satır ve sütun bilgisi taşır; tüm sözdizimi hataları `GraphError::Parse { line, column, message }` ile raporlanır ve özyinelemeli ifade derinliği `MAX_EXPR_DEPTH = 64` ile korunur.
 
 ---
 
 ## 5. Query Planner ve Executor (`crates/graph-engine`)
 
 ### 5.1 Logical & Physical Plan Aşamaları
-1. **Semantic Analysis & Binding:** Kalıplardaki değişkenlerin (node/edge/path) kapsamı ve tipleri doğrulanır.
+1. **Semantic Analysis & Binding:** Kalıplardaki değişkenlerin (node/edge/path) kapsamı ve tipleri doğrulanır; `WITH` kapsam sıfırlaması ve `EXISTS` dış değişken bağlamları izlenir.
 2. **Cardinality-Aware Anchor Selection:** Her `MATCH` bileşeni için başlangıç (anchor) düğümü seçilirken:
    - `WHERE` içinde eşitlik (`a.prop = literal`) ve `(label, key)` ikincil indeksi mevcutsa doğrudan `PropertyIndexSeek` seçilir.
    - Aksi halde `GraphStore::label_count(label)` kullanılarak en küçük kümeden tarama başlatılır (`PropertyIndexSeek` > en düşük kardinaliteli `LabelScan` > `AllNodesScan`).
-3. **Filter Pushdown:** Yalnızca tek değişkene bağlı `WHERE` koşulları ilgili scan veya expand operatörünün hemen arkasına itilir; erken eleme (early pruning) sağlanır.
-4. **Physical Execution:**
-   - Sabit 1-hop geçişler: `PhysicalPlan::Expand { from_var, to_var, edge_var, direction, rel_types, to_labels, target_bound, edge_properties }` (`for_each_neighbor` ile doğrudan tarama).
-   - Değişken uzunluklu yollar (`*min..max`): Döngü güvenliği (kenar-izomorfizmi / ziyaret edilen kenar kümesi) korunan derinlik-sınırlı BFS/DFS genişletici.
-   - Mutasyon operatörleri (`Create`, `Set`, `Delete`, `DetachDelete`) binding akışı üzerinde uygulanır; `MATCH ... DELETE` gibi birleşik sorgular önce eşleşmeleri toplayıp sonra mutasyonu güvenle uygular.
+3. **Filter Pushdown, Filter Fusion & `LIMIT` Early-Stop (`optimize_physical_plan`):**
+   - Tek değişkene bağlı `WHERE` koşulları ilgili scan/expand operatörlerine itilir; post-expand yüklemler doğrudan `Expand`, `VarLengthExpand` ve `ShortestPath` içine `post_filter` olarak birleştirilir.
+   - Arada `Sort`, `Distinct`, `Aggregate`, birleştirilmemiş `Filter` veya mutasyon yoksa `SkipLimit`'ten gelen statik `skip + limit` sınırı `early_limit` olarak alt operatörlere itilerek hedef satır sayısına ulaşıldığında tarama/genişletme anında durdurulur.
+4. **Physical Execution (`Executor::visit_plan`):**
+   - Salt-okunur scan/filter/expand/var-length/shortestPath/bindPath boru hatları tek bir yeniden kullanılan `ExecRow`, inline 4-kenarlı `UsedEdges` ve ödünç alınmış skaler karşılaştırma (`try_borrow_scalar`) ile push tabanlı akar.
+   - Sabit 1-hop geçişler: `PhysicalPlan::Expand { input, from_var, to_var, edge_var, direction, rel_types, to_labels, target_bound, edge_properties, post_filter, early_limit }` (`for_each_neighbor` ile doğrudan tarama).
+   - Değişken uzunluklu yollar (`*min..max`): Kenar-izomorfizmi koruyan yığın-güvenli iteratif DFS; `shortestPath(...)` için gerçek BFS en kısa yol arayıcı.
+   - Mutasyon operatörleri (`CreateOp`, `MergeOp`, `SetOp`, `RemoveOp`, `DeleteOp`, `CreateIndexOp`, `DropIndexOp`) `GraphStore` üzerinden deterministik sırayla uygulanır.
 
 ---
 
-## 6. Performans Hedefleri ve Neo4j Kıyaslama Metodolojisi
+## 6. Graph Studio Gömülü Web UI (`crates/graph-studio`)
+
+- **Sıfır Kilitli HTTP Sunucu (`tiny_http`):** İstekler tek döngüde doğrudan `&mut InMemoryGraphStore` ve `QueryEngine` sahibi `StudioApp` üzerinden işlenir; `Arc<Mutex>`/`Arc<RwLock>` kullanılmaz.
+- **REST JSON API:** `/api/health`, `/api/overview`, `/api/query`, `/api/explain`, `POST`/`DELETE /api/indexes`, `/api/seed`, `/api/clear`, `/api/flush`, `/api/benchmarks`.
+- **%100 Offline Gömülü SPA (`static/{index.html,styles.css,app.js}`):** `include_str!` ile tek ikiliye gömülü, koyu/açık temalı, HiDPI force-directed HTML5 Canvas graf görselleştirici, Cypher editörü & hazır sorgu galerisi, sıralanabilir Tablo, renklendirilmiş `EXPLAIN` plan ağacı, JSON görünümü, ikincil indeks yöneticisi ve canlı Neo4j karşılaştırma grafikleri.
+
+---
+
+## 7. Performans Hedefleri ve Neo4j Kıyaslama Metodolojisi
 
 | Senaryo | Hedef (`rust-graph-db`, M-serisi / modern x86_64) | Kıyaslama Notu |
 |---|---|---|

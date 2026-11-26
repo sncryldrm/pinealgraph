@@ -333,7 +333,16 @@ impl Neo4jClient {
         }
         out.insert("query_1hop_traversal".to_owned(), hop1.finish());
 
-        // 2-hop traversal
+        // 2-hop traversal (warm up query plan first)
+        let query_warm = config.warmup_iters.clamp(1, 3);
+        if let Some(&anchor) = small_graph.anchor_uids.first() {
+            for _ in 0..query_warm {
+                self.execute(
+                    "MATCH (a:Person {uid: $uid})-[:KNOWS]->(:Person)-[:KNOWS]->(c:Person) RETURN c.uid LIMIT 100",
+                    json!({ "uid": anchor }),
+                )?;
+            }
+        }
         let mut hop2 = LatencyCollector::with_capacity(config.query_samples);
         for i in 0..config.query_samples {
             let uid = small_graph.anchor_uids[i % small_graph.anchor_uids.len()];
@@ -346,7 +355,15 @@ impl Neo4jClient {
         }
         out.insert("query_2hop_traversal".to_owned(), hop2.finish());
 
-        // 3-hop traversal
+        // 3-hop traversal (warm up query plan first)
+        if let Some(&anchor) = small_graph.anchor_uids.first() {
+            for _ in 0..query_warm {
+                self.execute(
+                    "MATCH (a:Person {uid: $uid})-[:KNOWS]->(:Person)-[:KNOWS]->(:Person)-[:KNOWS]->(d:Person) RETURN d.uid LIMIT 100",
+                    json!({ "uid": anchor }),
+                )?;
+            }
+        }
         let mut hop3 = LatencyCollector::with_capacity(config.query_samples);
         for i in 0..config.query_samples {
             let uid = small_graph.anchor_uids[i % small_graph.anchor_uids.len()];
@@ -359,7 +376,17 @@ impl Neo4jClient {
         }
         out.insert("query_3hop_traversal".to_owned(), hop3.finish());
 
-        // Filtered MATCH ... WHERE ... RETURN
+        // Filtered MATCH ... WHERE ... RETURN (warm up query plan first)
+        for _ in 0..query_warm {
+            self.execute(
+                "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.city = $city AND a.age >= $min_age AND b.score >= $min_score RETURN a.uid, b.uid LIMIT 100",
+                json!({
+                    "city": small_graph.filter_city,
+                    "min_age": small_graph.filter_min_age,
+                    "min_score": small_graph.filter_min_score,
+                }),
+            )?;
+        }
         let mut filtered = LatencyCollector::with_capacity(config.query_samples);
         for _ in 0..config.query_samples {
             let start = Instant::now();
@@ -374,6 +401,101 @@ impl Neo4jClient {
             filtered.record_duration(start.elapsed(), 1);
         }
         out.insert("query_filtered_where".to_owned(), filtered.finish());
+
+        // 4b. Advanced Cypher scenarios (5 Phase 4 scenarios, each warmed before timing)
+        // 4b-1. OPTIONAL MATCH + COALESCE
+        let opt_stmt = "MATCH (a:Person {uid: $uid}) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) WHERE b.age > 55 RETURN a.uid, coalesce(b.uid, -1) LIMIT 20";
+        if let Some(&anchor) = small_graph.anchor_uids.first() {
+            for _ in 0..query_warm {
+                self.execute(opt_stmt, json!({ "uid": anchor }))?;
+            }
+        }
+        let mut opt_col = LatencyCollector::with_capacity(config.query_samples);
+        for i in 0..config.query_samples {
+            let uid = small_graph.anchor_uids[i % small_graph.anchor_uids.len()];
+            let start = Instant::now();
+            self.execute(opt_stmt, json!({ "uid": uid }))?;
+            opt_col.record_duration(start.elapsed(), 1);
+        }
+        out.insert("query_optional_match".to_owned(), opt_col.finish());
+
+        // 4b-2. WITH + Aggregation + ORDER BY + LIMIT
+        let with_agg_stmt = "MATCH (a:Person {city: $city})-[:KNOWS]->(b:Person) WITH a.age AS age, count(b) AS deg, avg(b.score) AS avg_score WHERE deg >= 2 RETURN age, deg, avg_score ORDER BY deg DESC LIMIT 10";
+        for _ in 0..query_warm {
+            self.execute(with_agg_stmt, json!({ "city": small_graph.filter_city }))?;
+        }
+        let mut with_agg_col = LatencyCollector::with_capacity(config.query_samples);
+        for _ in 0..config.query_samples {
+            let start = Instant::now();
+            self.execute(with_agg_stmt, json!({ "city": small_graph.filter_city }))?;
+            with_agg_col.record_duration(start.elapsed(), 1);
+        }
+        out.insert("query_with_aggregation".to_owned(), with_agg_col.finish());
+
+        // 4b-3. UNWIND + CASE
+        let unwind_case_stmt = "UNWIND range(1, 200) AS x RETURN x, CASE WHEN x % 15 = 0 THEN 'fb' WHEN x % 3 = 0 THEN 'f' WHEN x % 5 = 0 THEN 'b' ELSE toString(x) END AS tag LIMIT 50";
+        for _ in 0..query_warm {
+            self.execute(unwind_case_stmt, json!({}))?;
+        }
+        let mut unwind_col = LatencyCollector::with_capacity(config.query_samples);
+        for _ in 0..config.query_samples {
+            let start = Instant::now();
+            self.execute(unwind_case_stmt, json!({}))?;
+            unwind_col.record_duration(start.elapsed(), 1);
+        }
+        out.insert("query_unwind_case".to_owned(), unwind_col.finish());
+
+        // 4b-4. shortestPath BFS 1..5
+        let sp_stmt = "MATCH (a:Person {uid: $src}), (b:Person {uid: $dst}), p = shortestPath((a)-[:KNOWS*1..5]->(b)) RETURN length(p)";
+        let sp_pairs = small_graph.shortest_path_pairs(config.query_samples);
+        if let Some(&(src, dst)) = sp_pairs.first() {
+            for _ in 0..query_warm {
+                self.execute(sp_stmt, json!({ "src": src, "dst": dst }))?;
+            }
+        }
+        let mut sp_col = LatencyCollector::with_capacity(sp_pairs.len());
+        for &(src, dst) in &sp_pairs {
+            let start = Instant::now();
+            self.execute(sp_stmt, json!({ "src": src, "dst": dst }))?;
+            sp_col.record_duration(start.elapsed(), 1);
+        }
+        out.insert("query_shortest_path".to_owned(), sp_col.finish());
+
+        // 4b-5. MERGE Upsert (ON CREATE + ON MATCH), warming with throwaway UIDs and cleaning up synthetic UIDs
+        let merge_stmt = "MERGE (p:Person {uid: $uid}) ON CREATE SET p.age = 30, p.city = 'Ankara', p.score = 80.0 ON MATCH SET p.score = 85.0 RETURN p.uid";
+        let warmup_base = (small_graph.nodes.len() as i64) + 900_000;
+        let mut warmup_created: Vec<i64> = Vec::new();
+        for w in 0..query_warm {
+            let uid = if w % 2 == 0 {
+                small_graph.anchor_uids[(w / 2) % small_graph.anchor_uids.len()]
+            } else {
+                let synthetic = warmup_base + ((w / 2) as i64);
+                warmup_created.push(synthetic);
+                synthetic
+            };
+            self.execute(merge_stmt, json!({ "uid": uid }))?;
+        }
+        if !warmup_created.is_empty() {
+            self.execute(
+                "UNWIND $uids AS uid MATCH (p:Person {uid: uid}) DETACH DELETE p",
+                json!({ "uids": warmup_created }),
+            )?;
+        }
+
+        let (merge_uids, created_uids) = small_graph.merge_upsert_uids(config.query_samples);
+        let mut merge_col = LatencyCollector::with_capacity(merge_uids.len());
+        for &uid in &merge_uids {
+            let start = Instant::now();
+            self.execute(merge_stmt, json!({ "uid": uid }))?;
+            merge_col.record_duration(start.elapsed(), 1);
+        }
+        if !created_uids.is_empty() {
+            self.execute(
+                "UNWIND $uids AS uid MATCH (p:Person {uid: uid}) DETACH DELETE p",
+                json!({ "uids": created_uids }),
+            )?;
+        }
+        out.insert("query_merge_upsert".to_owned(), merge_col.finish());
 
         // 5. DETACH DELETE speed on the loaded small graph
         let del_n = config.single_ops.min(200).min(small_graph.nodes.len());

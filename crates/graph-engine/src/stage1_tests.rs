@@ -367,6 +367,7 @@ fn planner_selects_smaller_label_as_anchor() {
     let logical = LogicalPlan::Match {
         input: Box::new(LogicalPlan::SingleRow),
         patterns: vec![PatternSpec {
+            shortest_path: false,
             path_var: None,
             start: node_spec(Some("p"), &["Person"]),
             segments: vec![(
@@ -426,6 +427,7 @@ fn planner_selects_property_index_seek_and_pushes_down_filters() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("a"), &["Person"]),
                 segments: vec![(
@@ -483,11 +485,13 @@ fn planner_pushes_single_var_filters_below_cartesian_product() {
         input: Box::new(LogicalPlan::SingleRow),
         patterns: vec![
             PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("a"), &["Person"]),
                 segments: vec![],
             },
             PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("b"), &["Company"]),
                 segments: vec![],
@@ -529,6 +533,7 @@ fn multi_hop_and_var_length_cycle_safety() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: Some("p".to_owned()),
                 start: NodeSpec {
                     variable: Some("a".to_owned()),
@@ -602,6 +607,7 @@ fn multi_hop_and_var_length_cycle_safety() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: NodeSpec {
                     variable: Some("a".to_owned()),
@@ -638,6 +644,7 @@ fn multi_hop_and_var_length_cycle_safety() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: NodeSpec {
                     variable: Some("s".to_owned()),
@@ -677,6 +684,7 @@ fn undirected_edge_isomorphism_and_three_valued_logic_and_builtins() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("x"), &["Person"]),
                 segments: vec![
@@ -822,6 +830,7 @@ fn mutations_create_set_delete_and_detach_delete() {
     let create_logical = LogicalPlan::Create {
         input: Box::new(LogicalPlan::SingleRow),
         patterns: vec![PatternSpec {
+            shortest_path: false,
             path_var: None,
             start: NodeSpec {
                 variable: Some("a".to_owned()),
@@ -857,6 +866,7 @@ fn mutations_create_set_delete_and_detach_delete() {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![
                 PatternSpec {
+            shortest_path: false,
                     path_var: None,
                     start: NodeSpec {
                         variable: Some("a".to_owned()),
@@ -866,6 +876,7 @@ fn mutations_create_set_delete_and_detach_delete() {
                     segments: vec![],
                 },
                 PatternSpec {
+            shortest_path: false,
                     path_var: None,
                     start: NodeSpec {
                         variable: Some("b".to_owned()),
@@ -878,6 +889,7 @@ fn mutations_create_set_delete_and_detach_delete() {
             predicate: None,
         }),
         patterns: vec![PatternSpec {
+            shortest_path: false,
             path_var: None,
             start: node_spec(Some("b"), &[]),
             segments: vec![(
@@ -899,6 +911,7 @@ fn mutations_create_set_delete_and_detach_delete() {
             input: Box::new(LogicalPlan::Match {
                 input: Box::new(LogicalPlan::SingleRow),
                 patterns: vec![PatternSpec {
+            shortest_path: false,
                     path_var: None,
                     start: NodeSpec {
                         variable: Some("a".to_owned()),
@@ -964,6 +977,7 @@ fn mutations_create_set_delete_and_detach_delete() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("a"), &["Staff"]),
                 segments: vec![],
@@ -982,6 +996,7 @@ fn mutations_create_set_delete_and_detach_delete() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("a"), &["Staff"]),
                 segments: vec![],
@@ -1010,6 +1025,7 @@ fn aggregation_distinct_order_skip_limit() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("n"), &["Person"]),
                 segments: vec![],
@@ -1049,6 +1065,7 @@ fn aggregation_distinct_order_skip_limit() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("n"), &["Person"]),
                 segments: vec![],
@@ -1086,8 +1103,8 @@ fn aggregation_distinct_order_skip_limit() {
                 ascending: true,
             },
         ],
-        skip: Some(0),
-        limit: Some(2),
+        skip: Some(PlanExpr::Literal(PropertyValue::from(0_i64))),
+        limit: Some(PlanExpr::Literal(PropertyValue::from(2_i64))),
     };
     let gplan = ok(planner.plan(&store, &grouped));
     let gres = ok(executor.execute(&mut store, &gplan));
@@ -1114,6 +1131,7 @@ fn aggregation_distinct_order_skip_limit() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
+            shortest_path: false,
                 path_var: None,
                 start: node_spec(Some("n"), &["Person"]),
                 segments: vec![],
@@ -1126,8 +1144,8 @@ fn aggregation_distinct_order_skip_limit() {
             expr: PlanExpr::Variable("city".to_owned()),
             ascending: true,
         }],
-        skip: Some(1),
-        limit: Some(2),
+        skip: Some(PlanExpr::Literal(PropertyValue::from(1_i64))),
+        limit: Some(PlanExpr::Literal(PropertyValue::from(2_i64))),
     };
     let dplan = ok(planner.plan(&store, &distinct_q));
     let dres = ok(executor.execute(&mut store, &dplan));

@@ -1,8 +1,9 @@
 //! Recursive-descent parser turning a Cypher token stream into an AST [`Query`].
 
 use crate::ast::{
-    BinaryOp, Clause, Expr, LengthRange, NodePattern, OrderByItem, Pattern, Query, RelPattern,
-    ReturnClause, ReturnItem, SetItem, SortDirection, UnaryOp,
+    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, NodePattern, OrderByItem, Pattern,
+    Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem, SortDirection, UnaryOp,
+    UnionBranch, WithClause,
 };
 use crate::lexer::{tokenize_with_ranges, RawToken, Span, TokenKind};
 use graph_core::{Direction, GraphError, PropertyValue, Result};
@@ -40,23 +41,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<Query> {
-        let mut clauses = Vec::new();
-        while !self.is_eof() && !self.check(&TokenKind::Semicolon) {
-            let clause = self.parse_clause()?;
-            let is_return = matches!(clause, Clause::Return(_));
-            clauses.push(clause);
-            if is_return {
-                break;
-            }
-        }
+        let explain = self.eat(&TokenKind::Explain);
+        let first_clauses = self.parse_branch_clauses(false)?;
 
-        if clauses.is_empty() {
-            let span = self.current_span();
-            return Err(GraphError::Parse {
-                line: span.line,
-                column: span.column,
-                message: "empty query".to_owned(),
-            });
+        let mut union_branches: Vec<(bool, Vec<Clause>)> = Vec::new();
+        while self.eat(&TokenKind::Union) {
+            let all = self.eat(&TokenKind::All);
+            let branch_clauses = self.parse_branch_clauses(true)?;
+            union_branches.push((all, branch_clauses));
         }
 
         // Optional single trailing semicolon.
@@ -72,14 +64,73 @@ impl<'a> Parser<'a> {
             });
         }
 
-        Ok(Query { clauses })
+        let mut tail: Option<Box<UnionBranch>> = None;
+        for (all, branch_clauses) in union_branches.into_iter().rev() {
+            tail = Some(Box::new(UnionBranch {
+                all,
+                query: Query {
+                    explain: false,
+                    clauses: branch_clauses,
+                    union: tail,
+                },
+            }));
+        }
+
+        Ok(Query {
+            explain,
+            clauses: first_clauses,
+            union: tail,
+        })
+    }
+
+    fn parse_branch_clauses(&mut self, after_union: bool) -> Result<Vec<Clause>> {
+        let mut clauses = Vec::new();
+        while !self.is_eof()
+            && !self.check(&TokenKind::Semicolon)
+            && !self.check(&TokenKind::Union)
+        {
+            let clause = self.parse_clause()?;
+            let is_return = matches!(clause, Clause::Return(_));
+            clauses.push(clause);
+            if is_return {
+                break;
+            }
+        }
+
+        if clauses.is_empty() {
+            let span = self.current_span();
+            let message = if after_union {
+                "expected query after UNION".to_owned()
+            } else {
+                "empty query".to_owned()
+            };
+            return Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message,
+            });
+        }
+
+        Ok(clauses)
     }
 
     fn parse_clause(&mut self) -> Result<Clause> {
         match self.current_kind() {
-            TokenKind::Create => self.parse_create_clause(),
-            TokenKind::Match => self.parse_match_clause(),
+            TokenKind::Create => {
+                if self.peek_kind(1) == &TokenKind::Index {
+                    self.parse_create_index_clause()
+                } else {
+                    self.parse_create_clause()
+                }
+            }
+            TokenKind::Drop => self.parse_drop_index_clause(),
+            TokenKind::Match => self.parse_match_clause(false),
+            TokenKind::Optional => self.parse_match_clause(true),
+            TokenKind::With => self.parse_with_clause(),
+            TokenKind::Unwind => self.parse_unwind_clause(),
+            TokenKind::Merge => self.parse_merge_clause(),
             TokenKind::Set => self.parse_set_clause(),
+            TokenKind::Remove => self.parse_remove_clause(),
             TokenKind::Delete | TokenKind::Detach => self.parse_delete_clause(),
             TokenKind::Return => self.parse_return_clause(),
             TokenKind::Where => {
@@ -87,7 +138,16 @@ impl<'a> Parser<'a> {
                 Err(GraphError::Parse {
                     line: span.line,
                     column: span.column,
-                    message: "WHERE clause must immediately follow MATCH".to_owned(),
+                    message: "WHERE clause must immediately follow MATCH, OPTIONAL MATCH, or WITH"
+                        .to_owned(),
+                })
+            }
+            TokenKind::On => {
+                let span = self.current_span();
+                Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: "ON CREATE/MATCH SET must immediately follow MERGE".to_owned(),
                 })
             }
             other => {
@@ -97,7 +157,9 @@ impl<'a> Parser<'a> {
                     line: span.line,
                     column: span.column,
                     message: format!(
-                        "expected clause (CREATE, MATCH, SET, DELETE, DETACH DELETE, or RETURN), found {found}"
+                        "expected clause (CREATE, CREATE INDEX, DROP INDEX, MATCH, OPTIONAL MATCH, \
+                         WITH, UNWIND, MERGE, SET, REMOVE, DELETE, DETACH DELETE, or RETURN), \
+                         found {found}"
                     ),
                 })
             }
@@ -106,11 +168,110 @@ impl<'a> Parser<'a> {
 
     fn parse_create_clause(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::Create)?;
+        let start_span = self.current_span();
         let patterns = self.parse_pattern_list()?;
+        if patterns.iter().any(|p| p.shortest_path) {
+            return Err(GraphError::Parse {
+                line: start_span.line,
+                column: start_span.column,
+                message: "shortestPath() is not allowed in CREATE clauses".to_owned(),
+            });
+        }
         Ok(Clause::Create(patterns))
     }
 
-    fn parse_match_clause(&mut self) -> Result<Clause> {
+    fn parse_create_index_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Create)?;
+        self.expect(&TokenKind::Index)?;
+
+        // Optional index name before `IF NOT EXISTS` or `FOR`.
+        self.skip_optional_index_name();
+
+        let if_not_exists = if self.eat(&TokenKind::If) {
+            self.expect(&TokenKind::Not)?;
+            self.expect(&TokenKind::Exists)?;
+            true
+        } else {
+            false
+        };
+
+        let (label, property) = self.parse_index_target("CREATE INDEX")?;
+        Ok(Clause::CreateIndex {
+            label,
+            property,
+            if_not_exists,
+        })
+    }
+
+    fn parse_drop_index_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Drop)?;
+        self.expect(&TokenKind::Index)?;
+
+        // Optional index name before `IF EXISTS` or `FOR`.
+        self.skip_optional_index_name();
+
+        let if_exists = if self.eat(&TokenKind::If) {
+            self.expect(&TokenKind::Exists)?;
+            true
+        } else {
+            false
+        };
+
+        let (label, property) = self.parse_index_target("DROP INDEX")?;
+        Ok(Clause::DropIndex {
+            label,
+            property,
+            if_exists,
+        })
+    }
+
+    fn skip_optional_index_name(&mut self) {
+        let is_name_before_clause = match self.current_kind() {
+            TokenKind::Ident(_) => true,
+            kind if kind.is_keyword()
+                && !matches!(kind, TokenKind::If | TokenKind::For | TokenKind::On) =>
+            {
+                matches!(self.peek_kind(1), TokenKind::If | TokenKind::For)
+            }
+            _ => false,
+        };
+        if is_name_before_clause {
+            self.advance();
+        }
+    }
+
+    fn parse_index_target(&mut self, context: &str) -> Result<(String, String)> {
+        self.expect(&TokenKind::For)?;
+        self.expect(&TokenKind::LParen)?;
+        let for_var = self.parse_variable(&format!("in {context} FOR clause"))?;
+        self.expect(&TokenKind::Colon)?;
+        let label = self.parse_symbolic_name(&format!("label in {context}"))?;
+        self.expect(&TokenKind::RParen)?;
+
+        self.expect(&TokenKind::On)?;
+        self.expect(&TokenKind::LParen)?;
+        let on_var_span = self.current_span();
+        let on_var = self.parse_variable(&format!("in {context} ON clause"))?;
+        if on_var != for_var {
+            return Err(GraphError::Parse {
+                line: on_var_span.line,
+                column: on_var_span.column,
+                message: format!(
+                    "{context} ON variable '{on_var}' must match FOR variable '{for_var}'"
+                ),
+            });
+        }
+        self.expect(&TokenKind::Dot)?;
+        let property = self.parse_symbolic_name(&format!("property name in {context}"))?;
+        self.expect(&TokenKind::RParen)?;
+
+        Ok((label, property))
+    }
+
+    fn parse_match_clause(&mut self, optional: bool) -> Result<Clause> {
+        if optional {
+            self.expect(&TokenKind::Optional)?;
+        }
         self.expect(&TokenKind::Match)?;
         let patterns = self.parse_pattern_list()?;
         let where_clause = if self.eat(&TokenKind::Where) {
@@ -119,13 +280,86 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(Clause::Match {
+            optional,
             patterns,
             where_clause,
         })
     }
 
+    fn parse_with_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::With)?;
+        let (distinct, items, order_by, skip, limit) = self.parse_projection_body()?;
+        let where_clause = if self.eat(&TokenKind::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Clause::With(WithClause {
+            distinct,
+            items,
+            order_by,
+            skip,
+            limit,
+            where_clause,
+        }))
+    }
+
+    fn parse_unwind_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Unwind)?;
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::As)?;
+        let alias = self.parse_symbolic_name("alias after AS in UNWIND clause")?;
+        Ok(Clause::Unwind { expr, alias })
+    }
+
+    fn parse_merge_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Merge)?;
+        let pat_span = self.current_span();
+        let pattern = self.parse_pattern()?;
+        if pattern.shortest_path {
+            return Err(GraphError::Parse {
+                line: pat_span.line,
+                column: pat_span.column,
+                message: "shortestPath() is not allowed in MERGE clauses".to_owned(),
+            });
+        }
+
+        let mut on_create = Vec::new();
+        let mut on_match = Vec::new();
+        while self.eat(&TokenKind::On) {
+            if self.eat(&TokenKind::Create) {
+                self.expect(&TokenKind::Set)?;
+                on_create.extend(self.parse_set_items()?);
+            } else if self.eat(&TokenKind::Match) {
+                self.expect(&TokenKind::Set)?;
+                on_match.extend(self.parse_set_items()?);
+            } else {
+                let span = self.current_span();
+                let found = self.current_kind().clone();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: format!(
+                        "expected CREATE or MATCH after ON in MERGE clause, found {found}"
+                    ),
+                });
+            }
+        }
+
+        Ok(Clause::Merge {
+            pattern,
+            on_create,
+            on_match,
+        })
+    }
+
     fn parse_set_clause(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::Set)?;
+        let items = self.parse_set_items()?;
+        Ok(Clause::Set(items))
+    }
+
+    fn parse_set_items(&mut self) -> Result<Vec<SetItem>> {
         let mut items = Vec::new();
         loop {
             let variable = self.parse_variable("in SET clause")?;
@@ -146,6 +380,12 @@ impl<'a> Parser<'a> {
                         label,
                     });
                 }
+            } else if self.eat(&TokenKind::PlusEq) {
+                let value = self.parse_expr()?;
+                items.push(SetItem::MergeProperties { variable, value });
+            } else if self.eat(&TokenKind::Eq) {
+                let value = self.parse_expr()?;
+                items.push(SetItem::ReplaceProperties { variable, value });
             } else {
                 let span = self.current_span();
                 let found = self.current_kind().clone();
@@ -153,7 +393,8 @@ impl<'a> Parser<'a> {
                     line: span.line,
                     column: span.column,
                     message: format!(
-                        "expected '.' or ':' after variable '{variable}' in SET clause, found {found}"
+                        "expected '.', ':', '=', or '+=' after variable '{variable}' in SET clause, \
+                         found {found}"
                     ),
                 });
             }
@@ -162,7 +403,43 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(Clause::Set(items))
+        Ok(items)
+    }
+
+    fn parse_remove_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Remove)?;
+        let mut items = Vec::new();
+        loop {
+            let variable = self.parse_variable("in REMOVE clause")?;
+            if self.eat(&TokenKind::Dot) {
+                let property = self.parse_symbolic_name("property name in REMOVE clause")?;
+                items.push(RemoveItem::Property { variable, property });
+            } else if self.check(&TokenKind::Colon) {
+                while self.eat(&TokenKind::Colon) {
+                    let label = self.parse_symbolic_name("label name in REMOVE clause")?;
+                    items.push(RemoveItem::Label {
+                        variable: variable.clone(),
+                        label,
+                    });
+                }
+            } else {
+                let span = self.current_span();
+                let found = self.current_kind().clone();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: format!(
+                        "expected '.' or ':' after variable '{variable}' in REMOVE clause, \
+                         found {found}"
+                    ),
+                });
+            }
+
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(Clause::Remove(items))
     }
 
     fn parse_delete_clause(&mut self) -> Result<Clause> {
@@ -180,17 +457,44 @@ impl<'a> Parser<'a> {
 
     fn parse_return_clause(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::Return)?;
+        let (distinct, items, order_by, skip, limit) = self.parse_projection_body()?;
+        Ok(Clause::Return(ReturnClause {
+            distinct,
+            items,
+            order_by,
+            skip,
+            limit,
+        }))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_projection_body(
+        &mut self,
+    ) -> Result<(
+        bool,
+        Vec<ReturnItem>,
+        Vec<OrderByItem>,
+        Option<Expr>,
+        Option<Expr>,
+    )> {
         let distinct = self.eat(&TokenKind::Distinct);
 
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr()?;
-            let alias = if self.eat(&TokenKind::As) {
-                Some(self.parse_symbolic_name("alias after AS")?)
+            if self.eat(&TokenKind::Star) {
+                items.push(ReturnItem {
+                    expr: Expr::Wildcard,
+                    alias: None,
+                });
             } else {
-                None
-            };
-            items.push(ReturnItem { expr, alias });
+                let expr = self.parse_expr()?;
+                let alias = if self.eat(&TokenKind::As) {
+                    Some(self.parse_symbolic_name("alias after AS")?)
+                } else {
+                    None
+                };
+                items.push(ReturnItem { expr, alias });
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -201,9 +505,9 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::By)?;
             loop {
                 let expr = self.parse_expr()?;
-                let direction = if self.eat(&TokenKind::Asc) {
+                let direction = if self.eat(&TokenKind::Asc) || self.eat(&TokenKind::Ascending) {
                     SortDirection::Asc
-                } else if self.eat(&TokenKind::Desc) {
+                } else if self.eat(&TokenKind::Desc) || self.eat(&TokenKind::Descending) {
                     SortDirection::Desc
                 } else {
                     SortDirection::Asc
@@ -216,24 +520,18 @@ impl<'a> Parser<'a> {
         }
 
         let skip = if self.eat(&TokenKind::Skip) {
-            Some(self.parse_non_negative_usize("SKIP")?)
+            Some(self.parse_expr()?)
         } else {
             None
         };
 
         let limit = if self.eat(&TokenKind::Limit) {
-            Some(self.parse_non_negative_usize("LIMIT")?)
+            Some(self.parse_expr()?)
         } else {
             None
         };
 
-        Ok(Clause::Return(ReturnClause {
-            distinct,
-            items,
-            order_by,
-            skip,
-            limit,
-        }))
+        Ok((distinct, items, order_by, skip, limit))
     }
 
     fn parse_pattern_list(&mut self) -> Result<Vec<Pattern>> {
@@ -258,6 +556,34 @@ impl<'a> Parser<'a> {
             None
         };
 
+        if self.check(&TokenKind::ShortestPath) {
+            let sp_span = self.current_span();
+            self.advance();
+            self.expect(&TokenKind::LParen)?;
+            let start = self.parse_node_pattern()?;
+            let mut segments = Vec::new();
+            while matches!(self.current_kind(), TokenKind::Minus | TokenKind::ArrowLeft) {
+                let rel = self.parse_rel_pattern()?;
+                let next_node = self.parse_node_pattern()?;
+                segments.push((rel, next_node));
+            }
+            self.expect(&TokenKind::RParen)?;
+            if segments.is_empty() {
+                return Err(GraphError::Parse {
+                    line: sp_span.line,
+                    column: sp_span.column,
+                    message: "shortestPath() requires at least one relationship in the pattern"
+                        .to_owned(),
+                });
+            }
+            return Ok(Pattern {
+                path_var,
+                shortest_path: true,
+                start,
+                segments,
+            });
+        }
+
         let start = self.parse_node_pattern()?;
         let mut segments = Vec::new();
         while matches!(self.current_kind(), TokenKind::Minus | TokenKind::ArrowLeft) {
@@ -268,6 +594,7 @@ impl<'a> Parser<'a> {
 
         Ok(Pattern {
             path_var,
+            shortest_path: false,
             start,
             segments,
         })
@@ -317,7 +644,9 @@ impl<'a> Parser<'a> {
                 return Err(GraphError::Parse {
                     line: span.line,
                     column: span.column,
-                    message: format!("expected '-' or '<-' to start relationship pattern, found {found}"),
+                    message: format!(
+                        "expected '-' or '<-' to start relationship pattern, found {found}"
+                    ),
                 });
             }
         };
@@ -367,7 +696,9 @@ impl<'a> Parser<'a> {
                 return Err(GraphError::Parse {
                     line: span.line,
                     column: span.column,
-                    message: format!("expected '-' or '->' to close relationship pattern, found {found}"),
+                    message: format!(
+                        "expected '-' or '->' to close relationship pattern, found {found}"
+                    ),
                 });
             }
         };
@@ -463,11 +794,12 @@ impl<'a> Parser<'a> {
     // 3. AND
     // 4. NOT (prefix)
     // 5. Comparisons (=, <>, !=, <, <=, >, >=)
-    // 6. String/List/Null predicates (IS [NOT] NULL, IN, CONTAINS, STARTS WITH, ENDS WITH)
+    // 6. String/List/Null/Regex predicates (IS [NOT] NULL, IN, CONTAINS, STARTS WITH, ENDS WITH, =~)
     // 7. Additive (+, -)
     // 8. Multiplicative (*, /, %)
     // 9. Unary (-)
-    // 10. Postfix (.prop, :Label) & Primary (literals, variables, lists, function calls, parens)
+    // 10. Postfix (.prop, [idx], [start..end], :Label) & Primary (literals, variables, lists,
+    //     list comprehensions, maps, CASE, EXISTS, list predicates, function calls, parens)
 
     fn parse_expr(&mut self) -> Result<Expr> {
         if self.expr_depth >= MAX_EXPR_DEPTH {
@@ -607,6 +939,13 @@ impl<'a> Parser<'a> {
                     op: BinaryOp::EndsWith,
                     right: Box::new(right),
                 };
+            } else if self.eat(&TokenKind::RegexMatch) {
+                let right = self.parse_additive()?;
+                expr = Expr::Binary {
+                    left: Box::new(expr),
+                    op: BinaryOp::RegexMatch,
+                    right: Box::new(right),
+                };
             } else {
                 break;
             }
@@ -683,6 +1022,44 @@ impl<'a> Parser<'a> {
                     expr: Box::new(expr),
                     key,
                 };
+            } else if self.eat(&TokenKind::LBracket) {
+                if self.eat(&TokenKind::DotDot) {
+                    // `xs[..end]` or `xs[..]`
+                    let end = if self.check(&TokenKind::RBracket) {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr()?))
+                    };
+                    self.expect(&TokenKind::RBracket)?;
+                    expr = Expr::Slice {
+                        expr: Box::new(expr),
+                        start: None,
+                        end,
+                    };
+                } else {
+                    let first = self.parse_expr()?;
+                    if self.eat(&TokenKind::DotDot) {
+                        // `xs[start..end]` or `xs[start..]`
+                        let end = if self.check(&TokenKind::RBracket) {
+                            None
+                        } else {
+                            Some(Box::new(self.parse_expr()?))
+                        };
+                        self.expect(&TokenKind::RBracket)?;
+                        expr = Expr::Slice {
+                            expr: Box::new(expr),
+                            start: Some(Box::new(first)),
+                            end,
+                        };
+                    } else {
+                        // `xs[index]`
+                        self.expect(&TokenKind::RBracket)?;
+                        expr = Expr::Index {
+                            expr: Box::new(expr),
+                            index: Box::new(first),
+                        };
+                    }
+                }
             } else if self.eat(&TokenKind::Colon) {
                 let first_label = self.parse_symbolic_name("label name after ':'")?;
                 if self.check(&TokenKind::Colon) {
@@ -745,6 +1122,30 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::Literal(PropertyValue::String(s)))
             }
+            TokenKind::Case => {
+                self.advance();
+                self.parse_case_expr()
+            }
+            TokenKind::Exists => {
+                self.advance();
+                self.parse_exists_expr()
+            }
+            TokenKind::All => {
+                self.advance();
+                self.parse_list_predicate(ListPredicateKind::All)
+            }
+            TokenKind::Any => {
+                self.advance();
+                self.parse_list_predicate(ListPredicateKind::Any)
+            }
+            TokenKind::None => {
+                self.advance();
+                self.parse_list_predicate(ListPredicateKind::None)
+            }
+            TokenKind::Single => {
+                self.advance();
+                self.parse_list_predicate(ListPredicateKind::Single)
+            }
             TokenKind::Ident(name) => {
                 self.advance();
                 if self.eat(&TokenKind::LParen) {
@@ -753,19 +1154,10 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Variable(name))
                 }
             }
-            TokenKind::LBracket => {
-                self.advance();
-                let mut elements = Vec::new();
-                if !self.check(&TokenKind::RBracket) {
-                    loop {
-                        elements.push(self.parse_expr()?);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                }
-                self.expect(&TokenKind::RBracket)?;
-                Ok(Expr::List(elements))
+            TokenKind::LBracket => self.parse_list_or_comprehension(),
+            TokenKind::LBrace => {
+                let entries = self.parse_property_map()?;
+                Ok(Expr::Map(entries))
             }
             TokenKind::LParen => {
                 self.advance();
@@ -779,6 +1171,210 @@ impl<'a> Parser<'a> {
                 message: format!("expected expression, found {found}"),
             }),
         }
+    }
+
+    fn parse_case_expr(&mut self) -> Result<Expr> {
+        let operand = if self.check(&TokenKind::When) || self.check(&TokenKind::End) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()?))
+        };
+
+        let mut when_clauses = Vec::new();
+        while self.eat(&TokenKind::When) {
+            let cond = self.parse_expr()?;
+            self.expect(&TokenKind::Then)?;
+            let result = self.parse_expr()?;
+            when_clauses.push((cond, result));
+        }
+
+        if when_clauses.is_empty() {
+            let span = self.current_span();
+            let found = self.current_kind().clone();
+            return Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message: format!("expected WHEN in CASE expression, found {found}"),
+            });
+        }
+
+        let else_expr = if self.eat(&TokenKind::Else) {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+
+        self.expect(&TokenKind::End)?;
+        Ok(Expr::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        })
+    }
+
+    fn parse_list_predicate(&mut self, kind: ListPredicateKind) -> Result<Expr> {
+        self.expect(&TokenKind::LParen)?;
+        let variable = self.parse_variable("in list predicate")?;
+        self.expect(&TokenKind::In)?;
+        let list = self.parse_expr()?;
+        self.expect(&TokenKind::Where)?;
+        let predicate = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(Expr::ListPredicate {
+            kind,
+            variable,
+            list: Box::new(list),
+            predicate: Box::new(predicate),
+        })
+    }
+
+    fn parse_exists_expr(&mut self) -> Result<Expr> {
+        self.expect(&TokenKind::LParen)?;
+
+        let may_be_pattern = matches!(
+            self.current_kind(),
+            TokenKind::LParen | TokenKind::ShortestPath
+        ) || (matches!(self.current_kind(), TokenKind::Ident(_))
+            && matches!(self.peek_kind(1), TokenKind::Eq)
+            && matches!(
+                self.peek_kind(2),
+                TokenKind::LParen | TokenKind::ShortestPath
+            ));
+
+        if may_be_pattern {
+            let saved_pos = self.pos;
+            let pat_result = self.parse_pattern();
+            let pat_end_pos = self.pos;
+            match pat_result {
+                Ok(pat) if self.check(&TokenKind::RParen) && is_exists_pattern(&pat) => {
+                    self.advance();
+                    return Ok(Expr::ExistsPattern(Box::new(pat)));
+                }
+                Ok(pat) if is_strictly_pattern_only(&pat) => {
+                    self.expect(&TokenKind::RParen)?;
+                    return Ok(Expr::ExistsPattern(Box::new(pat)));
+                }
+                Ok(_) => {
+                    // Could be a parenthesized expression like `EXISTS((a) + 1)` or `EXISTS((a:Person) AND b)`.
+                    self.pos = saved_pos;
+                }
+                Err(pat_err) => {
+                    self.pos = saved_pos;
+                    return match self.parse_expr() {
+                        Ok(expr) => {
+                            self.expect(&TokenKind::RParen)?;
+                            Ok(Expr::ExistsExpr(Box::new(expr)))
+                        }
+                        Err(expr_err) => {
+                            if pat_end_pos > self.pos {
+                                Err(pat_err)
+                            } else {
+                                Err(expr_err)
+                            }
+                        }
+                    };
+                }
+            }
+        }
+
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(Expr::ExistsExpr(Box::new(expr)))
+    }
+
+    fn parse_list_or_comprehension(&mut self) -> Result<Expr> {
+        self.expect(&TokenKind::LBracket)?;
+        if self.eat(&TokenKind::RBracket) {
+            return Ok(Expr::List(Vec::new()));
+        }
+
+        if matches!(self.current_kind(), TokenKind::Ident(_))
+            && matches!(self.peek_kind(1), TokenKind::In)
+            && self.has_list_comprehension_separator()
+        {
+            let variable = self.parse_variable("in list comprehension")?;
+            self.expect(&TokenKind::In)?;
+            let list = self.parse_expr()?;
+            let filter = if self.eat(&TokenKind::Where) {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            let map = if self.eat(&TokenKind::Pipe) {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect(&TokenKind::RBracket)?;
+            return Ok(Expr::ListComprehension {
+                variable,
+                list: Box::new(list),
+                filter,
+                map,
+            });
+        }
+
+        let mut elements = Vec::new();
+        loop {
+            elements.push(self.parse_expr()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket)?;
+        Ok(Expr::List(elements))
+    }
+
+    /// Scans forward inside `[ident IN ...]` to check whether a top-level `WHERE` or `|`
+    /// separates a list comprehension before any `,` or matching `]`.
+    fn has_list_comprehension_separator(&self) -> bool {
+        let mut idx = self.pos + 2;
+        let mut paren_depth: usize = 0;
+        let mut bracket_depth: usize = 0;
+        let mut brace_depth: usize = 0;
+        let mut case_depth: usize = 0;
+        let mut prev_kind = &TokenKind::In;
+
+        while let Some(raw) = self.tokens.get(idx) {
+            let kind = &raw.token.kind;
+            let at_top =
+                paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && case_depth == 0;
+            let is_contextual_name = matches!(prev_kind, TokenKind::Dot | TokenKind::Colon);
+
+            match kind {
+                TokenKind::Where if at_top && !is_contextual_name => return true,
+                TokenKind::Pipe if at_top => return true,
+                TokenKind::RBracket if at_top => return false,
+                TokenKind::Comma | TokenKind::Semicolon | TokenKind::Eof if at_top => {
+                    return false;
+                }
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => {
+                    if paren_depth == 0 {
+                        return false;
+                    }
+                    paren_depth -= 1;
+                }
+                TokenKind::LBracket => bracket_depth += 1,
+                TokenKind::RBracket => bracket_depth -= 1,
+                TokenKind::LBrace => brace_depth += 1,
+                TokenKind::RBrace => {
+                    if brace_depth == 0 {
+                        return false;
+                    }
+                    brace_depth -= 1;
+                }
+                TokenKind::Case if !is_contextual_name => case_depth += 1,
+                TokenKind::End if !is_contextual_name => {
+                    case_depth = case_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+
+            prev_kind = kind;
+            idx += 1;
+        }
+        false
     }
 
     fn parse_function_call(&mut self, name: String) -> Result<Expr> {
@@ -954,6 +1550,22 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Returns `true` when a parsed pattern inside `EXISTS(...)` is unambiguously a graph pattern
+/// rather than a bare parenthesized variable like `EXISTS((a))`.
+fn is_exists_pattern(pat: &Pattern) -> bool {
+    is_strictly_pattern_only(pat) || !pat.start.labels.is_empty()
+}
+
+/// Returns `true` when a parsed pattern inside `EXISTS(...)` cannot possibly be a prefix of
+/// a valid Cypher expression (e.g., contains a relationship, anonymous node, or inline map).
+fn is_strictly_pattern_only(pat: &Pattern) -> bool {
+    pat.path_var.is_some()
+        || pat.shortest_path
+        || !pat.segments.is_empty()
+        || pat.start.variable.is_none()
+        || !pat.start.properties.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,18 +1607,22 @@ mod tests {
     #[test]
     fn ast_types_implement_serde() {
         assert_serde_bounds::<Query>();
+        assert_serde_bounds::<UnionBranch>();
         assert_serde_bounds::<Clause>();
         assert_serde_bounds::<Pattern>();
         assert_serde_bounds::<NodePattern>();
         assert_serde_bounds::<RelPattern>();
         assert_serde_bounds::<LengthRange>();
         assert_serde_bounds::<SetItem>();
+        assert_serde_bounds::<RemoveItem>();
+        assert_serde_bounds::<WithClause>();
         assert_serde_bounds::<ReturnClause>();
         assert_serde_bounds::<ReturnItem>();
         assert_serde_bounds::<OrderByItem>();
         assert_serde_bounds::<SortDirection>();
         assert_serde_bounds::<UnaryOp>();
         assert_serde_bounds::<BinaryOp>();
+        assert_serde_bounds::<ListPredicateKind>();
         assert_serde_bounds::<Expr>();
         assert_serde_bounds::<Span>();
     }
@@ -1018,9 +1634,12 @@ mod tests {
              -[r:KNOWS {since: 2021, weight: 1.5}]->\
              (b:Person {name: \"Bob\"});",
         );
+        assert!(!query.explain);
+        assert!(query.union.is_none());
         assert_eq!(query.clauses.len(), 1);
         let expected = Clause::Create(vec![Pattern {
             path_var: None,
+            shortest_path: false,
             start: NodePattern {
                 variable: Some("a".to_owned()),
                 labels: vec!["Person".to_owned(), "Admin".to_owned()],
@@ -1071,9 +1690,13 @@ mod tests {
         let query = parse_ok(
             "MATCH (a)-[r1:A]->(b)<-[r2:B]-(c)-[r3:C]-(d)<-[r4:D]->(e)-->(f)<--(g)--(h)<-->(i) RETURN a",
         );
-        let Clause::Match { patterns, .. } = &query.clauses[0] else {
+        let Clause::Match {
+            optional, patterns, ..
+        } = &query.clauses[0]
+        else {
             panic!("expected MATCH clause");
         };
+        assert!(!optional);
         assert_eq!(patterns.len(), 1);
         let segs = &patterns[0].segments;
         assert_eq!(segs.len(), 8);
@@ -1098,6 +1721,7 @@ mod tests {
         };
         let pat = &patterns[0];
         assert_eq!(pat.path_var.as_deref(), Some("p"));
+        assert!(!pat.shortest_path);
         assert_eq!(pat.segments.len(), 6);
 
         assert_eq!(pat.segments[0].0.rel_types, vec!["A", "B"]);
@@ -1150,6 +1774,659 @@ mod tests {
                 max: None
             })
         );
+    }
+
+    #[test]
+    fn parses_shortest_path_patterns() {
+        let q1 = parse_ok(
+            "MATCH p = shortestPath((a:Person {name: 'Alice'})-[:KNOWS*1..5]->(b:Person {name: 'Bob'})) RETURN p",
+        );
+        let Clause::Match { patterns, .. } = &q1.clauses[0] else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].path_var.as_deref(), Some("p"));
+        assert!(patterns[0].shortest_path);
+        assert_eq!(patterns[0].segments.len(), 1);
+        assert_eq!(
+            patterns[0].segments[0].0.length,
+            Some(LengthRange {
+                min: Some(1),
+                max: Some(5)
+            })
+        );
+
+        let q2 = parse_ok("MATCH SHORTESTPATH((a)-[*..5]->(b)) RETURN a, b");
+        let Clause::Match { patterns, .. } = &q2.clauses[0] else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].path_var, None);
+        assert!(patterns[0].shortest_path);
+        assert_eq!(
+            patterns[0].segments[0].0.length,
+            Some(LengthRange {
+                min: None,
+                max: Some(5)
+            })
+        );
+    }
+
+    #[test]
+    fn parses_optional_match_and_with_pipeline() {
+        let query = parse_ok(
+            "MATCH (a:Person) \
+             OPTIONAL MATCH (a)-[r:KNOWS]->(b:Person) WHERE b.active = true \
+             WITH DISTINCT a, count(b) AS friends ORDER BY friends DESCENDING, a.name ASCENDING \
+             SKIP 1 LIMIT 5 + 5 WHERE friends >= 2 \
+             RETURN *, a.name AS person_name",
+        );
+        assert_eq!(query.clauses.len(), 4);
+
+        let Clause::Match { optional, .. } = &query.clauses[0] else {
+            panic!("expected MATCH");
+        };
+        assert!(!optional);
+
+        let Clause::Match {
+            optional,
+            where_clause,
+            ..
+        } = &query.clauses[1]
+        else {
+            panic!("expected OPTIONAL MATCH");
+        };
+        assert!(*optional);
+        assert!(where_clause.is_some());
+
+        let Clause::With(with) = &query.clauses[2] else {
+            panic!("expected WITH");
+        };
+        assert!(with.distinct);
+        assert_eq!(with.items.len(), 2);
+        assert_eq!(with.items[1].alias.as_deref(), Some("friends"));
+        assert_eq!(with.order_by.len(), 2);
+        assert_eq!(with.order_by[0].direction, SortDirection::Desc);
+        assert_eq!(with.order_by[1].direction, SortDirection::Asc);
+        assert_eq!(with.skip, Some(Expr::Literal(PropertyValue::Int(1))));
+        assert_eq!(
+            with.limit,
+            Some(Expr::Binary {
+                left: Box::new(Expr::Literal(PropertyValue::Int(5))),
+                op: BinaryOp::Add,
+                right: Box::new(Expr::Literal(PropertyValue::Int(5))),
+            })
+        );
+        assert!(with.where_clause.is_some());
+
+        let Clause::Return(ret) = &query.clauses[3] else {
+            panic!("expected RETURN");
+        };
+        assert_eq!(ret.items.len(), 2);
+        assert_eq!(ret.items[0].expr, Expr::Wildcard);
+        assert_eq!(ret.items[0].alias, None);
+        assert_eq!(ret.items[1].alias.as_deref(), Some("person_name"));
+    }
+
+    #[test]
+    fn parses_unwind_merge_remove_and_set_map_ops() {
+        let q1 = parse_ok(
+            "UNWIND [1, 2, 3] AS num \
+             MERGE (n:Number {val: num}) \
+             ON CREATE SET n.created = true, n += {source: 'seed'} \
+             ON MATCH SET n.seen = n.seen + 1, n:Existing \
+             REMOVE n.temp, n:Draft:Pending \
+             RETURN n",
+        );
+        assert_eq!(q1.clauses.len(), 4);
+        assert_eq!(
+            q1.clauses[0],
+            Clause::Unwind {
+                expr: Expr::List(vec![
+                    Expr::Literal(PropertyValue::Int(1)),
+                    Expr::Literal(PropertyValue::Int(2)),
+                    Expr::Literal(PropertyValue::Int(3)),
+                ]),
+                alias: "num".to_owned(),
+            }
+        );
+
+        let Clause::Merge {
+            pattern,
+            on_create,
+            on_match,
+        } = &q1.clauses[1]
+        else {
+            panic!("expected MERGE");
+        };
+        assert_eq!(pattern.start.labels, vec!["Number"]);
+        assert_eq!(on_create.len(), 2);
+        assert!(matches!(
+            &on_create[1],
+            SetItem::MergeProperties {
+                variable,
+                value: Expr::Map(_),
+            } if variable == "n"
+        ));
+        assert_eq!(on_match.len(), 2);
+        assert!(matches!(
+            &on_match[1],
+            SetItem::AddLabel { variable, label } if variable == "n" && label == "Existing"
+        ));
+
+        assert_eq!(
+            q1.clauses[2],
+            Clause::Remove(vec![
+                RemoveItem::Property {
+                    variable: "n".to_owned(),
+                    property: "temp".to_owned(),
+                },
+                RemoveItem::Label {
+                    variable: "n".to_owned(),
+                    label: "Draft".to_owned(),
+                },
+                RemoveItem::Label {
+                    variable: "n".to_owned(),
+                    label: "Pending".to_owned(),
+                },
+            ])
+        );
+
+        // MERGE with ON MATCH before ON CREATE, plus SET n = {k: v} and SET n += {k: v}.
+        let q2 = parse_ok(
+            "MERGE (a:Person {name: 'Alice'}) \
+             ON MATCH SET a.hits = 1 \
+             ON CREATE SET a = {name: 'Alice', hits: 0} \
+             SET a += {active: true}",
+        );
+        let Clause::Merge {
+            on_create,
+            on_match,
+            ..
+        } = &q2.clauses[0]
+        else {
+            panic!("expected MERGE");
+        };
+        assert_eq!(on_match.len(), 1);
+        assert_eq!(on_create.len(), 1);
+        assert!(matches!(
+            &on_create[0],
+            SetItem::ReplaceProperties {
+                variable,
+                value: Expr::Map(_),
+            } if variable == "a"
+        ));
+        assert!(matches!(
+            &q2.clauses[1],
+            Clause::Set(items) if matches!(
+                items.as_slice(),
+                [SetItem::MergeProperties { variable, value: Expr::Map(_) }] if variable == "a"
+            )
+        ));
+    }
+
+    #[test]
+    fn parses_explain_and_union_chains() {
+        let q = parse_ok(
+            "EXPLAIN \
+             MATCH (a:Person) RETURN a.name AS name \
+             UNION ALL \
+             MATCH (b:Company) RETURN b.name AS name \
+             UNION \
+             MATCH (c:City) RETURN c.name AS name;",
+        );
+        assert!(q.explain);
+        assert_eq!(q.clauses.len(), 2);
+
+        let Some(first_union) = q.union.as_deref() else {
+            panic!("expected first UNION branch");
+        };
+        assert!(first_union.all);
+        assert!(!first_union.query.explain);
+        assert_eq!(first_union.query.clauses.len(), 2);
+
+        let Some(second_union) = first_union.query.union.as_deref() else {
+            panic!("expected second UNION branch");
+        };
+        assert!(!second_union.all);
+        assert!(!second_union.query.explain);
+        assert_eq!(second_union.query.clauses.len(), 2);
+        assert!(second_union.query.union.is_none());
+    }
+
+    #[test]
+    fn parses_create_and_drop_index_clauses() {
+        let q1 = parse_ok("CREATE INDEX FOR (n:Person) ON (n.email)");
+        assert_eq!(
+            q1.clauses,
+            vec![Clause::CreateIndex {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_not_exists: false,
+            }]
+        );
+
+        let q2 = parse_ok("CREATE INDEX person_email_idx IF NOT EXISTS FOR (n:Person) ON (n.email)");
+        assert_eq!(
+            q2.clauses,
+            vec![Clause::CreateIndex {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_not_exists: true,
+            }]
+        );
+
+        let q3 = parse_ok("CREATE INDEX IF NOT EXISTS FOR (n:Order) ON (n.index)");
+        assert_eq!(
+            q3.clauses,
+            vec![Clause::CreateIndex {
+                label: "Order".to_owned(),
+                property: "index".to_owned(),
+                if_not_exists: true,
+            }]
+        );
+
+        let q4 = parse_ok("DROP INDEX FOR (n:Person) ON (n.email)");
+        assert_eq!(
+            q4.clauses,
+            vec![Clause::DropIndex {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_exists: false,
+            }]
+        );
+
+        let q5 = parse_ok("DROP INDEX IF EXISTS FOR (n:Order) ON (n.end)");
+        assert_eq!(
+            q5.clauses,
+            vec![Clause::DropIndex {
+                label: "Order".to_owned(),
+                property: "end".to_owned(),
+                if_exists: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_case_map_index_slice_and_regex() {
+        // Simple CASE with ELSE
+        let simple_case = parse_where_expr("CASE a.tier WHEN 1 THEN 'gold' WHEN 2 THEN 'silver' ELSE 'std' END = 'gold'");
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            ..
+        } = simple_case
+        else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::Case {
+                operand: Some(Box::new(Expr::Property {
+                    expr: Box::new(Expr::Variable("a".to_owned())),
+                    key: "tier".to_owned(),
+                })),
+                when_clauses: vec![
+                    (
+                        Expr::Literal(PropertyValue::Int(1)),
+                        Expr::Literal(PropertyValue::String("gold".to_owned())),
+                    ),
+                    (
+                        Expr::Literal(PropertyValue::Int(2)),
+                        Expr::Literal(PropertyValue::String("silver".to_owned())),
+                    ),
+                ],
+                else_expr: Some(Box::new(Expr::Literal(PropertyValue::String(
+                    "std".to_owned()
+                )))),
+            }
+        );
+
+        // Searched CASE without ELSE
+        let searched_case =
+            parse_where_expr("CASE WHEN a.age >= 18 THEN 'adult' ELSE 'minor' END = 'adult'");
+        assert!(matches!(
+            searched_case,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::Case { operand: None, when_clauses, else_expr: Some(_) } if when_clauses.len() == 1)
+        ));
+
+        let searched_no_else = parse_where_expr("CASE WHEN a.x > 0 THEN 1 END IS NOT NULL");
+        assert!(matches!(
+            searched_no_else,
+            Expr::IsNull { expr, negated: true }
+                if matches!(expr.as_ref(), Expr::Case { operand: None, else_expr: None, .. })
+        ));
+
+        // Map literals + index + slice + chained postfix
+        let q = parse_ok(
+            "MATCH (a) RETURN {name: a.name, nested: {all: true, end: 9}}, \
+             a.tags[0], a.tags[-1], a.tags[1..3], a.tags[..2], a.tags[1..], a.tags[..], \
+             nodes(p)[0].name, {k: 1}.k, {k: 1}['k']",
+        );
+        let Clause::Return(ret) = &q.clauses[1] else {
+            panic!("expected RETURN");
+        };
+        assert!(matches!(&ret.items[0].expr, Expr::Map(entries) if entries.len() == 2));
+        assert_eq!(
+            ret.items[1].expr,
+            Expr::Index {
+                expr: Box::new(Expr::Property {
+                    expr: Box::new(Expr::Variable("a".to_owned())),
+                    key: "tags".to_owned(),
+                }),
+                index: Box::new(Expr::Literal(PropertyValue::Int(0))),
+            }
+        );
+        assert_eq!(
+            ret.items[2].expr,
+            Expr::Index {
+                expr: Box::new(Expr::Property {
+                    expr: Box::new(Expr::Variable("a".to_owned())),
+                    key: "tags".to_owned(),
+                }),
+                index: Box::new(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(Expr::Literal(PropertyValue::Int(1))),
+                }),
+            }
+        );
+        assert_eq!(
+            ret.items[3].expr,
+            Expr::Slice {
+                expr: Box::new(Expr::Property {
+                    expr: Box::new(Expr::Variable("a".to_owned())),
+                    key: "tags".to_owned(),
+                }),
+                start: Some(Box::new(Expr::Literal(PropertyValue::Int(1)))),
+                end: Some(Box::new(Expr::Literal(PropertyValue::Int(3)))),
+            }
+        );
+        assert_eq!(
+            ret.items[4].expr,
+            Expr::Slice {
+                expr: Box::new(Expr::Property {
+                    expr: Box::new(Expr::Variable("a".to_owned())),
+                    key: "tags".to_owned(),
+                }),
+                start: None,
+                end: Some(Box::new(Expr::Literal(PropertyValue::Int(2)))),
+            }
+        );
+        assert_eq!(
+            ret.items[5].expr,
+            Expr::Slice {
+                expr: Box::new(Expr::Property {
+                    expr: Box::new(Expr::Variable("a".to_owned())),
+                    key: "tags".to_owned(),
+                }),
+                start: Some(Box::new(Expr::Literal(PropertyValue::Int(1)))),
+                end: None,
+            }
+        );
+        assert_eq!(
+            ret.items[6].expr,
+            Expr::Slice {
+                expr: Box::new(Expr::Property {
+                    expr: Box::new(Expr::Variable("a".to_owned())),
+                    key: "tags".to_owned(),
+                }),
+                start: None,
+                end: None,
+            }
+        );
+        assert!(matches!(
+            &ret.items[7].expr,
+            Expr::Property { expr, key }
+                if key == "name" && matches!(expr.as_ref(), Expr::Index { .. })
+        ));
+        assert!(matches!(
+            &ret.items[8].expr,
+            Expr::Property { expr, key }
+                if key == "k" && matches!(expr.as_ref(), Expr::Map(_))
+        ));
+        assert!(matches!(
+            &ret.items[9].expr,
+            Expr::Index { expr, .. } if matches!(expr.as_ref(), Expr::Map(_))
+        ));
+
+        // Regex match operator `=~`
+        let regex_expr =
+            parse_where_expr(r"a.email =~ '^[a-z]+@example\\.com$' AND NOT a.name =~ 'bot.*'");
+        assert!(matches!(
+            regex_expr,
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } if matches!(left.as_ref(), Expr::Binary { op: BinaryOp::RegexMatch, .. })
+                && matches!(right.as_ref(), Expr::Unary { op: UnaryOp::Not, expr }
+                    if matches!(expr.as_ref(), Expr::Binary { op: BinaryOp::RegexMatch, .. }))
+        ));
+    }
+
+    #[test]
+    fn parses_list_comprehensions_predicates_and_exists() {
+        // List comprehension: filter + map, map-only, filter-only, and contextual/CASE list expr
+        let lc1 = parse_where_expr("[x IN [1, 2, 3] WHERE x > 1 | x * 2] = [4, 6]");
+        let Expr::Binary { left, .. } = lc1 else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::ListComprehension {
+                variable: "x".to_owned(),
+                list: Box::new(Expr::List(vec![
+                    Expr::Literal(PropertyValue::Int(1)),
+                    Expr::Literal(PropertyValue::Int(2)),
+                    Expr::Literal(PropertyValue::Int(3)),
+                ])),
+                filter: Some(Box::new(Expr::Binary {
+                    left: Box::new(Expr::Variable("x".to_owned())),
+                    op: BinaryOp::Gt,
+                    right: Box::new(Expr::Literal(PropertyValue::Int(1))),
+                })),
+                map: Some(Box::new(Expr::Binary {
+                    left: Box::new(Expr::Variable("x".to_owned())),
+                    op: BinaryOp::Mul,
+                    right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                })),
+            }
+        );
+
+        let lc2 = parse_where_expr("[x IN a.nums | x + 1] = [2]");
+        assert!(matches!(
+            lc2,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::ListComprehension { filter: None, map: Some(_), .. })
+        ));
+
+        let lc3 = parse_where_expr("[x IN a.nums WHERE x > 1] = [2]");
+        assert!(matches!(
+            lc3,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::ListComprehension { filter: Some(_), map: None, .. })
+        ));
+
+        let lc4 = parse_where_expr("[x IN a.case WHERE x > 1 | x] = [2]");
+        assert!(matches!(
+            lc4,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::ListComprehension { filter: Some(_), map: Some(_), .. })
+        ));
+
+        let lc5 = parse_where_expr(
+            "[x IN CASE WHEN a.flag THEN a.xs ELSE a.ys END WHERE x > 0 | x * 2] = [2]",
+        );
+        assert!(matches!(
+            lc5,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::ListComprehension { filter: Some(_), map: Some(_), .. })
+        ));
+
+        // Disambiguation: `[1 IN [1, 2]]`, `[x IN [1, 2]]`, `[a IN xs, b IN ys]`, `[a IN b.where]`
+        // must all remain regular list literals!
+        let lit_in_1 = parse_where_expr("[1 IN [1, 2]] = [true]");
+        assert!(matches!(
+            lit_in_1,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::List(elems)
+                    if elems.len() == 1 && matches!(elems[0], Expr::Binary { op: BinaryOp::In, .. }))
+        ));
+
+        let lit_in_2 = parse_where_expr("[x IN [1, 2]] = [true]");
+        assert!(matches!(
+            lit_in_2,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::List(elems)
+                    if elems.len() == 1 && matches!(elems[0], Expr::Binary { op: BinaryOp::In, .. }))
+        ));
+
+        let lit_in_3 = parse_where_expr("[a IN xs, b IN ys] = [true, false]");
+        assert!(matches!(
+            lit_in_3,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::List(elems) if elems.len() == 2)
+        ));
+
+        let lit_in_4 = parse_where_expr("[a IN b.where] = [true]");
+        assert!(matches!(
+            lit_in_4,
+            Expr::Binary { left, .. }
+                if matches!(left.as_ref(), Expr::List(elems) if elems.len() == 1)
+        ));
+
+        // List predicates: ALL, ANY, NONE, SINGLE
+        let pred_expr = parse_where_expr(
+            "ALL(x IN a.scores WHERE x > 0) AND ANY(y IN a.tags WHERE y = 'rust') \
+             AND NONE(z IN a.flags WHERE z = 'banned') AND SINGLE(k IN a.roles WHERE k = 'admin')",
+        );
+        let mut preds = Vec::new();
+        fn flatten_and(e: &Expr, out: &mut Vec<Expr>) {
+            if let Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } = e
+            {
+                flatten_and(left, out);
+                flatten_and(right, out);
+            } else {
+                out.push(e.clone());
+            }
+        }
+        flatten_and(&pred_expr, &mut preds);
+        assert_eq!(preds.len(), 4);
+        assert!(matches!(
+            preds[0],
+            Expr::ListPredicate {
+                kind: ListPredicateKind::All,
+                ..
+            }
+        ));
+        assert!(matches!(
+            preds[1],
+            Expr::ListPredicate {
+                kind: ListPredicateKind::Any,
+                ..
+            }
+        ));
+        assert!(matches!(
+            preds[2],
+            Expr::ListPredicate {
+                kind: ListPredicateKind::None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            preds[3],
+            Expr::ListPredicate {
+                kind: ListPredicateKind::Single,
+                ..
+            }
+        ));
+
+        // EXISTS pattern vs EXISTS expr
+        let ex_pat = parse_where_expr("EXISTS((a)-[:KNOWS]->(:Person))");
+        assert!(matches!(ex_pat, Expr::ExistsPattern(pat) if pat.segments.len() == 1));
+
+        let ex_anon = parse_where_expr("EXISTS((:Person)) AND EXISTS(p = (a)-[:R]->(b))");
+        assert!(matches!(
+            ex_anon,
+            Expr::Binary { left, right, .. }
+                if matches!(left.as_ref(), Expr::ExistsPattern(_))
+                    && matches!(right.as_ref(), Expr::ExistsPattern(pat) if pat.path_var.as_deref() == Some("p"))
+        ));
+
+        let ex_prop = parse_where_expr("EXISTS(a.email)");
+        assert_eq!(
+            ex_prop,
+            Expr::ExistsExpr(Box::new(Expr::Property {
+                expr: Box::new(Expr::Variable("a".to_owned())),
+                key: "email".to_owned(),
+            }))
+        );
+
+        let ex_paren_expr =
+            parse_where_expr("EXISTS((a.email)) AND EXISTS((a) - b) AND EXISTS((a:Person) AND (b:Person))");
+        assert!(matches!(
+            ex_paren_expr,
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } if matches!(left.as_ref(), Expr::Binary { left: l2, right: r2, .. }
+                    if matches!(l2.as_ref(), Expr::ExistsExpr(_)) && matches!(r2.as_ref(), Expr::ExistsExpr(_)))
+                && matches!(right.as_ref(), Expr::ExistsExpr(_))
+        ));
+    }
+
+    #[test]
+    fn parses_aggregations_distinct_and_wildcard() {
+        let query = parse_ok(
+            "MATCH (n:Person) \
+             RETURN COUNT(*) AS total, COUNT(DISTINCT n.city) AS cities, \
+             COLLECT(DISTINCT n.name) AS names, SUM(n.age) AS sum_age, \
+             AVG(n.score) AS avg_score, MIN(n.age) AS min_age, MAX(n.age) AS max_age",
+        );
+        let Clause::Return(ret) = &query.clauses[1] else {
+            panic!("expected RETURN");
+        };
+        assert_eq!(ret.items.len(), 7);
+        assert_eq!(ret.items[0].expr, Expr::CountStar);
+        assert!(matches!(
+            &ret.items[1].expr,
+            Expr::FunctionCall { name, distinct: true, args } if name == "COUNT" && args.len() == 1
+        ));
+        assert!(matches!(
+            &ret.items[2].expr,
+            Expr::FunctionCall { name, distinct: true, args } if name == "COLLECT" && args.len() == 1
+        ));
+        assert!(matches!(
+            &ret.items[3].expr,
+            Expr::FunctionCall { name, distinct: false, args } if name == "SUM" && args.len() == 1
+        ));
+        assert!(matches!(
+            &ret.items[4].expr,
+            Expr::FunctionCall { name, distinct: false, args } if name == "AVG" && args.len() == 1
+        ));
+        assert!(matches!(
+            &ret.items[5].expr,
+            Expr::FunctionCall { name, distinct: false, args } if name == "MIN" && args.len() == 1
+        ));
+        assert!(matches!(
+            &ret.items[6].expr,
+            Expr::FunctionCall { name, distinct: false, args } if name == "MAX" && args.len() == 1
+        ));
+
+        let q_star = parse_ok("MATCH (n) WITH * RETURN DISTINCT *");
+        let Clause::With(w) = &q_star.clauses[1] else {
+            panic!("expected WITH");
+        };
+        assert_eq!(w.items, vec![ReturnItem { expr: Expr::Wildcard, alias: None }]);
+        let Clause::Return(r) = &q_star.clauses[2] else {
+            panic!("expected RETURN");
+        };
+        assert!(r.distinct);
+        assert_eq!(r.items, vec![ReturnItem { expr: Expr::Wildcard, alias: None }]);
     }
 
     #[test]
@@ -1233,7 +2510,6 @@ mod tests {
              AND a.name STARTS WITH 'Al' AND a.name ENDS WITH 'ce' AND a.name CONTAINS 'li' \
              AND a:Person:Admin",
         );
-        // Verify structure by flattening top-level AND chain.
         let mut parts = Vec::new();
         fn collect_and(e: &Expr, out: &mut Vec<Expr>) {
             if let Expr::Binary {
@@ -1355,8 +2631,8 @@ mod tests {
         assert_eq!(ret.order_by[0].direction, SortDirection::Desc);
         assert_eq!(ret.order_by[1].direction, SortDirection::Asc);
         assert_eq!(ret.order_by[2].direction, SortDirection::Asc);
-        assert_eq!(ret.skip, Some(5));
-        assert_eq!(ret.limit, Some(10));
+        assert_eq!(ret.skip, Some(Expr::Literal(PropertyValue::Int(5))));
+        assert_eq!(ret.limit, Some(Expr::Literal(PropertyValue::Int(10))));
     }
 
     #[test]
@@ -1432,23 +2708,28 @@ mod tests {
     #[test]
     fn parses_case_insensitive_queries_and_contextual_keyword_names() {
         let query = parse_ok(
-            "mAtCh (o:Order {limit: 10, in: 'TR'})-[:IN]->(c:`Country Name`) \
-             wHeRe o.limit > 5 aNd nOt o.order iS nUlL \
-             rEtUrN o.order aS order, c.`Country Name` \
+            "mAtCh (o:Order {limit: 10, in: 'TR', end: 99, all: true, index: 1})-[:IN|ON]->(c:`Country Name`) \
+             wHeRe o.limit > 5 aNd nOt o.order iS nUlL aNd o.end > 0 aNd o.all = true aNd o.index = 1 \
+             rEtUrN o.order aS order, o.end aS end, o.all aS all, o.index aS count, c.`Country Name` \
              oRdEr bY o.limit dEsC sKiP 0 lImIt 1;",
         );
         assert_eq!(query.clauses.len(), 2);
         let Clause::Match {
+            optional,
             patterns,
             where_clause,
         } = &query.clauses[0]
         else {
             panic!("expected MATCH clause");
         };
+        assert!(!optional);
         assert_eq!(patterns[0].start.labels, vec!["Order"]);
         assert_eq!(patterns[0].start.properties[0].0, "limit");
         assert_eq!(patterns[0].start.properties[1].0, "in");
-        assert_eq!(patterns[0].segments[0].0.rel_types, vec!["IN"]);
+        assert_eq!(patterns[0].start.properties[2].0, "end");
+        assert_eq!(patterns[0].start.properties[3].0, "all");
+        assert_eq!(patterns[0].start.properties[4].0, "index");
+        assert_eq!(patterns[0].segments[0].0.rel_types, vec!["IN", "ON"]);
         assert_eq!(patterns[0].segments[0].1.labels, vec!["Country Name"]);
         assert!(where_clause.is_some());
 
@@ -1456,13 +2737,16 @@ mod tests {
             panic!("expected RETURN clause");
         };
         assert_eq!(ret.items[0].alias.as_deref(), Some("order"));
-        assert_eq!(ret.skip, Some(0));
-        assert_eq!(ret.limit, Some(1));
+        assert_eq!(ret.items[1].alias.as_deref(), Some("end"));
+        assert_eq!(ret.items[2].alias.as_deref(), Some("all"));
+        assert_eq!(ret.items[3].alias.as_deref(), Some("count"));
+        assert_eq!(ret.skip, Some(Expr::Literal(PropertyValue::Int(0))));
+        assert_eq!(ret.limit, Some(Expr::Literal(PropertyValue::Int(1))));
     }
 
     #[test]
     fn parses_nested_property_empty_list_and_zero_arg_function() {
-        let expr = parse_where_expr("a.meta.score >= -0.5 AND [] = [] AND rand() > 0");
+        let expr = parse_where_expr("a.meta.score >= -0.5 AND [] = [] AND {} = {} AND rand() > 0");
         assert!(matches!(
             expr,
             Expr::Binary {
@@ -1474,14 +2758,32 @@ mod tests {
 
     #[test]
     fn reports_accurate_syntax_error_coordinates() {
-        // Empty query
+        // Empty query & bare EXPLAIN
         let (line, col, msg) = parse_err("   \n  ");
         assert_eq!((line, col), (2, 3));
         assert!(msg.contains("empty query"));
 
-        // Standalone WHERE
+        let (line, col, msg) = parse_err("EXPLAIN");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("empty query"));
+
+        // Trailing UNION without branch
+        let (line, col, msg) = parse_err("MATCH (a) RETURN a\nUNION ALL");
+        assert_eq!((line, col), (2, 10));
+        assert!(msg.contains("UNION"));
+
+        // Standalone WHERE and ON
         let (line, col, msg) = parse_err("WHERE a.x = 1");
         assert_eq!((line, col), (1, 1));
+        assert!(msg.contains("MATCH"));
+
+        let (line, col, msg) = parse_err("ON CREATE SET a.x = 1");
+        assert_eq!((line, col), (1, 1));
+        assert!(msg.contains("MERGE"));
+
+        // OPTIONAL without MATCH
+        let (line, col, msg) = parse_err("OPTIONAL RETURN 1");
+        assert_eq!((line, col), (1, 10));
         assert!(msg.contains("MATCH"));
 
         // Clause after RETURN
@@ -1524,10 +2826,10 @@ mod tests {
         assert_eq!((line, col), (1, 26));
         assert!(msg.contains("BY"));
 
-        // Negative LIMIT
-        let (line, col, msg) = parse_err("MATCH (a) RETURN a LIMIT -5");
-        assert_eq!((line, col), (1, 26));
-        assert!(msg.contains("non-negative integer"));
+        // Missing LIMIT expression
+        let (line, col, msg) = parse_err("MATCH (a) RETURN a LIMIT");
+        assert_eq!((line, col), (1, 25));
+        assert!(msg.contains("expected expression"));
 
         // Non-COUNT(*) wildcard
         let (line, col, msg) = parse_err("MATCH (a) RETURN sum(*)");
@@ -1539,12 +2841,75 @@ mod tests {
         assert_eq!((line, col), (1, 32));
         assert!(msg.contains("DISTINCT"));
 
-        // Invalid SET target
-        let (line, col, msg) = parse_err("MATCH (a) SET a = 5");
+        // Invalid SET and REMOVE targets
+        let (line, col, msg) = parse_err("MATCH (a) SET a 5");
         assert_eq!((line, col), (1, 17));
+        assert!(msg.contains("expected '.', ':', '=', or '+='"));
+
+        let (line, col, msg) = parse_err("MATCH (a) REMOVE a");
+        assert_eq!((line, col), (1, 19));
         assert!(msg.contains("expected '.' or ':'"));
 
-        // Excessive expression nesting depth guard (parentheses & unary chains)
+        // MERGE ON invalid keyword
+        let (line, col, msg) = parse_err("MERGE (a:Person) ON DELETE SET a.x = 1");
+        assert_eq!((line, col), (1, 21));
+        assert!(msg.contains("CREATE or MATCH"));
+
+        // shortestPath errors
+        let (line, col, msg) = parse_err("MATCH shortestPath((a)) RETURN a");
+        assert_eq!((line, col), (1, 7));
+        assert!(msg.contains("at least one relationship"));
+
+        let (line, col, msg) = parse_err("CREATE shortestPath((a)-[:R]->(b))");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("not allowed in CREATE"));
+
+        let (line, col, msg) = parse_err("MERGE shortestPath((a)-[:R]->(b))");
+        assert_eq!((line, col), (1, 7));
+        assert!(msg.contains("not allowed in MERGE"));
+
+        // CREATE/DROP INDEX errors
+        let (line, col, msg) = parse_err("CREATE INDEX FOR (n:Person) ON (m.email)");
+        assert_eq!((line, col), (1, 33));
+        assert!(msg.contains("must match FOR variable"));
+
+        let (line, col, msg) = parse_err("CREATE INDEX IF EXISTS FOR (n:Person) ON (n.email)");
+        assert_eq!((line, col), (1, 17));
+        assert!(msg.contains("NOT"));
+
+        let (line, col, msg) = parse_err("DROP INDEX IF NOT EXISTS FOR (n:Person) ON (n.email)");
+        assert_eq!((line, col), (1, 15));
+        assert!(msg.contains("EXISTS"));
+
+        // CASE without WHEN or END
+        let (line, col, msg) = parse_err("RETURN CASE END");
+        assert_eq!((line, col), (1, 13));
+        assert!(msg.contains("WHEN"));
+
+        let (line, col, msg) = parse_err("RETURN CASE a END");
+        assert_eq!((line, col), (1, 15));
+        assert!(msg.contains("WHEN"));
+
+        let (line, col, msg) = parse_err("RETURN CASE WHEN true THEN 1");
+        assert_eq!((line, col), (1, 29));
+        assert!(msg.contains("END"));
+
+        // Empty subscript
+        let (line, col, msg) = parse_err("RETURN a[]");
+        assert_eq!((line, col), (1, 10));
+        assert!(msg.contains("expected expression"));
+
+        // List predicate missing WHERE
+        let (line, col, msg) = parse_err("RETURN ALL(x IN xs)");
+        assert_eq!((line, col), (1, 19));
+        assert!(msg.contains("WHERE"));
+
+        // Unclosed EXISTS pattern
+        let (line, col, msg) = parse_err("MATCH (a) WHERE EXISTS((a)-[:R]->(b) RETURN a");
+        assert_eq!((line, col), (1, 38));
+        assert!(msg.contains("expected ')'"));
+
+        // Excessive expression nesting depth guard across old and new recursive forms
         let deep_parens = format!(
             "MATCH (a) WHERE {}a{} RETURN a",
             "(".repeat(80),
@@ -1555,6 +2920,30 @@ mod tests {
 
         let deep_not = format!("MATCH (a) WHERE {}a RETURN a", "NOT ".repeat(80));
         let (_line, _col, msg) = parse_err(&deep_not);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_case = format!(
+            "RETURN {}1{}",
+            "CASE WHEN true THEN ".repeat(80),
+            " END".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_case);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_map = format!("RETURN {}1{}", "{k: ".repeat(80), "}".repeat(80));
+        let (_line, _col, msg) = parse_err(&deep_map);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_comp = format!(
+            "RETURN {}[1]{}",
+            "[x IN ".repeat(80),
+            " | x]".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_comp);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_exists = format!("RETURN {}a.x{}", "EXISTS(".repeat(80), ")".repeat(80));
+        let (_line, _col, msg) = parse_err(&deep_exists);
         assert!(msg.contains("maximum depth"));
 
         // Invalid relationship patterns & unclosed delimiters
