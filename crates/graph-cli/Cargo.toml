@@ -1,0 +1,20 @@
+[package]
+name = "graph-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap = { workspace = true }
+graph-core = { workspace = true }
+graph-cypher = { workspace = true }
+graph-engine = { workspace = true }
+graph-storage = { workspace = true }
+rustyline = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

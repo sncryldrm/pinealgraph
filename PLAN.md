@@ -1,0 +1,65 @@
+# PLAN.md — Rust Embedded Property Graph DB
+
+Bu dosya projenin çalışma fazlarını, bağımlılık bariyerlerini, ajan sorumluluklarını ve tamamlanma kriterlerini takip eder.
+
+## Genel Mimari Hedef
+Sıfırdan Rust ile yazılmış, gömülü (embedded) çalışabilen, Cypher alt kümesini (`CREATE`, `MATCH`, `WHERE`, `RETURN`, `SET`, `DELETE`, `DETACH DELETE`, `*min..max` değişken uzunluklu yollar) destekleyen, WAL tabanlı kalıcılığa sahip, kendi kendini geliştiren skill altyapılı ve Neo4j ile sürekli karşılaştırmalı benchmark sistemli Property Graph veritabanı.
+
+---
+
+## Faz 0: Temel Kurulum, Anayasa ve Çekirdek Sözleşme (Bariyer)
+Paralel worker başlatılmadan önce koordinatör tarafından tamamlanır:
+- [x] Workspace iskeleti (`Cargo.toml`, `.gitignore`, 6 crate dizini)
+- [x] Proje anayasası (`AGENTS.md`) ve mimari tasarım belgesi (`docs/ARCHITECTURE.md`)
+- [x] İlk skill seti iskeletleri:
+  - `.agent/skills/add-cypher-feature/SKILL.md`
+  - `.agent/skills/storage-and-indexing/SKILL.md`
+  - `.agent/skills/benchmark-vs-neo4j/SKILL.md`
+- [x] `crates/graph-core` veri modeli (`NodeId`, `EdgeId`, `Direction`, `PropertyValue`, `Node`, `Edge`, `AdjEntry`), `GraphError` (`thiserror`), `GraphStore` trait imzalarının kilitlenmesi ve birim testleri
+- [x] `cargo check --workspace` ve `cargo test -p graph-core` geçişi + ilk git commit
+
+## Faz 1: Paralel Çekirdek Alt Sistemler
+Faz 0 bariyeri geçildikten sonra paralel olarak yürütülür:
+- [ ] **@storage (`crates/graph-storage`)**:
+  - Arena/slot tabanlı in-memory property graph deposu (pointer/`Rc`/`RefCell` döngüsü yok, yalnızca yoğun `u64` ID'ler)
+  - Yönlü (`Outgoing`, `Incoming`) ve yönsüz (`Both`) komşuluk indeksleri + label indeksi + opsiyonel `(label, property)` ikincil indeksi
+  - CRC32 korumalı ikili WAL formatı, `SyncMode::Fsync` (`fsync=on`) ve `SyncMode::Buffered` (`fsync=off`) konfigürasyonları, açılışta deterministik crash recovery (kısmi kuyruk kaydı toleransı dahil)
+  - Kapsamlı birim ve kalıcılık/recovery testleri
+- [ ] **@cypher (`crates/graph-cypher`)**:
+  - Konum (line/column) takip eden Lexer
+  - Recursive-descent Parser ve eksiksiz AST (`CREATE`, `MATCH`, `WHERE`, `RETURN`, `SET`, `DELETE`, `DETACH DELETE`, `ORDER BY`, `SKIP`, `LIMIT`, `DISTINCT`, `COUNT`, `*min..max` değişken uzunluklu ilişkiler, boolean/karşılaştırma/string/liste/aritmetik ifadeler)
+  - Kapsamlı geçerli ve hatalı sorgu parser testleri
+- [ ] **@engine (`crates/graph-engine`)**:
+  - AST -> Logical Plan -> Physical Plan dönüştürücü (label cardinality tabanlı başlangıç düğümü seçimi, filtre pushdown, değişken uzunluklu yol genişletme planı)
+  - `GraphStore` üzerinden doğrudan çalışan (`&mut S`, `Arc<RwLock>` olmadan) pattern matching executor, `QueryResult` tablo çıktısı ve mutasyon (`CREATE`/`SET`/`DELETE`/`DETACH DELETE`) desteği
+  - Mock ve gerçek store üzerinde kapsamlı sorgu testleri
+- [ ] **@bench (`crates/graph-bench`, `bench/neo4j/`, `benchmarks/`)**:
+  - `bench/neo4j/docker-compose.yml` (sabit heap ve pagecache limitli tekrarlanabilir Neo4j 5 Community Edition konteyneri)
+  - `criterion` mikro/makro benchmark paketi (tekil & 10k/100k batch node/edge yazma, `SET`/`DELETE`, 1/2/3-hop & filtreli `MATCH ... WHERE ... RETURN`, WAL `fsync=on` vs `fsync=off`)
+  - `bench-runner` (`cargo run --release -p graph-bench -- --compare-neo4j`): ops/sec, p50/p95/p99, donanım özeti, önceki baseline'a göre `% delta` hesaplama, %5 regresyon kapısı uyarısı/kontrolü, Docker yoksa yerel baseline alıp Neo4j adımını uyarı + tek satır komutla atlama
+  - `benchmarks/BENCHMARK_LOG.md` ve makine okunur baseline JSON şablonu
+
+## Faz 2: Entegrasyon, Gerçek Benchmark & Kendini Güncelleme
+Faz 1 dalları birleştirilip `cargo test --workspace` geçtikten sonra yürütülür:
+- [ ] **@cli (`crates/graph-cli`)**:
+  - İnteraktif Cypher REPL (`--db <path>`, `--fsync on|off`, `--exec <query>`, `:help`, `:stats`, `:quit` meta komutları, tablo formatlı çıktı)
+  - Diskten WAL ile geri yükleme (restart recovery) dahil uçtan uca Cypher entegrasyon testleri
+- [ ] **@bench (Baseline & Neo4j Koşusu)**:
+  - Gerçekleşen tam motor üzerinden ilk `criterion` ve `bench-runner` baseline koşusunu al
+  - Docker erişilebilirse Neo4j konteynerini başlatıp gerçek karşılaştırma tablosunu, erişilemiyorsa yerel baseline + Neo4j atlama notu ve tek satırlık çalıştırma komutunu `benchmarks/BENCHMARK_LOG.md` içine işle
+- [ ] **Skill Güncelleme (Kendini Geliştirme Döngüsü)**:
+  - `.agent/skills/add-cypher-feature/SKILL.md`, `.agent/skills/storage-and-indexing/SKILL.md`, `.agent/skills/benchmark-vs-neo4j/SKILL.md` dosyalarını gerçek dosya yolları, semboller ve implementasyon sırasında öğrenilen kurallarla güncelle
+- [ ] **@verifier (Bağımsız Denetim)**:
+  - Tüm crate'lerde `unwrap()`/`expect()` taraması, `Rc`/`RefCell`/`Arc<RwLock>`/unsafe taraması, gevşetilmiş assertion denetimi
+  - `.agent/skills/*.md` doğruluk/güncellik kontrolü
+  - Benchmark baseline & `%5` regresyon kapısı uyumluluk kontrolü
+  - `cargo test --workspace` ve `cargo clippy --workspace --all-targets -- -D warnings` sıfır hata / sıfır uyarı doğrulaması
+
+---
+
+## Bitiş Şartı
+1. `cargo test --workspace` -> 0 hata
+2. `cargo clippy --workspace --all-targets -- -D warnings` -> 0 hata, 0 uyarı
+3. İlk benchmark baseline alınmış ve `benchmarks/BENCHMARK_LOG.md` doldurulmuş
+4. `.agent/skills/` dosyaları gerçek kod yolları ve öğrenilen kurallarla güncellenmiş
+5. `PLAN.md` üzerindeki tüm maddeler `[x]` olarak işaretlenmiş

@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/graph-core",
+    "crates/graph-storage",
+    "crates/graph-cypher",
+    "crates/graph-engine",
+    "crates/graph-cli",
+    "crates/graph-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.78"
+
+[workspace.dependencies]
+graph-core = { path = "crates/graph-core" }
+graph-storage = { path = "crates/graph-storage" }
+graph-cypher = { path = "crates/graph-cypher" }
+graph-engine = { path = "crates/graph-engine" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32fast = "1"
+criterion = { version = "0.5", features = ["html_reports"] }
+clap = { version = "4", features = ["derive"] }
+rustyline = "14"
+ureq = { version = "2", features = ["json"] }
+chrono = "0.4"
+tempfile = "3"
+rand = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic_in_result_fn = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

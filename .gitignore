@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.wal
+*.wal.tmp
+/bench/neo4j/data
+/bench/neo4j/logs

@@ -1,0 +1,18 @@
+[package]
+name = "graph-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+graph-core = { workspace = true }
+graph-cypher = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+graph-storage = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

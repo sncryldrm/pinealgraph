@@ -1,0 +1,215 @@
+use crate::entity::{Edge, Node};
+use crate::error::Result;
+use crate::id::{AdjEntry, Direction, EdgeId, NodeId};
+use crate::value::{PropertyMap, PropertyValue};
+use std::ops::ControlFlow;
+
+/// Core persistence and indexing abstraction implemented by storage engines and consumed
+/// directly by the query planner and executor via `&self` / `&mut self` borrowing.
+pub trait GraphStore {
+    // --- Point lookups & cardinality metadata ---
+
+    /// Returns a reference to the node with the given ID, if it exists.
+    fn get_node(&self, id: NodeId) -> Option<&Node>;
+
+    /// Returns a reference to the edge with the given ID, if it exists.
+    fn get_edge(&self, id: EdgeId) -> Option<&Edge>;
+
+    /// Returns the total number of live nodes in the graph.
+    fn node_count(&self) -> usize;
+
+    /// Returns the total number of live edges in the graph.
+    fn edge_count(&self) -> usize;
+
+    /// Returns the number of live nodes carrying `label` (used for cardinality-based planning).
+    fn label_count(&self, label: &str) -> usize;
+
+    /// Returns the number of incident edges for `node` in the given `direction`.
+    fn degree(&self, node: NodeId, direction: Direction) -> usize;
+
+    // --- Collection & traversal queries ---
+
+    /// Returns all live node IDs.
+    fn all_node_ids(&self) -> Vec<NodeId>;
+
+    /// Returns all live edge IDs.
+    fn all_edge_ids(&self) -> Vec<EdgeId>;
+
+    /// Returns all live node IDs carrying `label`.
+    fn nodes_by_label(&self, label: &str) -> Vec<NodeId>;
+
+    /// Returns adjacency entries incident to `node` filtered by `direction` and optional `rel_type`.
+    fn neighbors(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        rel_type: Option<&str>,
+    ) -> Vec<AdjEntry>;
+
+    // --- Allocation-free hot-path visitors (override for zero-alloc performance) ---
+
+    /// Visits every live node ID until exhausted or `f` returns `ControlFlow::Break(())`.
+    fn for_each_node_id(&self, f: &mut dyn FnMut(NodeId) -> ControlFlow<()>) {
+        for id in self.all_node_ids() {
+            if f(id).is_break() {
+                break;
+            }
+        }
+    }
+
+    /// Visits every live node ID carrying `label` until exhausted or `f` returns `Break`.
+    fn for_each_node_with_label(&self, label: &str, f: &mut dyn FnMut(NodeId) -> ControlFlow<()>) {
+        for id in self.nodes_by_label(label) {
+            if f(id).is_break() {
+                break;
+            }
+        }
+    }
+
+    /// Visits incident adjacency entries for `node` matching `direction` and optional `rel_type`.
+    fn for_each_neighbor(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        rel_type: Option<&str>,
+        f: &mut dyn FnMut(AdjEntry) -> ControlFlow<()>,
+    ) {
+        for entry in self.neighbors(node, direction, rel_type) {
+            if f(entry).is_break() {
+                break;
+            }
+        }
+    }
+
+    /// Returns `true` if a secondary equality index exists for `(label, key)`.
+    fn has_property_index(&self, _label: &str, _key: &str) -> bool {
+        false
+    }
+
+    /// Visits all live nodes carrying `label` whose property `key` equals `value` under Cypher equality.
+    ///
+    /// Storage backends with a matching secondary index override this for $O(1)$ lookup;
+    /// the default implementation falls back to scanning `for_each_node_with_label`.
+    fn for_each_node_by_property(
+        &self,
+        label: &str,
+        key: &str,
+        value: &PropertyValue,
+        f: &mut dyn FnMut(NodeId) -> ControlFlow<()>,
+    ) {
+        self.for_each_node_with_label(label, &mut |id| {
+            if let Some(node) = self.get_node(id) {
+                if let Some(prop) = node.property(key) {
+                    if prop.eq_cypher(value) == Some(true) {
+                        return f(id);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
+    // --- Mutations ---
+
+    /// Creates a new node with the given labels and properties.
+    fn create_node(&mut self, labels: Vec<String>, properties: PropertyMap) -> Result<NodeId>;
+
+    /// Creates a batch of nodes, returning their assigned IDs in input order.
+    ///
+    /// Persistent implementations should write a single batched WAL frame/flush for durability efficiency.
+    fn create_nodes_batch(
+        &mut self,
+        nodes: Vec<(Vec<String>, PropertyMap)>,
+    ) -> Result<Vec<NodeId>> {
+        let mut ids = Vec::with_capacity(nodes.len());
+        for (labels, props) in nodes {
+            ids.push(self.create_node(labels, props)?);
+        }
+        Ok(ids)
+    }
+
+    /// Creates a directed edge from `src` to `dst` with type `rel_type` and properties.
+    fn create_edge(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        rel_type: String,
+        properties: PropertyMap,
+    ) -> Result<EdgeId>;
+
+    /// Creates a batch of directed edges, returning their assigned IDs in input order.
+    fn create_edges_batch(
+        &mut self,
+        edges: Vec<(NodeId, NodeId, String, PropertyMap)>,
+    ) -> Result<Vec<EdgeId>> {
+        let mut ids = Vec::with_capacity(edges.len());
+        for (src, dst, rel_type, props) in edges {
+            ids.push(self.create_edge(src, dst, rel_type, props)?);
+        }
+        Ok(ids)
+    }
+
+    /// Sets a property on `id`. Per Cypher semantics, setting `PropertyValue::Null` removes the property.
+    fn set_node_property(&mut self, id: NodeId, key: String, value: PropertyValue) -> Result<()>;
+
+    /// Applies multiple property updates on a single node.
+    fn set_node_properties(
+        &mut self,
+        id: NodeId,
+        updates: Vec<(String, PropertyValue)>,
+    ) -> Result<()> {
+        for (key, value) in updates {
+            if value.is_null() {
+                self.remove_node_property(id, &key)?;
+            } else {
+                self.set_node_property(id, key, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a property from a node (no-op if the key is absent; errors if node does not exist).
+    fn remove_node_property(&mut self, id: NodeId, key: &str) -> Result<()>;
+
+    /// Adds a label to an existing node (no-op if already present).
+    fn add_node_label(&mut self, id: NodeId, label: String) -> Result<()>;
+
+    /// Removes a label from an existing node (no-op if not present).
+    fn remove_node_label(&mut self, id: NodeId, label: &str) -> Result<()>;
+
+    /// Sets a property on `id`. Per Cypher semantics, setting `PropertyValue::Null` removes the property.
+    fn set_edge_property(&mut self, id: EdgeId, key: String, value: PropertyValue) -> Result<()>;
+
+    /// Applies multiple property updates on a single edge.
+    fn set_edge_properties(
+        &mut self,
+        id: EdgeId,
+        updates: Vec<(String, PropertyValue)>,
+    ) -> Result<()> {
+        for (key, value) in updates {
+            if value.is_null() {
+                self.remove_edge_property(id, &key)?;
+            } else {
+                self.set_edge_property(id, key, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a property from an edge (no-op if the key is absent; errors if edge does not exist).
+    fn remove_edge_property(&mut self, id: EdgeId, key: &str) -> Result<()>;
+
+    /// Deletes an edge by ID.
+    fn delete_edge(&mut self, id: EdgeId) -> Result<()>;
+
+    /// Deletes a node only if it has zero incident edges; otherwise returns `GraphError::NodeHasIncidentEdges`.
+    fn delete_node(&mut self, id: NodeId) -> Result<()>;
+
+    /// Deletes a node together with all of its incident edges.
+    fn detach_delete_node(&mut self, id: NodeId) -> Result<()>;
+
+    /// Flushes and syncs any buffered persistence state (e.g., WAL) to durable storage.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
