@@ -1,0 +1,1103 @@
+use crate::config::StorageConfig;
+use crate::index::{LabelIndex, PropertyIndex};
+use crate::wal::{WalRecord, WalWriter};
+use graph_core::{
+    AdjEntry, Direction, Edge, EdgeId, GraphError, GraphStore, Node, NodeId, PropertyMap,
+    PropertyValue, Result,
+};
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+
+/// Compact, copyable adjacency record stored in per-node `outgoing` and `incoming` lists.
+///
+/// Stores an interned `rel_type_id` so filtered neighbor traversals avoid chasing `edges[edge_id]`
+/// or comparing heap strings on the hot path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdjRecord {
+    edge_id: EdgeId,
+    neighbor_id: NodeId,
+    rel_type_id: u32,
+}
+
+/// Embedded in-memory property graph store backed by dense arenas, directed/undirected adjacency
+/// indexes, O(1) label index, optional secondary `(label, property)` equality indexes, and an
+/// optional CRC32-protected binary write-ahead log (WAL).
+#[derive(Debug)]
+pub struct InMemoryGraphStore {
+    config: StorageConfig,
+    nodes: Vec<Option<Node>>,
+    edges: Vec<Option<Edge>>,
+    live_nodes: usize,
+    live_edges: usize,
+    outgoing: Vec<Vec<AdjRecord>>,
+    incoming: Vec<Vec<AdjRecord>>,
+    rel_type_ids: HashMap<String, u32>,
+    label_index: LabelIndex,
+    property_index: PropertyIndex,
+    wal: Option<WalWriter>,
+}
+
+impl Default for InMemoryGraphStore {
+    #[inline]
+    fn default() -> Self {
+        Self::new_in_memory()
+    }
+}
+
+impl InMemoryGraphStore {
+    /// Creates a fresh ephemeral in-memory graph store with no WAL persistence.
+    pub fn new_in_memory() -> Self {
+        Self {
+            config: StorageConfig::in_memory(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            live_nodes: 0,
+            live_edges: 0,
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+            rel_type_ids: HashMap::new(),
+            label_index: LabelIndex::default(),
+            property_index: PropertyIndex::default(),
+            wal: None,
+        }
+    }
+
+    /// Opens a graph store according to `config`.
+    ///
+    /// When `config.wal_path` is `Some(path)`, opens or initializes the WAL file, replays all
+    /// valid frames through the shared internal `apply_*` helpers, and gracefully truncates any
+    /// incomplete/torn trailing frame. Returns [`GraphError::WalCorruption`] on an invalid WAL
+    /// header or mid-file corruption.
+    pub fn open(config: StorageConfig) -> Result<Self> {
+        let Some(path) = config.wal_path.clone() else {
+            return Ok(Self {
+                config,
+                ..Self::new_in_memory()
+            });
+        };
+
+        let (records, wal_writer) = WalWriter::open_and_recover(&path, config.sync_mode)?;
+        let mut store = Self {
+            config,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            live_nodes: 0,
+            live_edges: 0,
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+            rel_type_ids: HashMap::new(),
+            label_index: LabelIndex::default(),
+            property_index: PropertyIndex::default(),
+            wal: None,
+        };
+
+        for recovered in records {
+            store.replay_record(recovered.record, recovered.offset)?;
+        }
+
+        store.wal = Some(wal_writer);
+        Ok(store)
+    }
+
+    /// Returns the configuration this store was opened with.
+    #[inline]
+    pub fn config(&self) -> &StorageConfig {
+        &self.config
+    }
+
+    /// Registers an in-memory secondary equality index for `(label, key)` and backfills all
+    /// existing live nodes carrying `label`. Calling this again for an already-indexed pair is a
+    /// safe no-op.
+    pub fn create_property_index(&mut self, label: impl Into<String>, key: impl Into<String>) {
+        let label = label.into();
+        let key = key.into();
+        if !self.property_index.register_index(label.clone(), key.clone()) {
+            return;
+        }
+        for &node_id in self.label_index.nodes_slice(&label) {
+            if let Some(node) = Self::node_index(node_id)
+                .and_then(|idx| self.nodes.get(idx))
+                .and_then(Option::as_ref)
+            {
+                if let Some(val) = node.property(&key) {
+                    self.property_index.insert_single(&label, &key, val, node_id);
+                }
+            }
+        }
+    }
+
+    /// Drops an existing secondary equality index for `(label, key)`. Returns `true` if removed.
+    pub fn drop_property_index(&mut self, label: &str, key: &str) -> bool {
+        self.property_index.drop_index(label, key)
+    }
+
+    // --- Internal ID & Interning Helpers ---
+
+    #[inline]
+    fn next_node_id(&self) -> NodeId {
+        NodeId::new(self.nodes.len() as u64)
+    }
+
+    #[inline]
+    fn next_edge_id(&self) -> EdgeId {
+        EdgeId::new(self.edges.len() as u64)
+    }
+
+    #[inline]
+    fn node_index(id: NodeId) -> Option<usize> {
+        usize::try_from(id.as_u64()).ok()
+    }
+
+    #[inline]
+    fn edge_index(id: EdgeId) -> Option<usize> {
+        usize::try_from(id.as_u64()).ok()
+    }
+
+    #[inline]
+    fn get_node_internal(&self, id: NodeId) -> Option<&Node> {
+        Self::node_index(id)
+            .and_then(|idx| self.nodes.get(idx))
+            .and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn get_edge_internal(&self, id: EdgeId) -> Option<&Edge> {
+        Self::edge_index(id)
+            .and_then(|idx| self.edges.get(idx))
+            .and_then(Option::as_ref)
+    }
+
+    fn intern_rel_type(&mut self, rel_type: &str) -> Result<u32> {
+        if let Some(&id) = self.rel_type_ids.get(rel_type) {
+            return Ok(id);
+        }
+        let next_id = u32::try_from(self.rel_type_ids.len()).map_err(|_| {
+            GraphError::InvalidArgument("relationship type interner capacity exceeded".to_owned())
+        })?;
+        self.rel_type_ids.insert(rel_type.to_owned(), next_id);
+        Ok(next_id)
+    }
+
+    fn remove_adj_edge(list: &mut Vec<AdjRecord>, edge_id: EdgeId) {
+        if let Some(pos) = list.iter().position(|rec| rec.edge_id == edge_id) {
+            list.swap_remove(pos);
+        }
+    }
+
+    // --- Shared Internal `apply_*` Mutation Helpers (used by BOTH live writes and WAL replay) ---
+
+    fn apply_created_node(&mut self, node: Node) {
+        let id = node.id;
+        for label in &node.labels {
+            self.label_index.insert(label, id);
+        }
+        self.property_index
+            .index_node(id, &node.labels, &node.properties);
+        self.nodes.push(Some(node));
+        self.outgoing.push(Vec::new());
+        self.incoming.push(Vec::new());
+        self.live_nodes += 1;
+    }
+
+    fn apply_created_edge(&mut self, edge: Edge) -> Result<()> {
+        let rel_type_id = self.intern_rel_type(&edge.rel_type)?;
+        let edge_id = edge.id;
+        let src = edge.src;
+        let dst = edge.dst;
+
+        let src_idx = Self::node_index(src).ok_or(GraphError::NodeNotFound(src))?;
+        let dst_idx = Self::node_index(dst).ok_or(GraphError::NodeNotFound(dst))?;
+
+        self.outgoing[src_idx].push(AdjRecord {
+            edge_id,
+            neighbor_id: dst,
+            rel_type_id,
+        });
+        self.incoming[dst_idx].push(AdjRecord {
+            edge_id,
+            neighbor_id: src,
+            rel_type_id,
+        });
+
+        self.edges.push(Some(edge));
+        self.live_edges += 1;
+        Ok(())
+    }
+
+    fn apply_set_node_property(&mut self, id: NodeId, key: String, value: PropertyValue) {
+        if value.is_null() {
+            self.apply_remove_node_property(id, &key);
+            return;
+        }
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        let old_val = node.properties.insert(key.clone(), value);
+        if !self.property_index.is_empty() {
+            let new_val = node.properties.get(&key);
+            self.property_index.on_property_changed(
+                id,
+                &node.labels,
+                &key,
+                old_val.as_ref(),
+                new_val,
+            );
+        }
+    }
+
+    fn apply_set_node_properties(&mut self, id: NodeId, updates: Vec<(String, PropertyValue)>) {
+        for (key, value) in updates {
+            if value.is_null() {
+                self.apply_remove_node_property(id, &key);
+            } else {
+                self.apply_set_node_property(id, key, value);
+            }
+        }
+    }
+
+    fn apply_remove_node_property(&mut self, id: NodeId, key: &str) {
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if let Some(old_val) = node.properties.remove(key) {
+            if !self.property_index.is_empty() {
+                self.property_index.on_property_changed(
+                    id,
+                    &node.labels,
+                    key,
+                    Some(&old_val),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn apply_add_node_label(&mut self, id: NodeId, label: String) {
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if node.has_label(&label) {
+            return;
+        }
+        self.label_index.insert(&label, id);
+        if !self.property_index.is_empty() {
+            self.property_index
+                .on_label_added(id, &label, &node.properties);
+        }
+        node.labels.push(label);
+    }
+
+    fn apply_remove_node_label(&mut self, id: NodeId, label: &str) {
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        let Some(pos) = node.labels.iter().position(|existing| existing == label) else {
+            return;
+        };
+        node.labels.remove(pos);
+        self.label_index.remove(label, id);
+        if !self.property_index.is_empty() {
+            self.property_index
+                .on_label_removed(id, label, &node.properties);
+        }
+    }
+
+    fn apply_set_edge_property(&mut self, id: EdgeId, key: String, value: PropertyValue) {
+        if value.is_null() {
+            self.apply_remove_edge_property(id, &key);
+            return;
+        }
+        let Some(idx) = Self::edge_index(id) else {
+            return;
+        };
+        if let Some(edge) = self.edges.get_mut(idx).and_then(Option::as_mut) {
+            edge.properties.insert(key, value);
+        }
+    }
+
+    fn apply_set_edge_properties(&mut self, id: EdgeId, updates: Vec<(String, PropertyValue)>) {
+        let Some(idx) = Self::edge_index(id) else {
+            return;
+        };
+        if let Some(edge) = self.edges.get_mut(idx).and_then(Option::as_mut) {
+            for (key, value) in updates {
+                if value.is_null() {
+                    edge.properties.remove(&key);
+                } else {
+                    edge.properties.insert(key, value);
+                }
+            }
+        }
+    }
+
+    fn apply_remove_edge_property(&mut self, id: EdgeId, key: &str) {
+        let Some(idx) = Self::edge_index(id) else {
+            return;
+        };
+        if let Some(edge) = self.edges.get_mut(idx).and_then(Option::as_mut) {
+            edge.properties.remove(key);
+        }
+    }
+
+    fn apply_delete_edge(&mut self, id: EdgeId) {
+        let Some(idx) = Self::edge_index(id) else {
+            return;
+        };
+        let Some(edge) = self.edges.get_mut(idx).and_then(Option::take) else {
+            return;
+        };
+        if let Some(src_idx) = Self::node_index(edge.src) {
+            if let Some(list) = self.outgoing.get_mut(src_idx) {
+                Self::remove_adj_edge(list, id);
+            }
+        }
+        if let Some(dst_idx) = Self::node_index(edge.dst) {
+            if let Some(list) = self.incoming.get_mut(dst_idx) {
+                Self::remove_adj_edge(list, id);
+            }
+        }
+        self.live_edges -= 1;
+    }
+
+    fn apply_delete_node(&mut self, id: NodeId) {
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) else {
+            return;
+        };
+        for label in &node.labels {
+            self.label_index.remove(label, id);
+        }
+        self.property_index
+            .deindex_node(id, &node.labels, &node.properties);
+        self.live_nodes -= 1;
+    }
+
+    fn apply_detach_delete_node(&mut self, id: NodeId) {
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        if self.nodes.get(idx).and_then(Option::as_ref).is_none() {
+            return;
+        }
+
+        // Detach outgoing edges (including self-loops) and clean up opposite endpoints.
+        let out_records = std::mem::take(&mut self.outgoing[idx]);
+        let in_records = std::mem::take(&mut self.incoming[idx]);
+
+        for rec in out_records {
+            if rec.neighbor_id != id {
+                if let Some(dst_idx) = Self::node_index(rec.neighbor_id) {
+                    if let Some(dst_in) = self.incoming.get_mut(dst_idx) {
+                        Self::remove_adj_edge(dst_in, rec.edge_id);
+                    }
+                }
+            }
+            if let Some(e_idx) = Self::edge_index(rec.edge_id) {
+                if self.edges.get_mut(e_idx).and_then(Option::take).is_some() {
+                    self.live_edges -= 1;
+                }
+            }
+        }
+
+        // Detach incoming edges from distinct neighbors (self-loops were already removed above).
+        for rec in in_records {
+            if rec.neighbor_id == id {
+                continue;
+            }
+            if let Some(src_idx) = Self::node_index(rec.neighbor_id) {
+                if let Some(src_out) = self.outgoing.get_mut(src_idx) {
+                    Self::remove_adj_edge(src_out, rec.edge_id);
+                }
+            }
+            if let Some(e_idx) = Self::edge_index(rec.edge_id) {
+                if self.edges.get_mut(e_idx).and_then(Option::take).is_some() {
+                    self.live_edges -= 1;
+                }
+            }
+        }
+
+        self.apply_delete_node(id);
+    }
+
+    // --- WAL Replay ---
+
+    fn replay_record(&mut self, record: WalRecord, offset: u64) -> Result<()> {
+        let corrupt = |reason: String| GraphError::WalCorruption { offset, reason };
+
+        match record {
+            WalRecord::CreateNode {
+                id,
+                labels,
+                properties,
+            } => {
+                let expected = self.next_node_id();
+                if id != expected {
+                    return Err(corrupt(format!(
+                        "CreateNode ID mismatch: expected {expected}, found {id}"
+                    )));
+                }
+                self.apply_created_node(Node::new(id, labels, properties));
+            }
+            WalRecord::CreateNodesBatch { nodes } => {
+                self.nodes.reserve(nodes.len());
+                self.outgoing.reserve(nodes.len());
+                self.incoming.reserve(nodes.len());
+                for (id, labels, properties) in nodes {
+                    let expected = self.next_node_id();
+                    if id != expected {
+                        return Err(corrupt(format!(
+                            "CreateNodesBatch ID mismatch: expected {expected}, found {id}"
+                        )));
+                    }
+                    self.apply_created_node(Node::new(id, labels, properties));
+                }
+            }
+            WalRecord::CreateEdge {
+                id,
+                src,
+                dst,
+                rel_type,
+                properties,
+            } => {
+                let expected = self.next_edge_id();
+                if id != expected {
+                    return Err(corrupt(format!(
+                        "CreateEdge ID mismatch: expected {expected}, found {id}"
+                    )));
+                }
+                if self.get_node_internal(src).is_none() || self.get_node_internal(dst).is_none() {
+                    return Err(corrupt(format!(
+                        "CreateEdge {id} references missing endpoint ({src} -> {dst})"
+                    )));
+                }
+                self.apply_created_edge(Edge::new(id, src, dst, rel_type, properties))?;
+            }
+            WalRecord::CreateEdgesBatch { edges } => {
+                self.edges.reserve(edges.len());
+                for (id, src, dst, rel_type, properties) in edges {
+                    let expected = self.next_edge_id();
+                    if id != expected {
+                        return Err(corrupt(format!(
+                            "CreateEdgesBatch ID mismatch: expected {expected}, found {id}"
+                        )));
+                    }
+                    if self.get_node_internal(src).is_none()
+                        || self.get_node_internal(dst).is_none()
+                    {
+                        return Err(corrupt(format!(
+                            "CreateEdgesBatch {id} references missing endpoint ({src} -> {dst})"
+                        )));
+                    }
+                    self.apply_created_edge(Edge::new(id, src, dst, rel_type, properties))?;
+                }
+            }
+            WalRecord::SetNodeProperty { id, key, value } => {
+                if self.get_node_internal(id).is_none() {
+                    return Err(corrupt(format!("SetNodeProperty on missing {id}")));
+                }
+                self.apply_set_node_property(id, key, value);
+            }
+            WalRecord::SetNodeProperties { id, updates } => {
+                if self.get_node_internal(id).is_none() {
+                    return Err(corrupt(format!("SetNodeProperties on missing {id}")));
+                }
+                self.apply_set_node_properties(id, updates);
+            }
+            WalRecord::RemoveNodeProperty { id, key } => {
+                if self.get_node_internal(id).is_none() {
+                    return Err(corrupt(format!("RemoveNodeProperty on missing {id}")));
+                }
+                self.apply_remove_node_property(id, &key);
+            }
+            WalRecord::AddNodeLabel { id, label } => {
+                if self.get_node_internal(id).is_none() {
+                    return Err(corrupt(format!("AddNodeLabel on missing {id}")));
+                }
+                self.apply_add_node_label(id, label);
+            }
+            WalRecord::RemoveNodeLabel { id, label } => {
+                if self.get_node_internal(id).is_none() {
+                    return Err(corrupt(format!("RemoveNodeLabel on missing {id}")));
+                }
+                self.apply_remove_node_label(id, &label);
+            }
+            WalRecord::SetEdgeProperty { id, key, value } => {
+                if self.get_edge_internal(id).is_none() {
+                    return Err(corrupt(format!("SetEdgeProperty on missing {id}")));
+                }
+                self.apply_set_edge_property(id, key, value);
+            }
+            WalRecord::SetEdgeProperties { id, updates } => {
+                if self.get_edge_internal(id).is_none() {
+                    return Err(corrupt(format!("SetEdgeProperties on missing {id}")));
+                }
+                self.apply_set_edge_properties(id, updates);
+            }
+            WalRecord::RemoveEdgeProperty { id, key } => {
+                if self.get_edge_internal(id).is_none() {
+                    return Err(corrupt(format!("RemoveEdgeProperty on missing {id}")));
+                }
+                self.apply_remove_edge_property(id, &key);
+            }
+            WalRecord::DeleteEdge { id } => {
+                if self.get_edge_internal(id).is_none() {
+                    return Err(corrupt(format!("DeleteEdge on missing {id}")));
+                }
+                self.apply_delete_edge(id);
+            }
+            WalRecord::DeleteNode { id } => {
+                let Some(idx) = Self::node_index(id) else {
+                    return Err(corrupt(format!("DeleteNode on invalid {id}")));
+                };
+                if self.get_node_internal(id).is_none() {
+                    return Err(corrupt(format!("DeleteNode on missing {id}")));
+                }
+                if !self.outgoing[idx].is_empty() || !self.incoming[idx].is_empty() {
+                    return Err(corrupt(format!("DeleteNode on {id} with incident edges")));
+                }
+                self.apply_delete_node(id);
+            }
+            WalRecord::DetachDeleteNode { id } => {
+                if self.get_node_internal(id).is_none() {
+                    return Err(corrupt(format!("DetachDeleteNode on missing {id}")));
+                }
+                self.apply_detach_delete_node(id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GraphStore for InMemoryGraphStore {
+    #[inline]
+    fn get_node(&self, id: NodeId) -> Option<&Node> {
+        self.get_node_internal(id)
+    }
+
+    #[inline]
+    fn get_edge(&self, id: EdgeId) -> Option<&Edge> {
+        self.get_edge_internal(id)
+    }
+
+    #[inline]
+    fn node_count(&self) -> usize {
+        self.live_nodes
+    }
+
+    #[inline]
+    fn edge_count(&self) -> usize {
+        self.live_edges
+    }
+
+    #[inline]
+    fn label_count(&self, label: &str) -> usize {
+        self.label_index.count(label)
+    }
+
+    fn degree(&self, node: NodeId, direction: Direction) -> usize {
+        let Some(idx) = Self::node_index(node) else {
+            return 0;
+        };
+        if self.nodes.get(idx).and_then(Option::as_ref).is_none() {
+            return 0;
+        }
+        match direction {
+            Direction::Outgoing => self.outgoing[idx].len(),
+            Direction::Incoming => self.incoming[idx].len(),
+            Direction::Both => {
+                let out_len = self.outgoing[idx].len();
+                let in_non_self = self.incoming[idx]
+                    .iter()
+                    .filter(|rec| rec.neighbor_id != node)
+                    .count();
+                out_len + in_non_self
+            }
+        }
+    }
+
+    fn all_node_ids(&self) -> Vec<NodeId> {
+        let mut ids = Vec::with_capacity(self.live_nodes);
+        for node in self.nodes.iter().flatten() {
+            ids.push(node.id);
+        }
+        ids
+    }
+
+    fn all_edge_ids(&self) -> Vec<EdgeId> {
+        let mut ids = Vec::with_capacity(self.live_edges);
+        for edge in self.edges.iter().flatten() {
+            ids.push(edge.id);
+        }
+        ids
+    }
+
+    fn nodes_by_label(&self, label: &str) -> Vec<NodeId> {
+        self.label_index.nodes_slice(label).to_vec()
+    }
+
+    fn neighbors(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        rel_type: Option<&str>,
+    ) -> Vec<AdjEntry> {
+        let capacity = if rel_type.is_none() {
+            self.degree(node, direction)
+        } else {
+            0
+        };
+        let mut result = Vec::with_capacity(capacity);
+        self.for_each_neighbor(node, direction, rel_type, &mut |entry| {
+            result.push(entry);
+            ControlFlow::Continue(())
+        });
+        result
+    }
+
+    fn for_each_node_id(&self, f: &mut dyn FnMut(NodeId) -> ControlFlow<()>) {
+        for node in self.nodes.iter().flatten() {
+            if f(node.id).is_break() {
+                break;
+            }
+        }
+    }
+
+    fn for_each_node_with_label(&self, label: &str, f: &mut dyn FnMut(NodeId) -> ControlFlow<()>) {
+        for &id in self.label_index.nodes_slice(label) {
+            if f(id).is_break() {
+                break;
+            }
+        }
+    }
+
+    fn for_each_neighbor(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        rel_type: Option<&str>,
+        f: &mut dyn FnMut(AdjEntry) -> ControlFlow<()>,
+    ) {
+        let Some(idx) = Self::node_index(node) else {
+            return;
+        };
+        if self.nodes.get(idx).and_then(Option::as_ref).is_none() {
+            return;
+        }
+        let target_rel_id = match rel_type {
+            Some(rt) => match self.rel_type_ids.get(rt) {
+                Some(&id) => Some(id),
+                None => return,
+            },
+            None => None,
+        };
+
+        let matches_type = |rec: &AdjRecord| match target_rel_id {
+            None => true,
+            Some(target) => rec.rel_type_id == target,
+        };
+
+        match direction {
+            Direction::Outgoing => {
+                for rec in &self.outgoing[idx] {
+                    if matches_type(rec)
+                        && f(AdjEntry::new(
+                            rec.edge_id,
+                            rec.neighbor_id,
+                            Direction::Outgoing,
+                        ))
+                        .is_break()
+                    {
+                        break;
+                    }
+                }
+            }
+            Direction::Incoming => {
+                for rec in &self.incoming[idx] {
+                    if matches_type(rec)
+                        && f(AdjEntry::new(
+                            rec.edge_id,
+                            rec.neighbor_id,
+                            Direction::Incoming,
+                        ))
+                        .is_break()
+                    {
+                        break;
+                    }
+                }
+            }
+            Direction::Both => {
+                for rec in &self.outgoing[idx] {
+                    if matches_type(rec)
+                        && f(AdjEntry::new(
+                            rec.edge_id,
+                            rec.neighbor_id,
+                            Direction::Outgoing,
+                        ))
+                        .is_break()
+                    {
+                        return;
+                    }
+                }
+                for rec in &self.incoming[idx] {
+                    // Self-loops are already emitted in the outgoing pass.
+                    if rec.neighbor_id == node {
+                        continue;
+                    }
+                    if matches_type(rec)
+                        && f(AdjEntry::new(
+                            rec.edge_id,
+                            rec.neighbor_id,
+                            Direction::Incoming,
+                        ))
+                        .is_break()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_property_index(&self, label: &str, key: &str) -> bool {
+        self.property_index.has_index(label, key)
+    }
+
+    fn for_each_node_by_property(
+        &self,
+        label: &str,
+        key: &str,
+        value: &PropertyValue,
+        f: &mut dyn FnMut(NodeId) -> ControlFlow<()>,
+    ) {
+        if value.is_null() {
+            return;
+        }
+        if let Some((candidates, needs_verify)) = self.property_index.lookup(label, key, value) {
+            if !needs_verify {
+                for &id in candidates {
+                    if f(id).is_break() {
+                        break;
+                    }
+                }
+            } else {
+                for &id in candidates {
+                    if let Some(node) = self.get_node_internal(id) {
+                        if let Some(prop) = node.property(key) {
+                            if prop.eq_cypher(value) == Some(true) && f(id).is_break() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Fallback to zero-allocation label scan when no secondary index is registered.
+        for &id in self.label_index.nodes_slice(label) {
+            if let Some(node) = self.get_node_internal(id) {
+                if let Some(prop) = node.property(key) {
+                    if prop.eq_cypher(value) == Some(true) && f(id).is_break() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn create_node(&mut self, labels: Vec<String>, properties: PropertyMap) -> Result<NodeId> {
+        let id = self.next_node_id();
+        let node = Node::new(id, labels, properties);
+        if let Some(wal) = &mut self.wal {
+            wal.append_create_node(&node)?;
+        }
+        self.apply_created_node(node);
+        Ok(id)
+    }
+
+    fn create_nodes_batch(
+        &mut self,
+        nodes: Vec<(Vec<String>, PropertyMap)>,
+    ) -> Result<Vec<NodeId>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start_id = self.nodes.len() as u64;
+        let mut prepared = Vec::with_capacity(nodes.len());
+        let mut ids = Vec::with_capacity(nodes.len());
+        let mut label_counts: HashMap<&str, usize> = HashMap::new();
+
+        for (offset, (labels, props)) in nodes.into_iter().enumerate() {
+            let id = NodeId::new(start_id + offset as u64);
+            ids.push(id);
+            prepared.push(Node::new(id, labels, props));
+        }
+
+        if let Some(wal) = &mut self.wal {
+            wal.append_create_nodes_batch(&prepared)?;
+        }
+
+        for node in &prepared {
+            for label in &node.labels {
+                *label_counts.entry(label.as_str()).or_insert(0) += 1;
+            }
+        }
+        for (label, count) in label_counts {
+            self.label_index.reserve_label(label, count);
+        }
+
+        self.nodes.reserve(prepared.len());
+        self.outgoing.reserve(prepared.len());
+        self.incoming.reserve(prepared.len());
+
+        for node in prepared {
+            self.apply_created_node(node);
+        }
+
+        Ok(ids)
+    }
+
+    fn create_edge(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        rel_type: String,
+        properties: PropertyMap,
+    ) -> Result<EdgeId> {
+        if self.get_node_internal(src).is_none() {
+            return Err(GraphError::NodeNotFound(src));
+        }
+        if self.get_node_internal(dst).is_none() {
+            return Err(GraphError::NodeNotFound(dst));
+        }
+
+        let id = self.next_edge_id();
+        let edge = Edge::new(id, src, dst, rel_type, properties);
+        if let Some(wal) = &mut self.wal {
+            wal.append_create_edge(&edge)?;
+        }
+        self.apply_created_edge(edge)?;
+        Ok(id)
+    }
+
+    fn create_edges_batch(
+        &mut self,
+        edges: Vec<(NodeId, NodeId, String, PropertyMap)>,
+    ) -> Result<Vec<EdgeId>> {
+        if edges.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Validate every endpoint before mutating WAL or memory so the batch is atomic.
+        for (src, dst, _, _) in &edges {
+            if self.get_node_internal(*src).is_none() {
+                return Err(GraphError::NodeNotFound(*src));
+            }
+            if self.get_node_internal(*dst).is_none() {
+                return Err(GraphError::NodeNotFound(*dst));
+            }
+        }
+
+        let start_id = self.edges.len() as u64;
+        let mut prepared = Vec::with_capacity(edges.len());
+        let mut ids = Vec::with_capacity(edges.len());
+
+        for (offset, (src, dst, rel_type, props)) in edges.into_iter().enumerate() {
+            let id = EdgeId::new(start_id + offset as u64);
+            ids.push(id);
+            prepared.push(Edge::new(id, src, dst, rel_type, props));
+        }
+
+        if let Some(wal) = &mut self.wal {
+            wal.append_create_edges_batch(&prepared)?;
+        }
+
+        self.edges.reserve(prepared.len());
+        for edge in prepared {
+            self.apply_created_edge(edge)?;
+        }
+
+        Ok(ids)
+    }
+
+    fn set_node_property(&mut self, id: NodeId, key: String, value: PropertyValue) -> Result<()> {
+        if value.is_null() {
+            return self.remove_node_property(id, &key);
+        }
+        if self.get_node_internal(id).is_none() {
+            return Err(GraphError::NodeNotFound(id));
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_set_node_property(id, &key, &value)?;
+        }
+        self.apply_set_node_property(id, key, value);
+        Ok(())
+    }
+
+    fn set_node_properties(
+        &mut self,
+        id: NodeId,
+        updates: Vec<(String, PropertyValue)>,
+    ) -> Result<()> {
+        if self.get_node_internal(id).is_none() {
+            return Err(GraphError::NodeNotFound(id));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_set_node_properties(id, &updates)?;
+        }
+        self.apply_set_node_properties(id, updates);
+        Ok(())
+    }
+
+    fn remove_node_property(&mut self, id: NodeId, key: &str) -> Result<()> {
+        let Some(node) = self.get_node_internal(id) else {
+            return Err(GraphError::NodeNotFound(id));
+        };
+        if !node.properties.contains_key(key) {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_remove_node_property(id, key)?;
+        }
+        self.apply_remove_node_property(id, key);
+        Ok(())
+    }
+
+    fn add_node_label(&mut self, id: NodeId, label: String) -> Result<()> {
+        let Some(node) = self.get_node_internal(id) else {
+            return Err(GraphError::NodeNotFound(id));
+        };
+        if node.has_label(&label) {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_add_node_label(id, &label)?;
+        }
+        self.apply_add_node_label(id, label);
+        Ok(())
+    }
+
+    fn remove_node_label(&mut self, id: NodeId, label: &str) -> Result<()> {
+        let Some(node) = self.get_node_internal(id) else {
+            return Err(GraphError::NodeNotFound(id));
+        };
+        if !node.has_label(label) {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_remove_node_label(id, label)?;
+        }
+        self.apply_remove_node_label(id, label);
+        Ok(())
+    }
+
+    fn set_edge_property(&mut self, id: EdgeId, key: String, value: PropertyValue) -> Result<()> {
+        if value.is_null() {
+            return self.remove_edge_property(id, &key);
+        }
+        if self.get_edge_internal(id).is_none() {
+            return Err(GraphError::EdgeNotFound(id));
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_set_edge_property(id, &key, &value)?;
+        }
+        self.apply_set_edge_property(id, key, value);
+        Ok(())
+    }
+
+    fn set_edge_properties(
+        &mut self,
+        id: EdgeId,
+        updates: Vec<(String, PropertyValue)>,
+    ) -> Result<()> {
+        if self.get_edge_internal(id).is_none() {
+            return Err(GraphError::EdgeNotFound(id));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_set_edge_properties(id, &updates)?;
+        }
+        self.apply_set_edge_properties(id, updates);
+        Ok(())
+    }
+
+    fn remove_edge_property(&mut self, id: EdgeId, key: &str) -> Result<()> {
+        let Some(edge) = self.get_edge_internal(id) else {
+            return Err(GraphError::EdgeNotFound(id));
+        };
+        if !edge.properties.contains_key(key) {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_remove_edge_property(id, key)?;
+        }
+        self.apply_remove_edge_property(id, key);
+        Ok(())
+    }
+
+    fn delete_edge(&mut self, id: EdgeId) -> Result<()> {
+        if self.get_edge_internal(id).is_none() {
+            return Err(GraphError::EdgeNotFound(id));
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_delete_edge(id)?;
+        }
+        self.apply_delete_edge(id);
+        Ok(())
+    }
+
+    fn delete_node(&mut self, id: NodeId) -> Result<()> {
+        let Some(idx) = Self::node_index(id) else {
+            return Err(GraphError::NodeNotFound(id));
+        };
+        if self.nodes.get(idx).and_then(Option::as_ref).is_none() {
+            return Err(GraphError::NodeNotFound(id));
+        }
+        if !self.outgoing[idx].is_empty() || !self.incoming[idx].is_empty() {
+            return Err(GraphError::NodeHasIncidentEdges(id));
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_delete_node(id)?;
+        }
+        self.apply_delete_node(id);
+        Ok(())
+    }
+
+    fn detach_delete_node(&mut self, id: NodeId) -> Result<()> {
+        if self.get_node_internal(id).is_none() {
+            return Err(GraphError::NodeNotFound(id));
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_detach_delete_node(id)?;
+        }
+        self.apply_detach_delete_node(id);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if let Some(wal) = &mut self.wal {
+            wal.flush()?;
+        }
+        Ok(())
+    }
+}

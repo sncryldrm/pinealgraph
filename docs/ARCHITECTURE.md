@@ -41,12 +41,12 @@ Kalıcılık etkinleştirildiğinde (`StorageConfig::persistent(path, SyncMode)`
   ```text
   [payload_len: u32 LE][crc32: u32 LE][payload: payload_len bytes]
   ```
-- **Kayıt Tipleri:**
-  - `CreateNode`, `CreateNodesBatch`
-  - `CreateEdge`, `CreateEdgesBatch`
-  - `SetNodeProperty`, `RemoveNodeProperty`, `AddNodeLabel`, `RemoveNodeLabel`
-  - `SetEdgeProperty`, `RemoveEdgeProperty`
-  - `DeleteEdge`, `DeleteNode`, `DetachDeleteNode`
+- **Kayıt Tipleri (15 tag, `1..=15`):**
+  - `CreateNode` (`1`), `CreateNodesBatch` (`2`)
+  - `CreateEdge` (`3`), `CreateEdgesBatch` (`4`)
+  - `SetNodeProperty` (`5`), `SetNodeProperties` (`6`), `RemoveNodeProperty` (`7`), `AddNodeLabel` (`8`), `RemoveNodeLabel` (`9`)
+  - `SetEdgeProperty` (`10`), `SetEdgeProperties` (`11`), `RemoveEdgeProperty` (`12`)
+  - `DeleteEdge` (`13`), `DeleteNode` (`14`), `DetachDeleteNode` (`15`)
 - **Dayanıklılık Modları (`SyncMode`):**
   - `SyncMode::Fsync` (`fsync=on`): Her tekil veya batch işlemden sonra `File::sync_data()` çağrılır (elektrik kesintisine dayanıklı).
   - `SyncMode::Buffered` (`fsync=off`): İşletim sistemi sayfa önbelleğine yazılır, `flush()` çağrılana kadar `sync_data` ertelenir (yüksek yazma verimi).
@@ -71,11 +71,11 @@ Desteklenen Cypher alt kümesi:
 ### 5.1 Logical & Physical Plan Aşamaları
 1. **Semantic Analysis & Binding:** Kalıplardaki değişkenlerin (node/edge/path) kapsamı ve tipleri doğrulanır.
 2. **Cardinality-Aware Anchor Selection:** Her `MATCH` bileşeni için başlangıç (anchor) düğümü seçilirken:
-   - `WHERE` içinde eşitlik (`a.prop = literal`) ve label varsa en seçici aday öne alınır.
-   - `GraphStore::label_count(label)` kullanılarak en küçük kümeden tarama başlatılır (`LabelScan` vs `AllNodesScan`).
+   - `WHERE` içinde eşitlik (`a.prop = literal`) ve `(label, key)` ikincil indeksi mevcutsa doğrudan `PropertyIndexSeek` seçilir.
+   - Aksi halde `GraphStore::label_count(label)` kullanılarak en küçük kümeden tarama başlatılır (`PropertyIndexSeek` > en düşük kardinaliteli `LabelScan` > `AllNodesScan`).
 3. **Filter Pushdown:** Yalnızca tek değişkene bağlı `WHERE` koşulları ilgili scan veya expand operatörünün hemen arkasına itilir; erken eleme (early pruning) sağlanır.
 4. **Physical Execution:**
-   - Sabit 1-hop geçişler: `Expand { from, to, edge_var, dir, rel_types }` (`for_each_neighbor` ile doğrudan tarama).
+   - Sabit 1-hop geçişler: `PhysicalPlan::Expand { from_var, to_var, edge_var, direction, rel_types, to_labels, target_bound, edge_properties }` (`for_each_neighbor` ile doğrudan tarama).
    - Değişken uzunluklu yollar (`*min..max`): Döngü güvenliği (kenar-izomorfizmi / ziyaret edilen kenar kümesi) korunan derinlik-sınırlı BFS/DFS genişletici.
    - Mutasyon operatörleri (`Create`, `Set`, `Delete`, `DetachDelete`) binding akışı üzerinde uygulanır; `MATCH ... DELETE` gibi birleşik sorgular önce eşleşmeleri toplayıp sonra mutasyonu güvenle uygular.
 

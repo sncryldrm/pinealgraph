@@ -13,12 +13,14 @@ Bu skill, `crates/graph-storage` içinde veri yapısı, indeks veya WAL (Write-A
 - Komşuluk (adjacency) yerleşimini veya bellek verimliliğini optimize ederken.
 - Crash-recovery veya `fsync` politikasını değiştirirken.
 
-## Etkilenen Dosya Yolları
-- `crates/graph-core/src/store.rs` (`GraphStore` trait sözleşmesi)
-- `crates/graph-storage/src/store.rs` (in-memory arena ve indeks koordinasyonu)
-- `crates/graph-storage/src/wal.rs` (ikili WAL yazıcı/okuyucu, CRC32 doğrulama, `SyncMode`)
-- `crates/graph-storage/src/index.rs` (label ve property indeksleri)
-- `crates/graph-bench/benches/` ve `crates/graph-bench/src/` (yazma/okuma ve `fsync` benchmark'ları)
+## Gerçek Dosya Haritası ve Semboller
+- `crates/graph-core/src/store.rs` — `GraphStore` trait sözleşmesi (`for_each_*`, `create_*_batch`, `has_property_index`, `for_each_node_by_property`)
+- `crates/graph-storage/src/lib.rs` — Kök re-export'lar (`InMemoryGraphStore`, `StorageConfig`, `SyncMode`, `WalRecord`, vb.)
+- `crates/graph-storage/src/config.rs` — `StorageConfig::{in_memory, persistent}`, `SyncMode::{Fsync, Buffered}` (varsayılan: `Fsync`)
+- `crates/graph-storage/src/store.rs` — `InMemoryGraphStore` (yoğun arena, interned `rel_type_id` komşuluk listeleri, canlı yazma + WAL replay için paylaşılan `apply_*` yardımcıları, `create_property_index`, `drop_property_index`)
+- `crates/graph-storage/src/index.rs` — `NodeIdSet`, `LabelIndex`, `IndexKey`, `PropertyIndex`
+- `crates/graph-storage/src/wal.rs` — CRC32 korumalı ikili WAL (`WAL_MAGIC`, `WAL_VERSION`, `WAL_HEADER_LEN`, `WAL_FRAME_HEADER_LEN`, `WalRecord`, `encode_record`, `decode_record`, ödünç alınmış sıfır-klonlu yazıcılar)
+- `crates/graph-storage/tests/storage_tests.rs` — Kapsamlı kalıcılık, indeks ve crash-recovery entegrasyon testleri
 
 ## Değişmez Mimari Kurallar
 
@@ -26,29 +28,43 @@ Bu skill, `crates/graph-storage` içinde veri yapısı, indeks veya WAL (Write-A
    - `Rc`, `RefCell`, ham pointer veya çapraz yaşam süreli referans eklenemez.
    - Tüm indeksler yalnızca `NodeId(u64)` ve `EdgeId(u64)` depolar.
 2. **Sıfır Gereksiz Kilit:**
-   - Depo doğrudan `&self` ve `&mut self` üzerinden çalışır; `Arc<RwLock<...>>` eklenemez.
+   - Depo doğrudan `&self` ve `&mut self` üzerinden çalışır; `Arc<RwLock<...>>` veya `Arc<Mutex<...>>` eklenemez.
 3. **Sıfır `unwrap()` / `expect()` / `unsafe`:**
-   - Tüm I/O, sınır kontrolü ve ikili çözümleme `graph_core::Result<T>` döndürür.
+   - Tüm I/O, sınır kontrolü ve ikili çözümleme `graph_core::Result<T>` döndürür; tüm public tipler `Debug` implement eder (`missing_debug_implementations` ve `panic_in_result_fn` aktif).
 4. **Silme Tutarlılığı (Tombstone & İndeks Temizliği):**
    - Bir düğüm veya kenar silindiğinde: arena slotu `None` yapılır, hem `outgoing` hem `incoming` komşuluk listeleri temizlenir, label ve property indekslerinden çıkarılır.
-   - ID'ler asla yeniden kullanılmaz (monotonic `next_node_id`, `next_edge_id`).
+   - ID'ler asla yeniden kullanılmaz (monotonik `next_node_id`, `next_edge_id`).
    - `delete_node` çağrıldığında incident kenar varsa `GraphError::NodeHasIncidentEdges` döndürülür; yalnızca `detach_delete_node` incident kenarları birlikte siler.
 
+## WAL Formatı ve Tag Tablosu (`crates/graph-storage/src/wal.rs`)
+- **Başlık (12 bayt):** 8 bayt magic `b"RGDBWAL\0"` + `u32 LE` sürüm `1`.
+- **Kayıt Çerçevesi:** `[payload_len: u32 LE][crc32: u32 LE][payload: payload_len bytes]`.
+- **Güvenlik Sınırları:** `MAX_FRAME_PAYLOAD_LEN = 256 MiB`, `MAX_LIST_DEPTH = 64`.
+- **Kayıt Tag Numaraları (ASLA değiştirme, yalnızca yeni tag ekle):**
+  - `1 = CreateNode`, `2 = CreateNodesBatch`, `3 = CreateEdge`, `4 = CreateEdgesBatch`
+  - `5 = SetNodeProperty`, `6 = SetNodeProperties`, `7 = RemoveNodeProperty`
+  - `8 = AddNodeLabel`, `9 = RemoveNodeLabel`
+  - `10 = SetEdgeProperty`, `11 = SetEdgeProperties`, `12 = RemoveEdgeProperty`
+  - `13 = DeleteEdge`, `14 = DeleteNode`, `15 = DetachDeleteNode`
+
 ## Yeni İndeks Ekleme Prosedürü
-1. İndeksin tüm mutasyon noktalarını listele: `create_node`, `create_nodes_batch`, `set_node_property`, `remove_node_property`, `add_node_label`, `remove_node_label`, `delete_node`, `detach_delete_node` (veya kenar karşılıkları).
-2. İndeks güncellemesini hem canlı mutasyon yoluna hem de WAL replay yoluna (tercihen aynı dahili `apply_*` yardımcılarına) bağla ki recovery sonrası indeks tutarsızlığı oluşmasın.
-3. `GraphStore` üzerinde gerekiyorsa sıfır-tahsisli `for_each_*` erişim noktası sun.
-4. İndeksin yazma ek yükünü ve sorgu hızlanmasını `graph-bench` ile ölç; `%5` yazma regresyonu oluşuyorsa raporla.
+1. İndeksin tüm mutasyon noktalarını listele: `create_node`, `create_nodes_batch`, `set_node_property`, `set_node_properties`, `remove_node_property`, `add_node_label`, `remove_node_label`, `delete_node`, `detach_delete_node` (veya kenar karşılıkları).
+2. Güncelleme mantığını doğrudan `store.rs` içindeki paylaşılan `apply_*` yardımcılarına bağla ki hem canlı mutasyon hem WAL replay aynı kodu çalıştırsın.
+3. Gerekirse `GraphStore` üzerinde sıfır-tahsisli `for_each_*` erişim noktası sun.
+4. Yazma ek yükünü ve okuma kazancını `graph-bench` ile ölç; `%5` yazma regresyonu oluşuyorsa raporla.
 
 ## Yeni WAL Kayıt Tipi Ekleme Prosedürü
-1. `wal.rs` içindeki kayıt etiket (`u8` tag) tablosuna yeni benzersiz bir tag ekle; mevcut tag numaralarını asla değiştirme.
-2. Çerçeveleme formatını koru: `[len: u32 LE][crc32: u32 LE][payload]`.
-3. Encode + Decode round-trip birim testi, crash-recovery (yarım yazılmış son kayıt) testi ve bozuk CRC testi ekle.
-4. `SyncMode::Fsync` ve `SyncMode::Buffered` davranışlarının her ikisini de test et.
-5. Batch işlemlerde tüm batch tek WAL flush/`sync_data` ile yazılmalı; her öğe için ayrı `fsync` yapılmamalıdır.
+1. `wal.rs` tag tablosuna yeni benzersiz bir `u8` tag ekle; mevcut 1..=15 tag numaralarını koru.
+2. Önce önkoşulları doğrula, ardından `encode_buf` içine ödünç alınmış referanslardan sıfır-klonlu yazıp diske kaydet, sonra `apply_*` ile belleği güncelle (gerçek write-ahead atomikliği).
+3. Encode/decode round-trip, yarım yazılmış kuyruk (torn-tail header & payload) kurtarma ve dosya ortası CRC/tag/semantik bozulma testleri ekle.
+4. Hem `SyncMode::Fsync` (işlem/batch başına tek `sync_data()`) hem `SyncMode::Buffered` (`BufWriter` + `flush()`) modlarını doğrula.
 
 ## Kendini Güncelleme (Zorunlu)
 - Yeni bir indeks yapısı, WAL sürümü veya bellek optimizasyonu eklendiğinde bu `SKILL.md` dosyasını gerçek dosya yolları, veri yapısı kararları ve ölçülen etkilerle güncelle.
 
 ## Öğrenilen Kurallar ve Tuzaklar
-- *(Faz 1/2 implementasyonu tamamlandıkça gerçek dosya yolları, WAL tag tablosu ve bellek/indeks notları buraya işlenecektir.)*
+1. **İnterned `rel_type_id` ile Sıfır-Kovalama Komşuluk Filtresi (`store.rs`):** `AdjRecord { edge_id, neighbor_id, rel_type_id: u32 }` ilişki tiplerini `u32` olarak intern'ler; böylece `for_each_neighbor(..., Some(rt), ...)` kenar arenasına (`edges[edge_id]`) veya heap string'e dokunmadan tek `u32` karşılaştırması yapar.
+2. **Self-Loop Tekilleştirmesi (`store.rs`):** `Direction::Both` taramasında ve `degree(..., Direction::Both)` hesabında `incoming` geçişinde `rec.neighbor_id == node` olan kayıtları atlamak sıfır bellek tahsisiyle self-loop çift sayımını önler.
+3. **O(1) Swap-Remove + Hızlı Dilim Taraması (`index.rs`):** `NodeIdSet`, yoğun `Vec<NodeId>` ile `HashMap<NodeId, usize>` konum tablosunu birleştirir; `create_nodes_batch` öncesi label başına kapasite rezervasyonu yapar.
+4. **İkincil İndekste Cypher Sayısal Eşitlik ve `2^53` Hassasiyeti (`index.rs`, `store.rs`):** `PropertyIndex`, `label -> key -> IndexKey -> NodeIdSet` iç içe haritasıyla `has_property_index` ve `lookup` çağrılarını sıfır tahsisle yapar. `IndexKey::Number(u64)`, `Int`, `Float` ve `-0.0` değerlerini kanonik `f64` bitlerine indirger; ancak `i64 > 2^53` hassasiyet kaybını önlemek için sayısal ve liste eşleşmelerinde `PropertyValue::eq_cypher` ile kesin doğrulama yapar.
+5. **Borrow-Checker ve MSRV (`1.78`) Tuzakları:** `create_property_index` backfill döngüsünde `&self` yardımcı metod çağırmak yerine doğrudan `self.nodes` üzerinde dolaşmak `&mut self.property_index` ödünç almasıyla çakışmayı önler. `rust-version = "1.78"` uyumluluğu için `Option::is_none_or` (1.82+) yerine `match` / `map_or` kullan.

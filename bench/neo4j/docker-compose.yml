@@ -1,0 +1,48 @@
+# Reproducible Neo4j 5 Community Edition setup for `rust-graph-db` benchmarks.
+#
+# Fair Comparison Conditions:
+# 1. Fixed memory limits (1G initial/max JVM heap, 512M pagecache) ensure repeatable
+#    runs without dynamic heap resizing skew.
+# 2. Architectural transparency:
+#    - `rust-graph-db` runs embedded in-process directly over dense memory arenas.
+#    - `Neo4j 5 CE` runs as a separate JVM client-server process over loopback HTTP/Bolt.
+#    Benchmark reports always separate these architectures and note protocol/JSON overhead.
+# 3. Warm-up & batching:
+#    - `graph-bench` runs warm-up iterations before timing to warm Neo4j JVM JIT + pagecache.
+#    - Multi-record writes use `UNWIND $rows AS row` batch transactions (chunked to fit the
+#      fixed 1G heap) rather than single-row HTTP requests.
+#    - Benchmark data (`:Person`) is cleared before each suite run.
+#
+# Usage:
+#   docker compose -f bench/neo4j/docker-compose.yml up -d && cargo run --release -p graph-bench -- --compare-neo4j
+#
+# Teardown:
+#   docker compose -f bench/neo4j/docker-compose.yml down -v
+
+services:
+  neo4j:
+    image: neo4j:5-community
+    container_name: rust-graph-db-bench-neo4j
+    restart: "no"
+    ports:
+      - "7474:7474" # HTTP transactional API (POST /db/neo4j/tx/commit)
+      - "7687:7687" # Bolt protocol
+    environment:
+      - NEO4J_AUTH=neo4j/benchmarkpass
+      # Fixed JVM heap (initial == max) to prevent resize pauses during benchmark windows.
+      - NEO4J_server_memory_heap_initial__size=1G
+      - NEO4J_server_memory_heap_max__size=1G
+      # Fixed pagecache for deterministic store caching.
+      - NEO4J_server_memory_pagecache_size=512M
+      # Disable usage reporting telemetry during benchmark runs.
+      - NEO4J_dbms_usage__report_enabled=false
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "cypher-shell -u neo4j -p benchmarkpass 'RETURN 1' >/dev/null 2>&1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s

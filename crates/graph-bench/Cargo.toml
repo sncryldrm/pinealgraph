@@ -21,5 +21,9 @@ ureq = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 
+[[bench]]
+name = "graph_benchmarks"
+harness = false
+
 [lints]
 workspace = true
