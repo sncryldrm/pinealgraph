@@ -9,7 +9,7 @@ pub mod value;
 pub use entity::{Edge, Node};
 pub use error::{GraphError, Result};
 pub use id::{AdjEntry, Direction, EdgeId, NodeId};
-pub use store::GraphStore;
+pub use store::{CompactionStats, GraphStore};
 pub use value::{PropertyMap, PropertyValue};
 
 #[cfg(test)]

@@ -649,4 +649,97 @@ mod tests {
             BaselineSaveDecision::Skip(_)
         ));
     }
+
+    #[test]
+    fn phase5_upgrade_evaluates_speedups_and_new_baselines_cleanly() {
+        let mut prior_map = BTreeMap::new();
+        prior_map.insert(
+            "query_with_aggregation".to_owned(),
+            sample_metric(1_585.6, 595.1),
+        );
+        prior_map.insert("query_unwind_case".to_owned(), sample_metric(66.8, 14_440.0));
+        let prior = BaselineFile {
+            schema_version: BASELINE_SCHEMA_VERSION,
+            recorded_at_utc: "2026-11-26T21:37:25Z".to_owned(),
+            scale: "full".to_owned(),
+            hardware: sample_hardware(),
+            scenarios: prior_map,
+        };
+
+        let records = vec![
+            ScenarioRecord {
+                id: "query_with_aggregation".to_owned(),
+                name: "WITH + Aggregation (10k graph)".to_owned(),
+                category: "Cypher Advanced".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(350.0, 2_850.0),
+                neo4j: Some(sample_metric(7_000.0, 140.0)),
+                neo4j_note: None,
+            },
+            ScenarioRecord {
+                id: "query_unwind_case".to_owned(),
+                name: "UNWIND + CASE (200 items, LIMIT 50)".to_owned(),
+                category: "Cypher Advanced".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(14.0, 71_000.0),
+                neo4j: Some(sample_metric(2_100.0, 440.0)),
+                neo4j_note: None,
+            },
+            ScenarioRecord {
+                id: "query_all_shortest_paths".to_owned(),
+                name: "allShortestPaths BFS 1..4 (10k graph)".to_owned(),
+                category: "Cypher Advanced".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(12.5, 80_000.0),
+                neo4j: Some(sample_metric(2_400.0, 410.0)),
+                neo4j_note: None,
+            },
+            ScenarioRecord {
+                id: "query_reduce_map_projection".to_owned(),
+                name: "REDUCE + Map Projection (10k graph)".to_owned(),
+                category: "Cypher Advanced".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(9.5, 105_000.0),
+                neo4j: Some(sample_metric(1_900.0, 520.0)),
+                neo4j_note: None,
+            },
+            ScenarioRecord {
+                id: "wal_compaction_10k".to_owned(),
+                name: "WAL Compaction 10k (80% deleted)".to_owned(),
+                category: "WAL Durability".to_owned(),
+                unit_label: "batch".to_owned(),
+                rust_db: sample_metric(5_500.0, 360_000.0),
+                neo4j: None,
+                neo4j_note: Some("N/A (embedded WAL)".to_owned()),
+            },
+        ];
+
+        let evaluated =
+            evaluate_scenarios(records, Some(&prior), "full", REGRESSION_THRESHOLD_PCT);
+        assert_eq!(evaluated.len(), 5);
+        assert_eq!(evaluated[0].gate, GateStatus::Improved);
+        assert_eq!(evaluated[1].gate, GateStatus::Improved);
+        assert_eq!(evaluated[2].gate, GateStatus::NewBaseline);
+        assert_eq!(evaluated[3].gate, GateStatus::NewBaseline);
+        assert_eq!(evaluated[4].gate, GateStatus::NewBaseline);
+
+        let report = BenchmarkReport {
+            timestamp_utc: "2026-11-27T09:00:00Z".to_owned(),
+            run_label: "full (10k / 100k)".to_owned(),
+            hardware: sample_hardware(),
+            neo4j_status: Neo4jStatus::Available {
+                url: "http://127.0.0.1:7474".to_owned(),
+                version: Some("5.26.33".to_owned()),
+            },
+            baseline_note: None,
+            scenarios: evaluated,
+            regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
+        };
+        assert!(!report.has_regressions());
+        let md = report.render_markdown_section();
+        assert!(md.contains("allShortestPaths BFS 1..4 (10k graph)"));
+        assert!(md.contains("REDUCE + Map Projection (10k graph)"));
+        assert!(md.contains("WAL Compaction 10k (80% deleted)"));
+        assert!(md.contains("`0 PASS`, `2 IMPROVED`, `0 REGRESSION`, `3 NEW BASELINE`"));
+    }
 }

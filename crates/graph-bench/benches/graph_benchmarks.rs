@@ -1,16 +1,20 @@
-//! Criterion micro- and macro-benchmarks for `rust-graph-db`:
+//! Criterion micro- and macro-benchmarks for `rust-graph-db` (5 groups / 21 benchmarks):
 //! 1. Single and batch (`10k`) node & edge writes
 //! 2. Property `SET` (update) and `DETACH DELETE` speed
 //! 3. 1-hop, 2-hop, 3-hop, and filtered `MATCH ... WHERE ... RETURN` traversal latency (with `LIMIT` pushdown verification)
-//! 4. Advanced Cypher (`OPTIONAL MATCH`+`COALESCE`, `WITH`+aggregation, `UNWIND`+`CASE`, `shortestPath`, `MERGE` upsert)
-//! 5. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost
+//! 4. Advanced Cypher (`OPTIONAL MATCH`+`COALESCE`, `WITH`+aggregation, `UNWIND`+`CASE`, `shortestPath`, `allShortestPaths`, `REDUCE`+map projection, `MERGE` upsert)
+//! 5. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost & WAL compaction
 //!
 //! Note: `iter_batched` routines return owned `InMemoryGraphStore` / `TempDir` values and
 //! `cypher_merge_upsert_10k` uses `iter_custom` so setup/teardown/cleanup execute *outside*
 //! the timed measurement window.
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use graph_bench::scenarios::{build_edge_batch, delete_person_by_uid, populate_store};
+use graph_bench::scenarios::{
+    all_shortest_path_params, build_edge_batch, delete_person_by_uid, populate_store,
+    prepare_wal_compaction_store, reduce_map_projection_params, ALL_SHORTEST_PATHS_QUERY,
+    REDUCE_MAP_PROJECTION_QUERY,
+};
 use graph_bench::workload::{SyntheticGraph, DEFAULT_SEED, MERGE_SYNTHETIC_UID_OFFSET};
 use graph_core::{GraphStore, PropertyValue};
 use graph_engine::QueryEngine;
@@ -262,6 +266,9 @@ fn bench_cypher_advanced(c: &mut Criterion) {
         })
         .collect();
 
+    let asp_params = all_shortest_path_params(&graph_10k, 50);
+    let rmp_params = reduce_map_projection_params(&graph_10k, 50);
+
     let mut group = c.benchmark_group("cypher_advanced");
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(2));
@@ -309,6 +316,34 @@ fn bench_cypher_advanced(c: &mut Criterion) {
                 Ok(r) => r,
                 Err(err) => panic!("cypher_shortest_path_10k failed: {err}"),
             };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("cypher_all_shortest_paths_10k", |b| {
+        let mut idx = 0_usize;
+        b.iter(|| {
+            let params = &asp_params[idx % asp_params.len()];
+            idx = idx.wrapping_add(1);
+            let res = match engine.execute_with_params(&mut store, ALL_SHORTEST_PATHS_QUERY, params)
+            {
+                Ok(r) => r,
+                Err(err) => panic!("cypher_all_shortest_paths_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("cypher_reduce_map_projection_10k", |b| {
+        let mut idx = 0_usize;
+        b.iter(|| {
+            let params = &rmp_params[idx % rmp_params.len()];
+            idx = idx.wrapping_add(1);
+            let res =
+                match engine.execute_with_params(&mut store, REDUCE_MAP_PROJECTION_QUERY, params) {
+                    Ok(r) => r,
+                    Err(err) => panic!("cypher_reduce_map_projection_10k failed: {err}"),
+                };
             black_box(res.rows.len());
         });
     });
@@ -476,6 +511,40 @@ fn bench_wal_durability(c: &mut Criterion) {
                     Err(err) => panic!("wal_batch_10k_fsync_on failed: {err}"),
                 };
                 (dir, store, black_box(ids))
+            },
+            BatchSize::LargeInput,
+        );
+    });
+
+    let expected_live = graph_10k.nodes.len().div_ceil(5);
+    group.throughput(Throughput::Elements(expected_live as u64));
+    group.bench_function("wal_compaction_10k", |b| {
+        b.iter_batched(
+            || {
+                let dir = match tempdir() {
+                    Ok(d) => d,
+                    Err(err) => panic!("tempdir failed: {err}"),
+                };
+                let path = dir.path().join("compact_10k.wal");
+                let (store, live) = match prepare_wal_compaction_store(&graph_10k, &path) {
+                    Ok(v) => v,
+                    Err(err) => panic!("wal_compaction_10k setup failed: {err}"),
+                };
+                (dir, store, live)
+            },
+            |(dir, mut store, live)| {
+                let stats = match store.compact_wal() {
+                    Ok(s) => s,
+                    Err(err) => panic!("wal_compaction_10k failed: {err}"),
+                };
+                assert!(
+                    stats.bytes_after < stats.bytes_before,
+                    "WAL compaction did not shrink file: before={} B, after={} B",
+                    stats.bytes_before,
+                    stats.bytes_after
+                );
+                assert_eq!(stats.live_nodes, live);
+                (dir, store, black_box(stats))
             },
             BatchSize::LargeInput,
         );

@@ -2,7 +2,23 @@ use crate::entity::{Edge, Node};
 use crate::error::Result;
 use crate::id::{AdjEntry, Direction, EdgeId, NodeId};
 use crate::value::{PropertyMap, PropertyValue};
+use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
+
+/// Summary statistics returned after compacting a persistent WAL file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionStats {
+    /// WAL size in bytes before compaction.
+    pub bytes_before: u64,
+    /// WAL size in bytes after compaction.
+    pub bytes_after: u64,
+    /// Number of live nodes written into the compacted WAL.
+    pub live_nodes: usize,
+    /// Number of live edges written into the compacted WAL.
+    pub live_edges: usize,
+    /// Number of persisted secondary property indexes written into the compacted WAL.
+    pub persisted_indexes: usize,
+}
 
 /// Core persistence and indexing abstraction implemented by storage engines and consumed
 /// directly by the query planner and executor via `&self` / `&mut self` borrowing.
@@ -250,5 +266,18 @@ pub trait GraphStore {
     /// Flushes and syncs any buffered persistence state (e.g., WAL) to durable storage.
     fn flush(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// Rewrites persistent WAL state into a compact snapshot of live entities and indexes.
+    ///
+    /// Ephemeral/in-memory stores return default zero-byte `CompactionStats`.
+    fn compact_wal(&mut self) -> Result<CompactionStats> {
+        Ok(CompactionStats {
+            bytes_before: 0,
+            bytes_after: 0,
+            live_nodes: self.node_count(),
+            live_edges: self.edge_count(),
+            persisted_indexes: self.list_property_indexes().len(),
+        })
     }
 }

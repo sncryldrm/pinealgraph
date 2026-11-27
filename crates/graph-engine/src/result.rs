@@ -559,6 +559,9 @@ impl ExecutionStats {
     }
 }
 
+/// Named query parameter bindings passed into parameterized Cypher queries (`$name`).
+pub type QueryParams = BTreeMap<String, PropertyValue>;
+
 /// Complete result of executing a Cypher query.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueryResult {
@@ -568,9 +571,18 @@ pub struct QueryResult {
     pub rows: Vec<Vec<EvalValue>>,
     /// Mutation counters produced during query execution.
     pub stats: ExecutionStats,
+    /// Formatted execution profile tree populated for `PROFILE` queries (or `QueryEngine::profile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 impl QueryResult {
+    /// Returns the formatted execution profile tree when executed with `PROFILE`.
+    #[inline]
+    pub fn profile_plan(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     /// Formats the query result as an aligned ASCII table with row count and mutation summary.
     pub fn format_table(&self) -> String {
         let mut out = String::new();

@@ -63,7 +63,75 @@
     return `${us.toFixed(2)}µs`;
   }
 
-  // --- Quick Cypher Presets (Basic + Advanced Phase 3 Cypher) ---
+  function formatBytes(bytes) {
+    if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) return "";
+    const n = Number(bytes);
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  }
+
+  function escapeCypherIdent(name) {
+    return `\`${String(name).replace(/`/g, "``")}\``;
+  }
+
+  function validateParamValue(val, path) {
+    if (val === null || typeof val === "boolean" || typeof val === "string") return null;
+    if (typeof val === "number") {
+      return Number.isFinite(val) ? null : `${path} must be a finite number`;
+    }
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i += 1) {
+        const err = validateParamValue(val[i], `${path}[${i}]`);
+        if (err) return err;
+      }
+      return null;
+    }
+    return `${path} cannot be a nested JSON object`;
+  }
+
+  function parseSmartPropValue(raw) {
+    const trimmed = String(raw).trim();
+    if (trimmed === "") return "";
+    if (trimmed === "true") return true;
+    if (trimmed === "false") return false;
+    if (trimmed === "null") return null;
+    if (
+      /^-?\d+(?:\.\d+)?$/.test(trimmed) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"'))
+    ) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (validateParamValue(parsed, "value") === null) {
+          return parsed;
+        }
+      } catch (_) {
+        // Fall through to plain string
+      }
+    }
+    return trimmed;
+  }
+
+  function csvEscape(value) {
+    const str = value === null || value === undefined ? "" : String(value);
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  }
+
+  function cellToCsvString(cell) {
+    if (!cell) return "";
+    if (cell.kind === "scalar") {
+      if (cell.value === null || cell.value === undefined) return "";
+      if (typeof cell.value === "object") return JSON.stringify(cell.value);
+      return String(cell.value);
+    }
+    return cell.display || "";
+  }
+
+  // --- Quick Cypher Presets (8 Core/Phase 3 + 7 Phase 5 Showcase Presets) ---
   const CYPHER_PRESETS = [
     {
       title: "Full Graph",
@@ -121,9 +189,198 @@
       mode: "explain",
       cypher: "MATCH (p:Person {name: 'Ada Lovelace'}) RETURN p",
     },
+    {
+      title: "PROFILE Aggregation",
+      tag: "PROFILE",
+      desc: "Live per-operator [rows, elapsed_us] on city stats",
+      mode: "query",
+      cypher: "PROFILE MATCH (p:Person)-[:BASED_IN]->(c:City)\nWITH c.name AS city, count(p) AS people, avg(p.score) AS avg_score\nRETURN city, people, avg_score\nORDER BY people DESC",
+    },
+    {
+      title: "All Shortest Paths",
+      tag: "ALL-BFS",
+      desc: "Every minimum-hop KNOWS route from Ada to Nolan",
+      mode: "query",
+      cypher: "MATCH (a:Person {name: 'Ada Lovelace'}), (b:Person {name: 'Christopher Nolan'}),\n      p = allShortestPaths((a)-[:KNOWS*1..5]-(b))\nRETURN length(p) AS hops, [n IN nodes(p) | n.name] AS path",
+    },
+    {
+      title: "Map Projection",
+      tag: "MAP",
+      desc: "Project person attributes with collected technologies",
+      mode: "query",
+      cypher: "MATCH (p:Person)-[:BUILT]->(t:Technology)\nRETURN p { .name, .role, built: collect(t.name) } AS profile\nLIMIT 10",
+    },
+    {
+      title: "REDUCE & Power (^)",
+      tag: "REDUCE",
+      desc: "Fold squared values with exponentiation and REDUCE()",
+      mode: "query",
+      cypher: "UNWIND [1, 2, 3, 4, 5] AS n\nWITH collect(n ^ 2) AS squares\nRETURN squares, reduce(acc = 0.0, x IN squares | acc + x) AS sum_of_squares",
+    },
+    {
+      title: "Correlated CALL",
+      tag: "SUBQUERY",
+      desc: "Compute KNOWS degree per person via CALL { WITH p ... }",
+      mode: "query",
+      cypher: "MATCH (p:Person)\nCALL { WITH p MATCH (p)-[:KNOWS]-(f:Person) RETURN count(f) AS degree }\nRETURN p.name, degree\nORDER BY degree DESC\nLIMIT 8",
+    },
+    {
+      title: "SHOW Introspection",
+      tag: "SHOW",
+      desc: "Inspect live graph node labels via SHOW LABELS",
+      mode: "query",
+      cypher: "SHOW LABELS",
+    },
+    {
+      title: "Parameterized ($name)",
+      tag: "$PARAM",
+      desc: "Bind $name in the Params drawer and traverse neighbors",
+      mode: "query",
+      params: { name: "Ada Lovelace" },
+      cypher: "MATCH (p:Person {name: $name})-[r]-(x)\nRETURN p, r, x",
+    },
   ];
 
-  // --- Scenario display metadata for Benchmarks view ---
+  // --- Searchable Cypher Reference (62 Keywords · 11 Aggregations · 51 Functions) ---
+  const CYPHER_REFERENCE = [
+    // --- 62 Cypher Keywords ---
+    { kind: "keyword", name: "MATCH", group: "Read Clause", desc: "Match graph patterns of nodes and relationships.", snippet: "MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN p, f LIMIT 20", readOnly: true },
+    { kind: "keyword", name: "OPTIONAL", group: "Read Clause", desc: "Left-outer pattern match preserving unmatched rows as null (OPTIONAL MATCH).", snippet: "MATCH (p:Person) OPTIONAL MATCH (p)-[:DIRECTED]->(m:Movie) RETURN p.name, m.title", readOnly: true },
+    { kind: "keyword", name: "WHERE", group: "Filter Clause", desc: "Filter matched patterns, WITH pipelines, or list comprehensions.", snippet: "MATCH (p:Person) WHERE p.score >= 95.0 RETURN p.name, p.score", readOnly: true },
+    { kind: "keyword", name: "RETURN", group: "Projection", desc: "Project final expressions, entities, or aggregates from a query.", snippet: "MATCH (c:City) RETURN c.name AS city, c.country AS country", readOnly: true },
+    { kind: "keyword", name: "WITH", group: "Pipeline", desc: "Chain query segments with projection, aggregation, sorting, and scope reset.", snippet: "MATCH (p:Person)-[:BASED_IN]->(c:City) WITH c.name AS city, count(p) AS n RETURN city, n ORDER BY n DESC", readOnly: true },
+    { kind: "keyword", name: "UNWIND", group: "Pipeline", desc: "Expand a list expression into individual rows.", snippet: "UNWIND [1, 2, 3] AS n RETURN n, n ^ 2 AS sq", readOnly: true },
+    { kind: "keyword", name: "CREATE", group: "Write Clause", desc: "Insert new nodes, relationships, or secondary indexes.", snippet: "CREATE (n:Note {title: 'Hello Graph'}) RETURN n", readOnly: false },
+    { kind: "keyword", name: "MERGE", group: "Write Clause", desc: "Match an existing pattern or create it if absent.", snippet: "MERGE (t:Technology {name: 'WebGPU'}) ON CREATE SET t.year = 2024 RETURN t", readOnly: false },
+    { kind: "keyword", name: "ON", group: "Write Clause", desc: "Attach ON CREATE SET or ON MATCH SET actions to MERGE.", snippet: "MERGE (t:Technology {name: 'Rust'}) ON MATCH SET t.verified = true RETURN t", readOnly: false },
+    { kind: "keyword", name: "SET", group: "Write Clause", desc: "Update node/edge properties (=, +=) or add node labels.", snippet: "MATCH (p:Person {name: 'Ada Lovelace'}) SET p.featured = true RETURN p", readOnly: false },
+    { kind: "keyword", name: "REMOVE", group: "Write Clause", desc: "Remove properties or labels from matched entities.", snippet: "MATCH (p:Person {name: 'Ada Lovelace'}) REMOVE p.featured RETURN p", readOnly: false },
+    { kind: "keyword", name: "DELETE", group: "Write Clause", desc: "Delete relationships or isolated nodes.", snippet: "MATCH (n:Note) DELETE n", readOnly: false },
+    { kind: "keyword", name: "DETACH", group: "Write Clause", desc: "Delete a node along with all incident relationships (DETACH DELETE).", snippet: "MATCH (n:Note) DETACH DELETE n", readOnly: false },
+    { kind: "keyword", name: "FOREACH", group: "Control / Write", desc: "Run updating clauses for each element of a list.", snippet: "MATCH (p:Person {name: 'Ada Lovelace'}) FOREACH (tag IN ['Systems'] | SET p.tag = tag) RETURN p", readOnly: false },
+    { kind: "keyword", name: "CALL", group: "Subquery", desc: "Execute a correlated or uncorrelated subquery block CALL { ... }.", snippet: "MATCH (p:Person) CALL { WITH p MATCH (p)-[:KNOWS]-(f:Person) RETURN count(f) AS deg } RETURN p.name, deg ORDER BY deg DESC LIMIT 8", readOnly: true },
+    { kind: "keyword", name: "UNION", group: "Composition", desc: "Combine and deduplicate results from two queries with identical columns.", snippet: "MATCH (c:City) RETURN c.name AS item UNION MATCH (t:Technology) RETURN t.name AS item", readOnly: true },
+    { kind: "keyword", name: "ALL", group: "Logic / Set", desc: "UNION ALL keeps duplicates; ALL(x IN list WHERE pred) tests universal truth.", snippet: "RETURN all(x IN [2, 4, 6] WHERE x % 2 = 0) AS all_even", readOnly: true },
+    { kind: "keyword", name: "AS", group: "Projection", desc: "Assign an output column or variable alias.", snippet: "MATCH (m:Movie) RETURN m.title AS film, m.rating AS score", readOnly: true },
+    { kind: "keyword", name: "DISTINCT", group: "Projection", desc: "Deduplicate projected rows or aggregate inputs.", snippet: "MATCH (p:Person)-[:BASED_IN]->(c:City) RETURN DISTINCT c.country AS country", readOnly: true },
+    { kind: "keyword", name: "ORDER", group: "Sorting", desc: "Order output rows with ORDER BY.", snippet: "MATCH (p:Person) RETURN p.name, p.score ORDER BY p.score DESC LIMIT 5", readOnly: true },
+    { kind: "keyword", name: "BY", group: "Sorting", desc: "Companion keyword in ORDER BY.", snippet: "MATCH (m:Movie) RETURN m.title, m.released ORDER BY m.released ASC", readOnly: true },
+    { kind: "keyword", name: "ASC", group: "Sorting", desc: "Ascending sort direction (default).", snippet: "MATCH (t:Technology) RETURN t.name, t.year ORDER BY t.year ASC", readOnly: true },
+    { kind: "keyword", name: "ASCENDING", group: "Sorting", desc: "Full-word alias for ASC sort direction.", snippet: "MATCH (t:Technology) RETURN t.name, t.year ORDER BY t.year ASCENDING", readOnly: true },
+    { kind: "keyword", name: "DESC", group: "Sorting", desc: "Descending sort direction.", snippet: "MATCH (t:Technology) RETURN t.name, t.stars ORDER BY t.stars DESC", readOnly: true },
+    { kind: "keyword", name: "DESCENDING", group: "Sorting", desc: "Full-word alias for DESC sort direction.", snippet: "MATCH (t:Technology) RETURN t.name, t.stars ORDER BY t.stars DESCENDING", readOnly: true },
+    { kind: "keyword", name: "SKIP", group: "Pagination", desc: "Skip the first N rows before emitting results.", snippet: "MATCH (p:Person) RETURN p.name ORDER BY p.name SKIP 3 LIMIT 5", readOnly: true },
+    { kind: "keyword", name: "LIMIT", group: "Pagination", desc: "Cap output rows (pushed down early into scans/expands/unwinds).", snippet: "MATCH (p:Person) RETURN p LIMIT 5", readOnly: true },
+    { kind: "keyword", name: "AND", group: "Boolean Logic", desc: "Three-valued logical conjunction.", snippet: "MATCH (p:Person) WHERE p.born >= 1980 AND p.score > 93 RETURN p.name, p.score", readOnly: true },
+    { kind: "keyword", name: "OR", group: "Boolean Logic", desc: "Three-valued logical disjunction.", snippet: "MATCH (c:City) WHERE c.country = 'UK' OR c.country = 'Germany' RETURN c.name", readOnly: true },
+    { kind: "keyword", name: "XOR", group: "Boolean Logic", desc: "Three-valued logical exclusive OR.", snippet: "RETURN (true XOR false) AS t, (true XOR true) AS f", readOnly: true },
+    { kind: "keyword", name: "NOT", group: "Boolean Logic", desc: "Three-valued logical negation.", snippet: "MATCH (p:Person) WHERE NOT p.role = 'Actor' RETURN p.name, p.role", readOnly: true },
+    { kind: "keyword", name: "IS", group: "Null Predicate", desc: "Check nullity via IS NULL or IS NOT NULL.", snippet: "MATCH (p:Person) OPTIONAL MATCH (p)-[:DIRECTED]->(m:Movie) WHERE m IS NOT NULL RETURN p.name, m.title", readOnly: true },
+    { kind: "keyword", name: "NULL", group: "Literal", desc: "Missing/unknown Cypher null literal.", snippet: "RETURN coalesce(null, 'fallback') AS result", readOnly: true },
+    { kind: "keyword", name: "TRUE", group: "Literal", desc: "Boolean true literal.", snippet: "MATCH (p:Person) WHERE p.active = true RETURN count(p) AS active_people", readOnly: true },
+    { kind: "keyword", name: "FALSE", group: "Literal", desc: "Boolean false literal.", snippet: "RETURN false OR true AS val", readOnly: true },
+    { kind: "keyword", name: "IN", group: "List / Loop", desc: "Membership check (x IN list) or iterator binding in comprehensions/REDUCE/FOREACH.", snippet: "MATCH (c:City) WHERE c.name IN ['London', 'Berlin'] RETURN c", readOnly: true },
+    { kind: "keyword", name: "CONTAINS", group: "String Predicate", desc: "Case-sensitive substring predicate.", snippet: "MATCH (p:Person) WHERE p.role CONTAINS 'Architect' RETURN p.name, p.role", readOnly: true },
+    { kind: "keyword", name: "STARTS", group: "String Predicate", desc: "Prefix predicate (STARTS WITH).", snippet: "MATCH (p:Person) WHERE p.name STARTS WITH 'A' RETURN p.name", readOnly: true },
+    { kind: "keyword", name: "ENDS", group: "String Predicate", desc: "Suffix predicate (ENDS WITH).", snippet: "MATCH (t:Technology) WHERE t.name ENDS WITH 'Kernel' RETURN t.name", readOnly: true },
+    { kind: "keyword", name: "CASE", group: "Conditional", desc: "Simple or searched conditional expression CASE ... WHEN ... THEN ... ELSE ... END.", snippet: "MATCH (m:Movie) RETURN m.title, CASE WHEN m.rating >= 8.7 THEN 'Top' ELSE 'Great' END AS tier", readOnly: true },
+    { kind: "keyword", name: "WHEN", group: "Conditional", desc: "Branch condition inside CASE.", snippet: "UNWIND [1, 2, 3] AS n RETURN n, CASE n WHEN 1 THEN 'one' ELSE 'other' END AS label", readOnly: true },
+    { kind: "keyword", name: "THEN", group: "Conditional", desc: "Branch result expression inside CASE.", snippet: "RETURN CASE WHEN 10 > 5 THEN 'yes' ELSE 'no' END AS check", readOnly: true },
+    { kind: "keyword", name: "ELSE", group: "Conditional", desc: "Default fallback branch inside CASE.", snippet: "RETURN CASE WHEN false THEN 'a' ELSE 'fallback' END AS out", readOnly: true },
+    { kind: "keyword", name: "END", group: "Conditional", desc: "Closes a CASE expression.", snippet: "RETURN CASE WHEN true THEN 1 ELSE 0 END AS bit", readOnly: true },
+    { kind: "keyword", name: "EXISTS", group: "Predicate", desc: "Pattern existence probe EXISTS((a)-[:R]->(b)) or non-null check EXISTS(n.prop).", snippet: "MATCH (p:Person) WHERE EXISTS((p)-[:BUILT]->(:Technology)) RETURN p.name", readOnly: true },
+    { kind: "keyword", name: "ANY", group: "List Quantifier", desc: "True if at least one list element satisfies the predicate.", snippet: "RETURN any(x IN [1, 3, 4] WHERE x % 2 = 0) AS has_even", readOnly: true },
+    { kind: "keyword", name: "NONE", group: "List Quantifier", desc: "True if zero list elements satisfy the predicate.", snippet: "RETURN none(x IN [1, 3, 5] WHERE x % 2 = 0) AS no_evens", readOnly: true },
+    { kind: "keyword", name: "SINGLE", group: "List Quantifier", desc: "True if exactly one list element satisfies the predicate.", snippet: "RETURN single(x IN [1, 2, 3] WHERE x = 2) AS exactly_one", readOnly: true },
+    { kind: "keyword", name: "REDUCE", group: "List Fold", desc: "Fold a list left-to-right: REDUCE(acc = init, x IN list | expr).", snippet: "RETURN reduce(total = 0, x IN range(1, 10) | total + x) AS sum_1_to_10", readOnly: true },
+    { kind: "keyword", name: "SHORTESTPATH", group: "Path Search", desc: "BFS single shortest path between two bound endpoints.", snippet: "MATCH p = shortestPath((a:Person {name: 'Ada Lovelace'})-[:KNOWS*1..6]-(b:Person {name: 'Christopher Nolan'})) RETURN p", readOnly: true },
+    { kind: "keyword", name: "ALLSHORTESTPATHS", group: "Path Search", desc: "BFS returning every minimum-length path between endpoints.", snippet: "MATCH (a:Person {name: 'Ada Lovelace'}), (b:Person {name: 'Christopher Nolan'}), p = allShortestPaths((a)-[:KNOWS*1..5]-(b)) RETURN length(p) AS hops, [n IN nodes(p) | n.name] AS path", readOnly: true },
+    { kind: "keyword", name: "EXPLAIN", group: "Diagnostics", desc: "Compile and display the physical query plan without executing mutations.", snippet: "EXPLAIN MATCH (p:Person {name: 'Ada Lovelace'}) RETURN p", readOnly: true },
+    { kind: "keyword", name: "PROFILE", group: "Diagnostics", desc: "Execute query and capture per-operator [rows=N, elapsed_us=T] metrics.", snippet: "PROFILE MATCH (p:Person)-[:BASED_IN]->(c:City) RETURN c.name, count(p) AS people", readOnly: true },
+    { kind: "keyword", name: "INDEX", group: "Index DDL", desc: "Create or drop a secondary equality index: CREATE INDEX FOR (n:L) ON (n.p).", snippet: "CREATE INDEX IF NOT EXISTS FOR (p:Person) ON (p.name)", readOnly: false },
+    { kind: "keyword", name: "DROP", group: "Index DDL", desc: "Drop an existing secondary property index.", snippet: "DROP INDEX IF EXISTS FOR (p:Person) ON (p.name)", readOnly: false },
+    { kind: "keyword", name: "FOR", group: "Index DDL", desc: "Specifies the node pattern target in CREATE/DROP INDEX.", snippet: "CREATE INDEX IF NOT EXISTS FOR (c:City) ON (c.name)", readOnly: false },
+    { kind: "keyword", name: "IF", group: "Index DDL", desc: "Conditional DDL guard (IF NOT EXISTS / IF EXISTS).", snippet: "DROP INDEX IF EXISTS FOR (c:City) ON (c.name)", readOnly: false },
+    { kind: "keyword", name: "SHOW", group: "Introspection", desc: "Inspect live schema metadata: SHOW INDEXES | LABELS | RELATIONSHIP TYPES.", snippet: "SHOW LABELS", readOnly: true },
+    { kind: "keyword", name: "INDEXES", group: "Introspection", desc: "List all active secondary property indexes (SHOW INDEXES).", snippet: "SHOW INDEXES", readOnly: true },
+    { kind: "keyword", name: "LABELS", group: "Introspection", desc: "List all live node labels and counts (SHOW LABELS).", snippet: "SHOW LABELS", readOnly: true },
+    { kind: "keyword", name: "RELATIONSHIP", group: "Introspection", desc: "Used in SHOW RELATIONSHIP TYPES.", snippet: "SHOW RELATIONSHIP TYPES", readOnly: true },
+    { kind: "keyword", name: "TYPES", group: "Introspection", desc: "List all live relationship types and counts (SHOW RELATIONSHIP TYPES).", snippet: "SHOW RELATIONSHIP TYPES", readOnly: true },
+
+    // --- 11 Aggregations ---
+    { kind: "aggregation", name: "COUNT(*)", group: "Aggregate", desc: "Counts all rows in each group including nulls.", snippet: "MATCH (p:Person) RETURN count(*) AS total_people", readOnly: true },
+    { kind: "aggregation", name: "COUNT([DISTINCT] expr)", group: "Aggregate", desc: "Counts non-null evaluations of expr per group.", snippet: "MATCH (p:Person)-[:BASED_IN]->(c:City) RETURN c.name, count(p) AS people ORDER BY people DESC", readOnly: true },
+    { kind: "aggregation", name: "SUM([DISTINCT] expr)", group: "Aggregate", desc: "Sums numeric non-null values per group.", snippet: "MATCH (t:Technology) RETURN sum(t.stars) AS total_stars", readOnly: true },
+    { kind: "aggregation", name: "AVG([DISTINCT] expr)", group: "Aggregate", desc: "Arithmetic mean of numeric non-null values.", snippet: "MATCH (p:Person) RETURN round(avg(p.score), 2) AS avg_score", readOnly: true },
+    { kind: "aggregation", name: "MIN(expr)", group: "Aggregate", desc: "Minimum non-null value in the group.", snippet: "MATCH (m:Movie) RETURN min(m.released) AS earliest_year", readOnly: true },
+    { kind: "aggregation", name: "MAX(expr)", group: "Aggregate", desc: "Maximum non-null value in the group.", snippet: "MATCH (m:Movie) RETURN max(m.rating) AS top_rating", readOnly: true },
+    { kind: "aggregation", name: "COLLECT([DISTINCT] expr)", group: "Aggregate", desc: "Collects non-null values into a list per group.", snippet: "MATCH (p:Person)-[:BASED_IN]->(c:City) RETURN c.name, collect(p.name) AS residents", readOnly: true },
+    { kind: "aggregation", name: "stDev([DISTINCT] expr)", group: "Statistics", desc: "Sample standard deviation (n - 1 denominator, Welford algorithm).", snippet: "MATCH (p:Person) RETURN round(stDev(p.score), 3) AS sample_sd", readOnly: true },
+    { kind: "aggregation", name: "stDevP([DISTINCT] expr)", group: "Statistics", desc: "Population standard deviation (n denominator).", snippet: "MATCH (p:Person) RETURN round(stDevP(p.score), 3) AS pop_sd", readOnly: true },
+    { kind: "aggregation", name: "percentileDisc([DISTINCT] expr, p)", group: "Statistics", desc: "Nearest-rank discrete percentile for p in [0.0, 1.0].", snippet: "MATCH (p:Person) RETURN percentileDisc(p.score, 0.5) AS median_disc, percentileDisc(p.score, 0.9) AS p90", readOnly: true },
+    { kind: "aggregation", name: "percentileCont([DISTINCT] expr, p)", group: "Statistics", desc: "Linearly interpolated continuous percentile for p in [0.0, 1.0].", snippet: "MATCH (p:Person) RETURN percentileCont(p.score, 0.5) AS median_cont", readOnly: true },
+
+    // --- 51 Built-in Functions ---
+    // Entity & Metadata (6)
+    { kind: "function", name: "id(entity)", group: "Entity", desc: "Returns the dense u64 numeric ID of a node or relationship.", snippet: "MATCH (p:Person) RETURN id(p) AS id, p.name LIMIT 8", readOnly: true },
+    { kind: "function", name: "elementId(entity)", group: "Entity", desc: "Returns canonical string element identifier ('node:N' or 'rel:N').", snippet: "MATCH (p:Person) RETURN elementId(p) AS eid, p.name LIMIT 5", readOnly: true },
+    { kind: "function", name: "labels(node)", group: "Entity", desc: "Returns the list of labels on a node.", snippet: "MATCH (n) RETURN DISTINCT labels(n) AS lbls", readOnly: true },
+    { kind: "function", name: "type(rel)", group: "Entity", desc: "Returns the relationship type string of an edge.", snippet: "MATCH ()-[r]->() RETURN DISTINCT type(r) AS rel_type", readOnly: true },
+    { kind: "function", name: "keys(entityOrMap)", group: "Entity", desc: "Returns property key names of a node, edge, or map.", snippet: "MATCH (p:Person {name: 'Ada Lovelace'}) RETURN keys(p) AS prop_keys", readOnly: true },
+    { kind: "function", name: "properties(entityOrMap)", group: "Entity", desc: "Returns a map of all properties on a node, edge, or map.", snippet: "MATCH (p:Person {name: 'Ada Lovelace'}) RETURN properties(p) AS props", readOnly: true },
+    // Size & Path (7)
+    { kind: "function", name: "size(listOrStringOrPath)", group: "Size & Path", desc: "Returns length of a list, character count of a string, or hops of a path.", snippet: "MATCH (p:Person) RETURN p.name, size(p.name) AS chars ORDER BY chars DESC LIMIT 6", readOnly: true },
+    { kind: "function", name: "isEmpty(listOrStrOrMap)", group: "Size & Path", desc: "Returns true if a list, string, or map has zero elements.", snippet: "RETURN isEmpty([]) AS empty_list, isEmpty('') AS empty_str, isEmpty({}) AS empty_map", readOnly: true },
+    { kind: "function", name: "length(path)", group: "Size & Path", desc: "Returns the number of relationships in a path.", snippet: "MATCH p = (a:Person {name: 'Ada Lovelace'})-[:KNOWS*1..2]->(b:Person) RETURN b.name, length(p) AS hops", readOnly: true },
+    { kind: "function", name: "nodes(path)", group: "Size & Path", desc: "Returns the ordered list of nodes along a path.", snippet: "MATCH p = shortestPath((a:Person {name: 'Ada Lovelace'})-[:KNOWS*1..6]-(b:Person {name: 'Christopher Nolan'})) RETURN [n IN nodes(p) | n.name] AS stops", readOnly: true },
+    { kind: "function", name: "relationships(path)", group: "Size & Path", desc: "Returns the ordered list of edges along a path.", snippet: "MATCH p = shortestPath((a:Person {name: 'Ada Lovelace'})-[:KNOWS*1..6]-(b:Person {name: 'Christopher Nolan'})) RETURN [r IN relationships(p) | type(r)] AS rels", readOnly: true },
+    { kind: "function", name: "startNode(rel)", group: "Size & Path", desc: "Returns the source node of a directed relationship.", snippet: "MATCH ()-[r:DIRECTED]->() RETURN startNode(r).name AS director, endNode(r).title AS movie", readOnly: true },
+    { kind: "function", name: "endNode(rel)", group: "Size & Path", desc: "Returns the destination node of a directed relationship.", snippet: "MATCH ()-[r:BUILT]->() RETURN startNode(r).name AS builder, endNode(r).name AS tech", readOnly: true },
+    // List & Utility (6)
+    { kind: "function", name: "head(list)", group: "List", desc: "Returns the first element of a list, or null if empty.", snippet: "RETURN head(['Rust', 'Cypher', 'LLVM']) AS first", readOnly: true },
+    { kind: "function", name: "last(list)", group: "List", desc: "Returns the final element of a list, or null if empty.", snippet: "RETURN last(['Rust', 'Cypher', 'LLVM']) AS final", readOnly: true },
+    { kind: "function", name: "tail(list)", group: "List", desc: "Returns all elements except the first.", snippet: "RETURN tail([10, 20, 30, 40]) AS rest", readOnly: true },
+    { kind: "function", name: "range(start, end [, step])", group: "List", desc: "Generates an inclusive integer list from start to end.", snippet: "RETURN range(0, 10, 2) AS evens", readOnly: true },
+    { kind: "function", name: "reverse(listOrString)", group: "List", desc: "Reverses a list or Unicode string.", snippet: "RETURN reverse([1, 2, 3]) AS rev_list, reverse('Cypher') AS rev_str", readOnly: true },
+    { kind: "function", name: "coalesce(a, b, ...)", group: "Utility", desc: "Returns the first non-null argument.", snippet: "MATCH (p:Person) OPTIONAL MATCH (p)-[:DIRECTED]->(m:Movie) RETURN p.name, coalesce(m.title, 'None') AS film LIMIT 10", readOnly: true },
+    // Type Conversion (7)
+    { kind: "function", name: "toInteger(val)", group: "Conversion", desc: "Converts number, bool, or numeric string to Integer (errors on unsupported types).", snippet: "RETURN toInteger('42') AS i, toInteger(9.8) AS trunc", readOnly: true },
+    { kind: "function", name: "toIntegerOrNull(val)", group: "Conversion", desc: "Safely converts any value to Integer, returning null instead of error.", snippet: "RETURN toIntegerOrNull('123') AS ok, toIntegerOrNull('abc') AS bad", readOnly: true },
+    { kind: "function", name: "toFloat(val)", group: "Conversion", desc: "Converts Integer or numeric string to Float.", snippet: "RETURN toFloat('3.14159') AS f, toFloat(7) AS from_int", readOnly: true },
+    { kind: "function", name: "toFloatOrNull(val)", group: "Conversion", desc: "Safely converts any value to Float, returning null on failure.", snippet: "RETURN toFloatOrNull('98.5') AS ok, toFloatOrNull(true) AS bad", readOnly: true },
+    { kind: "function", name: "toString(val)", group: "Conversion", desc: "Converts scalar int, float, bool, or string to String.", snippet: "MATCH (m:Movie) RETURN m.title + ' (' + toString(m.released) + ')' AS label", readOnly: true },
+    { kind: "function", name: "toBoolean(val)", group: "Conversion", desc: "Converts bool, int, or 'true'/'false' string to Boolean.", snippet: "RETURN toBoolean('true') AS t, toBoolean('false') AS f", readOnly: true },
+    { kind: "function", name: "toBooleanOrNull(val)", group: "Conversion", desc: "Safely converts any value to Boolean, returning null on failure.", snippet: "RETURN toBooleanOrNull('TRUE') AS ok, toBooleanOrNull('maybe') AS bad", readOnly: true },
+    // String (10)
+    { kind: "function", name: "toLower(str)", group: "String", desc: "Converts string to lowercase.", snippet: "MATCH (c:City) RETURN toLower(c.name) AS lower_city", readOnly: true },
+    { kind: "function", name: "toUpper(str)", group: "String", desc: "Converts string to uppercase.", snippet: "MATCH (c:City) RETURN toUpper(c.country) AS upper_country", readOnly: true },
+    { kind: "function", name: "trim(str)", group: "String", desc: "Strips leading and trailing whitespace.", snippet: "RETURN trim('  Rust Graph DB  ') AS trimmed", readOnly: true },
+    { kind: "function", name: "ltrim(str)", group: "String", desc: "Strips leading whitespace.", snippet: "RETURN ltrim('   leading') AS out", readOnly: true },
+    { kind: "function", name: "rtrim(str)", group: "String", desc: "Strips trailing whitespace.", snippet: "RETURN rtrim('trailing   ') AS out", readOnly: true },
+    { kind: "function", name: "replace(str, search, repl)", group: "String", desc: "Replaces all occurrences of search with repl.", snippet: "RETURN replace('Rust Graph DB', ' ', '_') AS slug", readOnly: true },
+    { kind: "function", name: "split(str, delim)", group: "String", desc: "Splits a string into a list by delimiter.", snippet: "MATCH (p:Person) RETURN split(p.name, ' ') AS parts LIMIT 6", readOnly: true },
+    { kind: "function", name: "substring(str, start [, len])", group: "String", desc: "Extracts Unicode substring starting at 0-based index.", snippet: "RETURN substring('RustGraphDB', 4, 5) AS mid", readOnly: true },
+    { kind: "function", name: "left(str, len)", group: "String", desc: "Returns the leftmost len characters of a string.", snippet: "RETURN left('RustGraphDB', 4) AS prefix", readOnly: true },
+    { kind: "function", name: "right(str, len)", group: "String", desc: "Returns the rightmost len characters of a string.", snippet: "RETURN right('RustGraphDB', 7) AS suffix", readOnly: true },
+    // Math & Time (15)
+    { kind: "function", name: "abs(num)", group: "Math", desc: "Returns the absolute value of a number.", snippet: "RETURN abs(-42) AS pos_int, abs(-3.5) AS pos_flt", readOnly: true },
+    { kind: "function", name: "ceil(num)", group: "Math", desc: "Smallest integer >= num as Float.", snippet: "RETURN ceil(3.14) AS c", readOnly: true },
+    { kind: "function", name: "floor(num)", group: "Math", desc: "Largest integer <= num as Float.", snippet: "RETURN floor(3.99) AS f", readOnly: true },
+    { kind: "function", name: "round(num [, precision])", group: "Math", desc: "Rounds a number to nearest integer or decimal precision.", snippet: "RETURN round(pi(), 4) AS pi4", readOnly: true },
+    { kind: "function", name: "sqrt(num)", group: "Math", desc: "Square root of a number.", snippet: "RETURN sqrt(144) AS root", readOnly: true },
+    { kind: "function", name: "sign(num)", group: "Math", desc: "Signum (-1, 0, or 1) of a number.", snippet: "RETURN sign(-7) AS neg, sign(0) AS z, sign(9.2) AS pos", readOnly: true },
+    { kind: "function", name: "e()", group: "Math", desc: "Returns Euler's constant e (~2.71828).", snippet: "RETURN round(e(), 6) AS euler", readOnly: true },
+    { kind: "function", name: "pi()", group: "Math", desc: "Returns mathematical constant pi (~3.14159).", snippet: "RETURN round(pi(), 6) AS pi_val", readOnly: true },
+    { kind: "function", name: "log(num)", group: "Math", desc: "Natural logarithm ln(num).", snippet: "RETURN round(log(e()), 6) AS ln_e", readOnly: true },
+    { kind: "function", name: "log10(num)", group: "Math", desc: "Base-10 logarithm log10(num).", snippet: "RETURN log10(1000) AS l10", readOnly: true },
+    { kind: "function", name: "exp(num)", group: "Math", desc: "Exponential function e^num.", snippet: "RETURN round(exp(1), 6) AS exp1", readOnly: true },
+    { kind: "function", name: "sin(num)", group: "Math", desc: "Sine of angle in radians.", snippet: "RETURN round(sin(pi() / 2), 6) AS sin_half_pi", readOnly: true },
+    { kind: "function", name: "cos(num)", group: "Math", desc: "Cosine of angle in radians.", snippet: "RETURN round(cos(0), 6) AS cos_zero", readOnly: true },
+    { kind: "function", name: "tan(num)", group: "Math", desc: "Tangent of angle in radians.", snippet: "RETURN round(tan(pi() / 4), 6) AS tan_quarter_pi", readOnly: true },
+    { kind: "function", name: "timestamp()", group: "Time", desc: "Current Unix epoch time in milliseconds.", snippet: "RETURN timestamp() AS now_ms", readOnly: true },
+  ];
+
+  // --- Scenario display metadata for Benchmarks view (24 scenarios) ---
   const SCENARIO_META = {
     write_single_node: { name: "Single Node Write", category: "Writes" },
     write_single_edge: { name: "Single Edge Write", category: "Writes" },
@@ -142,10 +399,13 @@
     query_unwind_case: { name: "UNWIND + CASE (200 items, LIMIT 50)", category: "Cypher Advanced" },
     query_shortest_path: { name: "shortestPath BFS 1..5 (10k graph)", category: "Cypher Advanced" },
     query_merge_upsert: { name: "MERGE Upsert ON CREATE/MATCH (10k graph)", category: "Cypher Advanced" },
+    query_all_shortest_paths: { name: "allShortestPaths BFS 1..4 (10k graph)", category: "Cypher Advanced" },
+    query_reduce_map_projection: { name: "REDUCE + Map Projection (10k graph)", category: "Cypher Advanced" },
     wal_single_fsync_on: { name: "WAL Single Write (fsync=on)", category: "WAL Durability" },
     wal_single_fsync_off: { name: "WAL Single Write (fsync=off)", category: "WAL Durability" },
     wal_batch_10k_fsync_on: { name: "WAL Batch 10k Nodes (fsync=on)", category: "WAL Durability" },
     wal_batch_10k_fsync_off: { name: "WAL Batch 10k Nodes (fsync=off)", category: "WAL Durability" },
+    wal_compaction_10k: { name: "WAL Compaction (10k -> 2k live)", category: "WAL Durability" },
   };
   const CATEGORY_ORDER = [
     "Writes",
@@ -159,10 +419,11 @@
   // Force-Directed HiDPI HTML5 Canvas Graph Renderer
   // =========================================================================
   class GraphViewport {
-    constructor(canvas, onSelect) {
+    constructor(canvas, onSelect, onNodeDblClick) {
       this.canvas = canvas;
       this.ctx = canvas.getContext("2d");
       this.onSelect = onSelect;
+      this.onNodeDblClick = onNodeDblClick;
 
       this.nodes = [];
       this.edges = [];
@@ -240,6 +501,24 @@
         this.nodeById.set(n.id, n);
       }
 
+      this._rebuildEdges(rawEdges);
+
+      this.selected = null;
+      this.hovered = null;
+      if (this.onSelect) this.onSelect(null);
+
+      // Warm-run a few physics steps synchronously so initial layout looks immediately balanced.
+      this.reheat(1.0);
+      if (this.nodes.length > 0 && prevPositions.size === 0) {
+        for (let i = 0; i < 45; i += 1) {
+          this._stepPhysics();
+        }
+      }
+      this.fitView();
+      this._ensureLoop();
+    }
+
+    _rebuildEdges(rawEdges) {
       // Compute parallel edge curvature offsets so multi-edges never overlap.
       const pairGroups = new Map();
       const filteredEdges = rawEdges.filter((e) => this.nodeById.has(e.src) && this.nodeById.has(e.dst));
@@ -275,20 +554,156 @@
           curveOffset,
         };
       });
+    }
 
-      this.selected = null;
-      this.hovered = null;
-      if (this.onSelect) this.onSelect(null);
+    mergeGraph(graphPayload, anchorNodeId = null) {
+      const incomingNodes = (graphPayload && graphPayload.nodes) ? graphPayload.nodes : [];
+      const incomingEdges = (graphPayload && graphPayload.edges) ? graphPayload.edges : [];
 
-      // Warm-run a few physics steps synchronously so initial layout looks immediately balanced.
-      this.reheat(1.0);
-      if (this.nodes.length > 0 && prevPositions.size === 0) {
-        for (let i = 0; i < 45; i += 1) {
-          this._stepPhysics();
+      const anchor = anchorNodeId !== null ? this.nodeById.get(anchorNodeId) : null;
+      const newNodes = [];
+      let addedNodes = 0;
+
+      for (const raw of incomingNodes) {
+        const existing = this.nodeById.get(raw.id);
+        if (existing) {
+          existing.labels = raw.labels || [];
+          existing.properties = raw.properties || {};
+          existing.color = colorForLabel(existing.labels[0]);
+          existing.displayTitle = nodeDisplayTitle(existing);
+        } else {
+          newNodes.push(raw);
         }
       }
-      this.fitView();
-      this._ensureLoop();
+
+      const spawnRadius = anchor ? 135 : Math.max(120, Math.sqrt(Math.max(this.nodes.length + newNodes.length, 1)) * 52);
+      const cx = anchor ? anchor.x : 0;
+      const cy = anchor ? anchor.y : 0;
+      const baseAngle = Math.random() * Math.PI * 2;
+
+      newNodes.forEach((raw, idx) => {
+        const angle = baseAngle + (idx / Math.max(newNodes.length, 1)) * Math.PI * 2;
+        const jitter = ((idx * 29) % 17) - 8;
+        const nodeObj = {
+          ...raw,
+          x: cx + Math.cos(angle) * spawnRadius + jitter,
+          y: cy + Math.sin(angle) * spawnRadius - jitter,
+          vx: 0,
+          vy: 0,
+          color: colorForLabel(raw.labels && raw.labels[0]),
+          displayTitle: nodeDisplayTitle(raw),
+        };
+        this.nodes.push(nodeObj);
+        this.nodeById.set(nodeObj.id, nodeObj);
+        addedNodes += 1;
+      });
+
+      const edgeMap = new Map();
+      for (const e of this.edges) {
+        edgeMap.set(e.id, e);
+      }
+      let addedEdges = 0;
+      for (const raw of incomingEdges) {
+        if (!this.nodeById.has(raw.src) || !this.nodeById.has(raw.dst)) continue;
+        if (!edgeMap.has(raw.id)) {
+          addedEdges += 1;
+        }
+        edgeMap.set(raw.id, raw);
+      }
+
+      this._rebuildEdges(Array.from(edgeMap.values()));
+
+      // Refresh selection pointer if currently selected item was updated
+      if (this.selected) {
+        if (this.selected.kind === "node") {
+          const updated = this.nodeById.get(this.selected.data.id);
+          this.selected = updated ? { kind: "node", data: updated } : null;
+        } else {
+          const updated = this.edges.find((e) => e.id === this.selected.data.id);
+          this.selected = updated ? { kind: "edge", data: updated } : null;
+        }
+      }
+
+      if (addedNodes > 0 || addedEdges > 0) {
+        this.reheat(0.5);
+      } else {
+        this.render();
+      }
+      return {
+        addedNodes,
+        addedEdges,
+        totalNodes: this.nodes.length,
+        totalEdges: this.edges.length,
+      };
+    }
+
+    updateNodeData(nodeDto) {
+      const existing = this.nodeById.get(nodeDto.id);
+      if (!existing) return null;
+      existing.labels = nodeDto.labels || [];
+      existing.properties = nodeDto.properties || {};
+      existing.color = colorForLabel(existing.labels[0]);
+      existing.displayTitle = nodeDisplayTitle(existing);
+      if (this.selected && this.selected.kind === "node" && this.selected.data.id === existing.id) {
+        this.selected = { kind: "node", data: existing };
+      }
+      this.render();
+      return existing;
+    }
+
+    updateEdgeData(edgeDto) {
+      const idx = this.edges.findIndex((e) => e.id === edgeDto.id);
+      if (idx < 0) return null;
+      const updated = {
+        ...this.edges[idx],
+        rel_type: edgeDto.rel_type,
+        properties: edgeDto.properties || {},
+      };
+      this.edges[idx] = updated;
+      if (this.selected && this.selected.kind === "edge" && this.selected.data.id === updated.id) {
+        this.selected = { kind: "edge", data: updated };
+      }
+      this.render();
+      return updated;
+    }
+
+    removeNodeById(nodeId) {
+      this.nodes = this.nodes.filter((n) => n.id !== nodeId);
+      this.nodeById.delete(nodeId);
+      const remainingEdges = this.edges.filter((e) => e.src !== nodeId && e.dst !== nodeId);
+      this._rebuildEdges(remainingEdges);
+      if (this.selected && this.selected.kind === "node" && this.selected.data.id === nodeId) {
+        this.selected = null;
+      }
+      if (this.hovered && this.hovered.kind === "node" && this.hovered.data.id === nodeId) {
+        this.hovered = null;
+      }
+      this.render();
+    }
+
+    removeEdgeById(edgeId) {
+      const remainingEdges = this.edges.filter((e) => e.id !== edgeId);
+      this._rebuildEdges(remainingEdges);
+      if (this.selected && this.selected.kind === "edge" && this.selected.data.id === edgeId) {
+        this.selected = null;
+      }
+      if (this.hovered && this.hovered.kind === "edge" && this.hovered.data.id === edgeId) {
+        this.hovered = null;
+      }
+      this.render();
+    }
+
+    exportPngDataUrl() {
+      const off = document.createElement("canvas");
+      off.width = this.canvas.width;
+      off.height = this.canvas.height;
+      const octx = off.getContext("2d");
+      if (!octx) return this.canvas.toDataURL("image/png");
+      const bg = window.getComputedStyle(document.documentElement).getPropertyValue("--bg-canvas").trim() || "#090c12";
+      octx.fillStyle = bg;
+      octx.fillRect(0, 0, off.width, off.height);
+      octx.drawImage(this.canvas, 0, 0);
+      return off.toDataURL("image/png");
     }
 
     reheat(amount = 1.0) {
@@ -561,20 +976,25 @@
 
       const edgeStroke = isDark ? "rgba(148, 163, 184, 0.42)" : "rgba(71, 85, 105, 0.40)";
       const edgeHighlight = "#818cf8";
-      const labelBg = isDark ? "rgba(13, 17, 26, 0.88)" : "rgba(255, 255, 255, 0.92)";
-      const labelBorder = isDark ? "rgba(148, 163, 184, 0.25)" : "rgba(15, 23, 42, 0.16)";
+      const labelBg = isDark ? "rgba(13, 17, 26, 0.78)" : "rgba(255, 255, 255, 0.86)";
+      const labelBorder = isDark ? "rgba(148, 163, 184, 0.22)" : "rgba(15, 23, 42, 0.14)";
       const labelText = isDark ? "#cbd5e1" : "#334155";
       const nodeLabelColor = isDark ? "#e2e8f0" : "#0f172a";
 
-      // 1. Draw Edges
+      // 1. Draw Edges (render hovered/selected edges last so active pills stay crisp on top)
+      const regularEdges = [];
+      const activeEdges = [];
       for (let i = 0; i < this.edges.length; i += 1) {
         const edge = this.edges[i];
-        const geom = this._edgeGeometry(edge);
-        if (!geom) continue;
-
         const isSelected = this.selected && this.selected.kind === "edge" && this.selected.data.id === edge.id;
         const isHovered = this.hovered && this.hovered.kind === "edge" && this.hovered.data.id === edge.id;
-        const active = isSelected || isHovered;
+        if (isSelected || isHovered) activeEdges.push(edge);
+        else regularEdges.push(edge);
+      }
+
+      const drawEdge = (edge, active) => {
+        const geom = this._edgeGeometry(edge);
+        if (!geom) return;
 
         ctx.save();
         ctx.strokeStyle = active ? edgeHighlight : edgeStroke;
@@ -609,20 +1029,23 @@
           this._drawArrowhead(ctx, targetX, targetY, angle, 8);
         }
 
-        // Relationship type pill at edge midpoint (only when zoom is readable)
-        if (this.scale >= 0.45) {
+        // Relationship type pill at edge midpoint:
+        // Hide tiny edge labels when zoomed out (scale < 0.52), while always showing hovered/selected edges.
+        if (active || this.scale >= 0.52) {
+          const pillAlpha = active ? 1 : Math.min(1, 0.35 + ((this.scale - 0.52) / 0.18) * 0.65);
+          ctx.globalAlpha = pillAlpha;
           ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
           const text = edge.rel_type;
           const tw = ctx.measureText(text).width;
-          const pw = tw + 10;
-          const ph = 15;
+          const pw = tw + 12;
+          const ph = 16;
           const rx = geom.labelX - pw / 2;
           const ry = geom.labelY - ph / 2;
 
           ctx.fillStyle = active ? "#6366f1" : labelBg;
           ctx.strokeStyle = active ? "#818cf8" : labelBorder;
           ctx.lineWidth = 1;
-          this._roundRect(ctx, rx, ry, pw, ph, 4);
+          this._roundRect(ctx, rx, ry, pw, ph, 7);
           ctx.fill();
           ctx.stroke();
 
@@ -632,6 +1055,13 @@
           ctx.fillText(text, geom.labelX, geom.labelY + 0.5);
         }
         ctx.restore();
+      };
+
+      for (let i = 0; i < regularEdges.length; i += 1) {
+        drawEdge(regularEdges[i], false);
+      }
+      for (let i = 0; i < activeEdges.length; i += 1) {
+        drawEdge(activeEdges[i], true);
       }
 
       // 2. Draw Nodes
@@ -806,6 +1236,15 @@
         }
       });
 
+      this.canvas.addEventListener("dblclick", (evt) => {
+        const { sx, sy } = this._canvasCoords(evt);
+        const world = this.screenToWorld(sx, sy);
+        const hit = this._hitTest(world.x, world.y);
+        if (hit && hit.kind === "node" && this.onNodeDblClick) {
+          this.onNodeDblClick(hit.data);
+        }
+      });
+
       this.canvas.addEventListener("wheel", (evt) => {
         evt.preventDefault();
         const { sx, sy } = this._canvasCoords(evt);
@@ -823,12 +1262,17 @@
     lastQueryResp: null,
     lastRawJson: {},
     lastPlan: "",
+    lastPlanIsProfile: false,
     activeTab: "graph",
     tableSort: { col: -1, asc: true },
     benchmarks: null,
     benchMetric: "throughput", // "throughput" | "latency"
     clearArmedTimer: null,
+    inspectDeleteTimer: null,
     queryInFlight: false,
+    paramsOpen: false,
+    refCategory: "all",
+    refQuery: "",
     history: [],
   };
 
@@ -840,10 +1284,12 @@
     storageBadge: document.getElementById("storage-badge"),
     storageBadgeText: document.getElementById("storage-badge-text"),
     btnFlush: document.getElementById("btn-flush"),
+    btnCompact: document.getElementById("btn-compact"),
     btnSeed: document.getElementById("btn-seed"),
     btnEmptySeed: document.getElementById("btn-empty-seed"),
     btnClear: document.getElementById("btn-clear"),
     btnClearLabel: document.getElementById("btn-clear-label"),
+    btnRef: document.getElementById("btn-ref"),
     btnTheme: document.getElementById("btn-theme"),
     iconSun: document.getElementById("icon-sun"),
     iconMoon: document.getElementById("icon-moon"),
@@ -860,10 +1306,17 @@
     sidebarPresets: document.getElementById("sidebar-presets"),
 
     historySelect: document.getElementById("history-select"),
+    btnToggleParams: document.getElementById("btn-toggle-params"),
+    paramsStatusDot: document.getElementById("params-status-dot"),
+    paramsDrawer: document.getElementById("params-drawer"),
+    paramsValidation: document.getElementById("params-validation"),
+    btnParamsClear: document.getElementById("btn-params-clear"),
+    paramsInput: document.getElementById("params-input"),
     telemetryBadge: document.getElementById("telemetry-badge"),
     cypherInput: document.getElementById("cypher-input"),
     btnRun: document.getElementById("btn-run"),
     btnExplain: document.getElementById("btn-explain"),
+    btnProfile: document.getElementById("btn-profile"),
     queryError: document.getElementById("query-error"),
     queryErrorText: document.getElementById("query-error-text"),
 
@@ -877,6 +1330,9 @@
     btnFit: document.getElementById("btn-fit"),
     btnPhysics: document.getElementById("btn-physics"),
     btnRelayout: document.getElementById("btn-relayout"),
+    btnOpenCreateNode: document.getElementById("btn-open-create-node"),
+    btnOpenCreateEdge: document.getElementById("btn-open-create-edge"),
+    btnExportPng: document.getElementById("btn-export-png"),
 
     inspectorDrawer: document.getElementById("inspector-drawer"),
     inspectorKind: document.getElementById("inspector-kind"),
@@ -886,6 +1342,7 @@
 
     tableToolbar: document.getElementById("table-toolbar"),
     tableSummary: document.getElementById("table-summary"),
+    btnExportCsv: document.getElementById("btn-export-csv"),
     tableContainer: document.getElementById("table-container"),
 
     explainCallout: document.getElementById("explain-callout"),
@@ -896,10 +1353,37 @@
     btnCopyJson: document.getElementById("btn-copy-json"),
 
     benchContainer: document.getElementById("bench-container"),
+
+    modalCreate: document.getElementById("modal-create"),
+    modalCreateTitle: document.getElementById("modal-create-title"),
+    btnModalCreateClose: document.getElementById("btn-modal-create-close"),
+    createTabNode: document.getElementById("create-tab-node"),
+    createTabEdge: document.getElementById("create-tab-edge"),
+    formCreateNode: document.getElementById("form-create-node"),
+    createNodeLabels: document.getElementById("create-node-labels"),
+    createNodeProps: document.getElementById("create-node-props"),
+    createNodeError: document.getElementById("create-node-error"),
+    formCreateEdge: document.getElementById("form-create-edge"),
+    createEdgeSrc: document.getElementById("create-edge-src"),
+    createEdgeDst: document.getElementById("create-edge-dst"),
+    createEdgeSrcPreview: document.getElementById("create-edge-src-preview"),
+    createEdgeDstPreview: document.getElementById("create-edge-dst-preview"),
+    nodeIdDatalist: document.getElementById("node-id-datalist"),
+    createEdgeType: document.getElementById("create-edge-type"),
+    createEdgeProps: document.getElementById("create-edge-props"),
+    createEdgeError: document.getElementById("create-edge-error"),
+
+    modalRef: document.getElementById("modal-ref"),
+    btnModalRefClose: document.getElementById("btn-modal-ref-close"),
+    refSearch: document.getElementById("ref-search"),
+    refFilterBar: document.getElementById("ref-filter-bar"),
+    refSummary: document.getElementById("ref-summary"),
+    refList: document.getElementById("ref-list"),
+
     toastContainer: document.getElementById("toast-container"),
   };
 
-  const viewport = new GraphViewport(el.graphCanvas, renderInspector);
+  const viewport = new GraphViewport(el.graphCanvas, renderInspector, expandNodeNeighbors);
 
   // --- Toast helper ---
   function toast(message, kind = "ok") {
@@ -1018,13 +1502,16 @@
     const isWal = Boolean(overview.wal_path);
     el.storageBadge.classList.toggle("is-wal", isWal);
     if (isWal) {
-      el.storageBadgeText.textContent = `WAL · ${overview.sync_mode}`;
-      el.storageBadge.title = `WAL file: ${overview.wal_path} (${overview.sync_mode})`;
+      const sizeText = typeof overview.wal_bytes === "number" ? ` · ${formatBytes(overview.wal_bytes)}` : "";
+      el.storageBadgeText.textContent = `WAL · ${overview.sync_mode}${sizeText}`;
+      el.storageBadge.title = `WAL file: ${overview.wal_path} (${overview.sync_mode}${typeof overview.wal_bytes === "number" ? `, ${overview.wal_bytes.toLocaleString()} bytes` : ""})`;
       el.btnFlush.hidden = false;
+      el.btnCompact.hidden = false;
     } else {
       el.storageBadgeText.textContent = "In-Memory";
       el.storageBadge.title = "Ephemeral in-memory graph store (pass --db <PATH> for WAL)";
       el.btnFlush.hidden = true;
+      el.btnCompact.hidden = true;
     }
 
     // Labels
@@ -1091,10 +1578,10 @@
     `).join("");
   }
 
-  // --- Graph Payload + Legend ---
-  function renderGraphPayload(graphPayload) {
-    const nodes = (graphPayload && graphPayload.nodes) ? graphPayload.nodes : [];
-    const edges = (graphPayload && graphPayload.edges) ? graphPayload.edges : [];
+  // --- Graph Payload + Legend + Smooth Expand ---
+  function syncGraphHud() {
+    const nodes = viewport.nodes || [];
+    const edges = viewport.edges || [];
     el.badgeGraph.textContent = `${nodes.length}N · ${edges.length}E`;
     el.graphEmpty.hidden = nodes.length > 0;
 
@@ -1113,12 +1600,55 @@
           <span class="chip-count">${cnt}</span>
         </span>
       `).join("");
-
-    viewport.setGraph({ nodes, edges });
   }
 
-  // --- Inline Inspector Drawer ---
+  function renderGraphPayload(graphPayload) {
+    const nodes = (graphPayload && graphPayload.nodes) ? graphPayload.nodes : [];
+    const edges = (graphPayload && graphPayload.edges) ? graphPayload.edges : [];
+    viewport.setGraph({ nodes, edges });
+    syncGraphHud();
+  }
+
+  function mergeGraphPayload(graphPayload, anchorNodeId = null) {
+    const summary = viewport.mergeGraph(graphPayload, anchorNodeId);
+    syncGraphHud();
+    if (viewport.selected) {
+      renderInspector(viewport.selected);
+    }
+    return summary;
+  }
+
+  async function expandNodeNeighbors(node) {
+    if (!node || state.queryInFlight) return;
+    state.queryInFlight = true;
+    setQueryButtonsDisabled(true);
+    try {
+      const res = await apiRequest("POST", "/api/query", {
+        cypher: "MATCH (n)-[r]-(m) WHERE id(n) = $id RETURN n, r, m LIMIT 50",
+        params: { id: node.id },
+      });
+      renderJsonView(res.data, `POST /api/query (expand #${node.id}) · HTTP ${res.status}`);
+      if (!res.ok || !res.data.ok) {
+        toast(res.data.error || `Failed to expand node #${node.id}`, "err");
+        return;
+      }
+      const delta = mergeGraphPayload(res.data.graph, node.id);
+      if (delta.addedNodes > 0 || delta.addedEdges > 0) {
+        toast(`Expanded #${node.id}: +${delta.addedNodes} node${delta.addedNodes === 1 ? "" : "s"}, +${delta.addedEdges} edge${delta.addedEdges === 1 ? "" : "s"}`);
+      } else {
+        toast(`All 1-hop neighbors of #${node.id} are already visible`);
+      }
+    } catch (err) {
+      toast(`Expand failed: ${err.message}`, "err");
+    } finally {
+      state.queryInFlight = false;
+      setQueryButtonsDisabled(false);
+    }
+  }
+
+  // --- Inline Inspector Drawer (with Live Edit / Add Label / Delete) ---
   function renderInspector(selection) {
+    window.clearTimeout(state.inspectDeleteTimer);
     if (!selection) {
       el.inspectorDrawer.hidden = true;
       return;
@@ -1133,12 +1663,18 @@
 
     let html = "";
     if (isNode) {
-      const labels = data.labels && data.labels.length > 0 ? data.labels : ["Unlabeled"];
+      const labels = data.labels && data.labels.length > 0 ? data.labels : [];
       html += `<div>
         <div class="inspector-section-title">Labels</div>
         <div class="inspector-pills">
-          ${labels.map((l) => `<span class="label-pill" style="background:${colorForLabel(l)}">:${escapeHtml(l)}</span>`).join("")}
+          ${labels.length > 0
+            ? labels.map((l) => `<span class="label-pill" style="background:${colorForLabel(l)}">:${escapeHtml(l)}</span>`).join("")
+            : `<span class="muted-hint">Unlabeled</span>`}
         </div>
+        <form class="inspector-inline-form" id="form-inspect-add-label">
+          <input type="text" id="inspect-new-label" placeholder="Add label…" autocomplete="off" required />
+          <button class="btn btn-secondary btn-xs" type="submit">+ Label</button>
+        </form>
       </div>`;
     } else {
       const srcNode = viewport.nodeById.get(data.src);
@@ -1164,25 +1700,178 @@
       html += `<span class="muted-hint">No properties</span>`;
     } else {
       html += `<table class="prop-table"><tbody>
-        ${entries.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${formatScalarHtml(v)}</td></tr>`).join("")}
+        ${entries.map(([k, v]) => `<tr>
+          <th>${escapeHtml(k)}</th>
+          <td>${formatScalarHtml(v)}</td>
+          <td class="prop-ops-cell">
+            <button class="prop-icon-btn" data-edit-prop="${escapeHtml(k)}" title="Edit property" type="button">&#9998;</button>
+            <button class="prop-icon-btn del" data-del-prop="${escapeHtml(k)}" title="Remove property" type="button">&times;</button>
+          </td>
+        </tr>`).join("")}
       </tbody></table>`;
     }
-    html += `</div>`;
+    html += `<form class="inspector-inline-form" id="form-inspect-set-prop">
+        <input type="text" id="inspect-prop-key" placeholder="key" autocomplete="off" required />
+        <input type="text" id="inspect-prop-val" placeholder="value" autocomplete="off" required />
+        <button class="btn btn-secondary btn-xs" type="submit">Set</button>
+      </form>
+    </div>`;
 
     if (isNode) {
       html += `<div class="inspector-actions">
-        <button class="btn btn-primary-soft btn-xs" id="btn-inspect-expand" data-node-id="${data.id}" type="button">Expand Neighbors</button>
+        <button class="btn btn-primary-soft btn-xs" id="btn-inspect-expand" type="button">Expand 1-Hop</button>
+        <button class="btn btn-secondary btn-xs" id="btn-inspect-connect" type="button">+ Edge</button>
+        <button class="btn btn-danger-ghost btn-xs" id="btn-inspect-delete" type="button">Delete Node</button>
+      </div>`;
+    } else {
+      html += `<div class="inspector-actions">
+        <button class="btn btn-danger-ghost btn-xs" id="btn-inspect-delete" type="button">Delete Edge</button>
       </div>`;
     }
 
     el.inspectorBody.innerHTML = html;
 
-    const expandBtn = document.getElementById("btn-inspect-expand");
-    if (expandBtn) {
-      expandBtn.addEventListener("click", () => {
-        const nid = expandBtn.getAttribute("data-node-id");
-        runCypher(`MATCH (n)-[r]-(m) WHERE id(n) = ${nid} RETURN n, r, m LIMIT 50`);
+    const addLabelForm = document.getElementById("form-inspect-add-label");
+    if (addLabelForm && isNode) {
+      addLabelForm.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const input = document.getElementById("inspect-new-label");
+        const label = input ? input.value.trim() : "";
+        if (!label) return;
+        await mutateInspectorEntity("add-label", "node", data.id, { label });
       });
+    }
+
+    const setPropForm = document.getElementById("form-inspect-set-prop");
+    if (setPropForm) {
+      setPropForm.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const keyEl = document.getElementById("inspect-prop-key");
+        const valEl = document.getElementById("inspect-prop-val");
+        const key = keyEl ? keyEl.value.trim() : "";
+        const rawVal = valEl ? valEl.value : "";
+        if (!key) return;
+        const val = parseSmartPropValue(rawVal);
+        await mutateInspectorEntity("set-prop", isNode ? "node" : "edge", data.id, { key, val });
+      });
+    }
+
+    el.inspectorBody.querySelectorAll("[data-edit-prop]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-edit-prop");
+        const keyEl = document.getElementById("inspect-prop-key");
+        const valEl = document.getElementById("inspect-prop-val");
+        if (keyEl && valEl && key !== null) {
+          keyEl.value = key;
+          const currentVal = (data.properties || {})[key];
+          valEl.value = typeof currentVal === "string" ? currentVal : JSON.stringify(currentVal);
+          valEl.focus();
+          valEl.select();
+        }
+      });
+    });
+
+    el.inspectorBody.querySelectorAll("[data-del-prop]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const key = btn.getAttribute("data-del-prop");
+        if (!key) return;
+        await mutateInspectorEntity("del-prop", isNode ? "node" : "edge", data.id, { key });
+      });
+    });
+
+    const expandBtn = document.getElementById("btn-inspect-expand");
+    if (expandBtn && isNode) {
+      expandBtn.addEventListener("click", () => expandNodeNeighbors(data));
+    }
+
+    const connectBtn = document.getElementById("btn-inspect-connect");
+    if (connectBtn && isNode) {
+      connectBtn.addEventListener("click", () => openCreateModal("edge", data.id));
+    }
+
+    const deleteBtn = document.getElementById("btn-inspect-delete");
+    if (deleteBtn) {
+      deleteBtn.addEventListener("click", async () => {
+        if (!deleteBtn.classList.contains("armed")) {
+          deleteBtn.classList.add("armed");
+          deleteBtn.textContent = isNode ? "Confirm Delete Node?" : "Confirm Delete Edge?";
+          window.clearTimeout(state.inspectDeleteTimer);
+          state.inspectDeleteTimer = window.setTimeout(() => {
+            deleteBtn.classList.remove("armed");
+            deleteBtn.textContent = isNode ? "Delete Node" : "Delete Edge";
+          }, 3500);
+          return;
+        }
+        window.clearTimeout(state.inspectDeleteTimer);
+        await mutateInspectorEntity("delete", isNode ? "node" : "edge", data.id, {});
+      });
+    }
+  }
+
+  async function mutateInspectorEntity(action, kind, id, opts) {
+    if (state.queryInFlight) return;
+    let cypher = "";
+    let params = { id };
+
+    if (kind === "node") {
+      if (action === "add-label") {
+        cypher = `MATCH (n) WHERE id(n) = $id SET n:${escapeCypherIdent(opts.label)} RETURN n`;
+      } else if (action === "set-prop") {
+        cypher = `MATCH (n) WHERE id(n) = $id SET n.${escapeCypherIdent(opts.key)} = $val RETURN n`;
+        params = { id, val: opts.val };
+      } else if (action === "del-prop") {
+        cypher = `MATCH (n) WHERE id(n) = $id REMOVE n.${escapeCypherIdent(opts.key)} RETURN n`;
+      } else if (action === "delete") {
+        cypher = "MATCH (n) WHERE id(n) = $id DETACH DELETE n";
+      }
+    } else if (action === "set-prop") {
+      cypher = `MATCH ()-[r]->() WHERE id(r) = $id SET r.${escapeCypherIdent(opts.key)} = $val RETURN r`;
+      params = { id, val: opts.val };
+    } else if (action === "del-prop") {
+      cypher = `MATCH ()-[r]->() WHERE id(r) = $id REMOVE r.${escapeCypherIdent(opts.key)} RETURN r`;
+    } else if (action === "delete") {
+      cypher = "MATCH ()-[r]->() WHERE id(r) = $id DELETE r";
+    }
+
+    state.queryInFlight = true;
+    setQueryButtonsDisabled(true);
+    try {
+      const res = await apiRequest("POST", "/api/query", { cypher, params });
+      renderJsonView(res.data, `POST /api/query (inspector ${action}) · HTTP ${res.status}`);
+      if (!res.ok || !res.data.ok) {
+        toast(res.data.error || `Inspector ${action} failed`, "err");
+        return;
+      }
+
+      if (action === "delete") {
+        if (kind === "node") viewport.removeNodeById(id);
+        else viewport.removeEdgeById(id);
+        syncGraphHud();
+        renderInspector(null);
+        toast(kind === "node" ? `Deleted node #${id}` : `Deleted edge #${id}`);
+      } else if (kind === "node") {
+        const updatedNode = res.data.graph && (res.data.graph.nodes || []).find((n) => n.id === id);
+        if (updatedNode) {
+          const live = viewport.updateNodeData(updatedNode);
+          syncGraphHud();
+          if (live) renderInspector({ kind: "node", data: live });
+        }
+        toast(action === "add-label" ? `Added label :${opts.label} to #${id}` : `Updated node #${id}`);
+      } else {
+        const updatedEdge = res.data.graph && (res.data.graph.edges || []).find((e) => e.id === id);
+        if (updatedEdge) {
+          const live = viewport.updateEdgeData(updatedEdge);
+          if (live) renderInspector({ kind: "edge", data: live });
+        }
+        toast(`Updated edge #${id}`);
+      }
+
+      await refreshOverview(false);
+    } catch (err) {
+      toast(`Inspector update failed: ${err.message}`, "err");
+    } finally {
+      state.queryInFlight = false;
+      setQueryButtonsDisabled(false);
     }
   }
 
@@ -1311,28 +2000,59 @@
     });
   }
 
-  // --- EXPLAIN Plan Highlighting ---
+  // --- EXPLAIN / PROFILE Plan Highlighting ---
   function classifyPlanOp(opName) {
     if (opName === "PropertyIndexSeek") return "op-index";
-    if (opName === "LabelScan" || opName === "AllNodesScan" || opName === "SingleRow") return "op-scan";
-    if (opName.includes("Expand") || opName.includes("ShortestPath") || opName === "OptionalMatch") return "op-expand";
-    if (opName.includes("Limit") || opName === "SkipLimit") return "op-limit";
+    if (opName === "LabelScan" || opName === "AllNodesScan" || opName === "SingleRow" || opName === "Argument") return "op-scan";
+    if (
+      opName.includes("Expand") ||
+      opName.includes("ShortestPath") ||
+      opName === "OptionalMatch" ||
+      opName === "BindPath" ||
+      opName === "CartesianProduct"
+    ) return "op-expand";
+    if (opName.includes("Limit") || opName === "SkipLimit" || opName === "Distinct" || opName === "Sort") return "op-limit";
     if (opName === "Filter") return "op-filter";
+    if (
+      opName === "Aggregate" ||
+      opName === "Unwind" ||
+      opName === "With" ||
+      opName === "Project" ||
+      opName === "Scope" ||
+      opName === "Union" ||
+      opName === "UnionAll"
+    ) return "op-pipe";
+    if (opName === "CallSubquery" || opName === "ForeachOp" || opName === "ShowOp" || opName.startsWith("Show")) return "op-subquery";
+    if (
+      opName === "CreateOp" ||
+      opName === "MergeOp" ||
+      opName === "SetOp" ||
+      opName === "RemoveOp" ||
+      opName === "DeleteOp" ||
+      opName === "CreateIndexOp" ||
+      opName === "DropIndexOp"
+    ) return "op-write";
     return "op-other";
   }
 
-  function renderExplainView(planText) {
+  function renderExplainView(planText, isProfile = false) {
     state.lastPlan = planText || "";
+    state.lastPlanIsProfile = Boolean(isProfile);
     if (!planText) {
       el.explainCallout.hidden = true;
-      el.explainTree.innerHTML = `<div class="panel-placeholder">Click <strong>Explain</strong> or run a query to inspect its physical execution plan.</div>`;
+      el.explainTree.innerHTML = `<div class="panel-placeholder">Click <strong>Explain</strong> or <strong>Profile</strong> (or run a query) to inspect its physical execution plan and live operator telemetry.</div>`;
       return;
     }
 
+    const hasProfileMetrics = isProfile || /\[rows=\d+,\s*elapsed_us=\d+\]/.test(planText);
     const usesIndex = planText.includes("PropertyIndexSeek");
     const usesLabelScan = planText.includes("LabelScan");
     el.explainCallout.hidden = false;
-    if (usesIndex) {
+    if (hasProfileMetrics) {
+      el.explainCallout.className = "explain-callout profiled";
+      const idxNote = usesIndex ? " · Accelerated by <code>PropertyIndexSeek</code>" : "";
+      el.explainCallout.innerHTML = `<strong>Live Execution Profile:</strong> Per-operator actual row counts (<code>rows=N</code>) and self timings (<code>elapsed_us=T</code>) collected during execution${idxNote}.`;
+    } else if (usesIndex) {
       el.explainCallout.className = "explain-callout indexed";
       el.explainCallout.innerHTML = `<strong>Index Accelerated:</strong> Planner selected <code>PropertyIndexSeek</code> for O(1) secondary property lookup.`;
     } else if (usesLabelScan) {
@@ -1355,10 +2075,18 @@
       const indentSpaces = match[1].length;
       const depth = Math.floor(indentSpaces / 2);
       const op = match[2];
-      const rest = match[3] || "";
+      let rest = match[3] || "";
+      let metricHtml = "";
+      const profMatch = /\s+\[rows=(\d+),\s*elapsed_us=(\d+)\]\s*$/.exec(rest);
+      if (profMatch) {
+        rest = rest.slice(0, profMatch.index);
+        const rowsN = Number(profMatch[1]);
+        const usN = Number(profMatch[2]);
+        metricHtml = `<span class="profile-metrics"><span class="prof-badge prof-rows" title="Actual rows emitted by operator">rows=${rowsN.toLocaleString()}</span><span class="prof-badge prof-time" title="${escapeHtml(formatDurationUs(usN))} operator time">elapsed_us=${usN.toLocaleString()}</span></span>`;
+      }
       const guide = depth > 0 ? `${"│  ".repeat(depth - 1)}├─ ` : "";
       const cls = classifyPlanOp(op);
-      return `<div class="plan-line"><span class="plan-guide">${guide}</span><span class="plan-op ${cls}">${escapeHtml(op)}</span><span class="plan-rest">${escapeHtml(rest)}</span></div>`;
+      return `<div class="plan-line"><span class="plan-guide">${guide}</span><span class="plan-op ${cls}">${escapeHtml(op)}</span><span class="plan-rest">${escapeHtml(rest)}</span>${metricHtml}</div>`;
     }).join("");
   }
 
@@ -1578,24 +2306,106 @@
     return parts.join(" · ");
   }
 
-  async function runCypher(overrideCypher) {
+  // --- $ Params Drawer & Validation ---
+  function setParamsDrawerOpen(open) {
+    state.paramsOpen = Boolean(open);
+    el.paramsDrawer.hidden = !state.paramsOpen;
+    el.btnToggleParams.classList.toggle("active", state.paramsOpen);
+    el.btnToggleParams.setAttribute("aria-expanded", state.paramsOpen ? "true" : "false");
+  }
+
+  function parseParamsEditor() {
+    const raw = (el.paramsInput.value || "").trim();
+    if (!raw) {
+      return { ok: true, params: {}, count: 0 };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { ok: false, error: `Invalid JSON: ${err.message}` };
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false, error: "Params must be a JSON object (e.g. {\"name\": \"Ada\"})" };
+    }
+    const keys = Object.keys(parsed);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const err = validateParamValue(parsed[k], `$${k}`);
+      if (err) return { ok: false, error: err };
+    }
+    return { ok: true, params: parsed, count: keys.length };
+  }
+
+  function validateParamsUi() {
+    const res = parseParamsEditor();
+    if (res.ok) {
+      el.paramsValidation.className = "params-validation ok";
+      el.paramsValidation.textContent = `Valid JSON · ${res.count} param${res.count === 1 ? "" : "s"}`;
+      if (res.count > 0) {
+        el.paramsStatusDot.hidden = false;
+        el.paramsStatusDot.className = "params-count-dot";
+        el.paramsStatusDot.textContent = String(res.count);
+      } else {
+        el.paramsStatusDot.hidden = true;
+      }
+    } else {
+      el.paramsValidation.className = "params-validation err";
+      el.paramsValidation.textContent = res.error;
+      el.paramsStatusDot.hidden = false;
+      el.paramsStatusDot.className = "params-count-dot err";
+      el.paramsStatusDot.textContent = "!";
+    }
+    return res;
+  }
+
+  function setParamsEditor(obj, openDrawer = true) {
+    el.paramsInput.value = JSON.stringify(obj || {}, null, 2);
+    validateParamsUi();
+    if (openDrawer) setParamsDrawerOpen(true);
+  }
+
+  function setQueryButtonsDisabled(disabled) {
+    el.btnRun.disabled = disabled;
+    el.btnExplain.disabled = disabled;
+    el.btnProfile.disabled = disabled;
+  }
+
+  function buildCypherPayload(cypher, overrideParams) {
+    if (overrideParams !== undefined) {
+      return Object.keys(overrideParams).length > 0 ? { cypher, params: overrideParams } : { cypher };
+    }
+    const parsed = validateParamsUi();
+    if (!parsed.ok) {
+      setParamsDrawerOpen(true);
+      showError(`Invalid $params JSON: ${parsed.error}`);
+      return null;
+    }
+    return parsed.count > 0 ? { cypher, params: parsed.params } : { cypher };
+  }
+
+  async function runCypher(overrideCypher, overrideParams) {
     if (state.queryInFlight) return;
     if (overrideCypher !== undefined) {
       el.cypherInput.value = overrideCypher;
       autoResizeEditor();
+    }
+    if (overrideParams !== undefined) {
+      setParamsEditor(overrideParams, true);
     }
     const cypher = el.cypherInput.value.trim();
     if (!cypher) {
       showError("Please enter a Cypher query.");
       return;
     }
+    const payload = buildCypherPayload(cypher, overrideParams);
+    if (!payload) return;
 
     clearError();
     state.queryInFlight = true;
-    el.btnRun.disabled = true;
-    el.btnExplain.disabled = true;
+    setQueryButtonsDisabled(true);
     try {
-      const res = await apiRequest("POST", "/api/query", { cypher });
+      const res = await apiRequest("POST", "/api/query", payload);
       renderJsonView(res.data, `POST /api/query · HTTP ${res.status}`);
 
       if (!res.ok || !res.data.ok) {
@@ -1607,11 +2417,18 @@
       state.lastQueryResp = res.data;
       state.tableSort = { col: -1, asc: true };
 
+      const hasProfile = Boolean(res.data.profile);
       el.telemetryBadge.className = "telemetry-badge ok";
-      el.telemetryBadge.textContent = formatTelemetry(res.data);
+      el.telemetryBadge.textContent = hasProfile
+        ? `PROFILE · ${formatTelemetry(res.data)}`
+        : formatTelemetry(res.data);
 
       renderTableView(res.data);
-      renderExplainView(res.data.plan || "");
+      if (hasProfile) {
+        renderExplainView(res.data.profile, true);
+      } else {
+        renderExplainView(res.data.plan || "", false);
+      }
 
       const s = res.data.stats || {};
       const mutated = Boolean(
@@ -1622,7 +2439,9 @@
 
       if (hasGraph) {
         renderGraphPayload(res.data.graph);
-        if (state.activeTab === "explain" || state.activeTab === "benchmarks") {
+        if (hasProfile) {
+          switchTab("explain");
+        } else if (state.activeTab === "explain" || state.activeTab === "benchmarks") {
           switchTab("graph");
         }
       } else {
@@ -1630,7 +2449,9 @@
         if (!mutated) {
           renderGraphPayload({ nodes: [], edges: [] });
         }
-        if (state.activeTab === "graph" && (res.data.columns || []).length > 0) {
+        if (hasProfile) {
+          switchTab("explain");
+        } else if (state.activeTab === "graph" && (res.data.columns || []).length > 0) {
           switchTab("table");
         }
       }
@@ -1643,29 +2464,32 @@
       showError(`Network error: ${err.message}`);
     } finally {
       state.queryInFlight = false;
-      el.btnRun.disabled = false;
-      el.btnExplain.disabled = false;
+      setQueryButtonsDisabled(false);
     }
   }
 
-  async function runExplain(overrideCypher) {
+  async function runExplain(overrideCypher, overrideParams) {
     if (state.queryInFlight) return;
     if (overrideCypher !== undefined) {
       el.cypherInput.value = overrideCypher;
       autoResizeEditor();
+    }
+    if (overrideParams !== undefined) {
+      setParamsEditor(overrideParams, true);
     }
     const cypher = el.cypherInput.value.trim();
     if (!cypher) {
       showError("Please enter a Cypher query to explain.");
       return;
     }
+    const payload = buildCypherPayload(cypher, overrideParams);
+    if (!payload) return;
 
     clearError();
     state.queryInFlight = true;
-    el.btnRun.disabled = true;
-    el.btnExplain.disabled = true;
+    setQueryButtonsDisabled(true);
     try {
-      const res = await apiRequest("POST", "/api/explain", { cypher });
+      const res = await apiRequest("POST", "/api/explain", payload);
       renderJsonView(res.data, `POST /api/explain · HTTP ${res.status}`);
       if (!res.ok || !res.data.ok) {
         showError(res.data.error || "Explain failed");
@@ -1673,15 +2497,391 @@
       }
       el.telemetryBadge.className = "telemetry-badge ok";
       el.telemetryBadge.textContent = "EXPLAIN plan ready";
-      renderExplainView(res.data.plan);
+      renderExplainView(res.data.plan, false);
       switchTab("explain");
     } catch (err) {
       showError(`Network error: ${err.message}`);
     } finally {
       state.queryInFlight = false;
-      el.btnRun.disabled = false;
-      el.btnExplain.disabled = false;
+      setQueryButtonsDisabled(false);
     }
+  }
+
+  async function runProfile(overrideCypher, overrideParams) {
+    if (state.queryInFlight) return;
+    if (overrideCypher !== undefined) {
+      el.cypherInput.value = overrideCypher;
+      autoResizeEditor();
+    }
+    if (overrideParams !== undefined) {
+      setParamsEditor(overrideParams, true);
+    }
+    const cypher = el.cypherInput.value.trim();
+    if (!cypher) {
+      showError("Please enter a Cypher query to profile.");
+      return;
+    }
+    const payload = buildCypherPayload(cypher, overrideParams);
+    if (!payload) return;
+
+    clearError();
+    state.queryInFlight = true;
+    setQueryButtonsDisabled(true);
+    try {
+      const res = await apiRequest("POST", "/api/profile", payload);
+      renderJsonView(res.data, `POST /api/profile · HTTP ${res.status}`);
+      if (!res.ok || !res.data.ok) {
+        showError(res.data.error || "Profile failed");
+        return;
+      }
+
+      pushHistory(cypher);
+      state.lastQueryResp = res.data;
+      state.tableSort = { col: -1, asc: true };
+
+      el.telemetryBadge.className = "telemetry-badge ok";
+      el.telemetryBadge.textContent = `PROFILE · ${formatTelemetry(res.data)}`;
+
+      renderTableView(res.data);
+      renderExplainView(res.data.profile || "", true);
+
+      const s = res.data.stats || {};
+      const mutated = Boolean(
+        s.nodes_created || s.edges_created || s.nodes_deleted || s.edges_deleted || s.labels_added || s.properties_set
+      );
+      const indexChanged = /\b(CREATE|DROP)\s+INDEX\b/i.test(cypher);
+      const hasGraph = Boolean(res.data.graph && (res.data.graph.nodes || []).length > 0);
+      if (hasGraph) {
+        renderGraphPayload(res.data.graph);
+      } else if (!mutated) {
+        renderGraphPayload({ nodes: [], edges: [] });
+      }
+
+      switchTab("explain");
+
+      if (mutated || indexChanged) {
+        await refreshOverview(mutated && !hasGraph);
+      }
+    } catch (err) {
+      showError(`Network error: ${err.message}`);
+    } finally {
+      state.queryInFlight = false;
+      setQueryButtonsDisabled(false);
+    }
+  }
+
+  async function compactWal() {
+    el.btnCompact.disabled = true;
+    try {
+      const res = await apiRequest("POST", "/api/compact");
+      renderJsonView(res.data, `POST /api/compact · HTTP ${res.status}`);
+      if (!res.ok || !res.data.ok) {
+        toast(res.data.error || "WAL compaction failed", "err");
+        return;
+      }
+      const st = res.data.stats || {};
+      const before = Number(st.bytes_before || 0);
+      const after = Number(st.bytes_after || 0);
+      const pct = before > 0 ? ` (${(((before - after) / before) * 100).toFixed(1)}% saved)` : "";
+      toast(`WAL compacted: ${formatBytes(before)} → ${formatBytes(after)}${pct} · ${st.live_nodes || 0}N / ${st.live_edges || 0}E`);
+      await refreshOverview(false);
+    } catch (err) {
+      toast(`Compaction failed: ${err.message}`, "err");
+    } finally {
+      el.btnCompact.disabled = false;
+    }
+  }
+
+  // --- One-Click Exports (PNG & RFC-4180 CSV) ---
+  function exportCanvasPng() {
+    if (!viewport.nodes || viewport.nodes.length === 0) {
+      toast("No graph entities on canvas to export", "err");
+      return;
+    }
+    try {
+      const dataUrl = viewport.exportPngDataUrl();
+      const link = document.createElement("a");
+      link.href = dataUrl;
+      link.download = "rust-graph-studio.png";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      toast("Exported rust-graph-studio.png");
+    } catch (err) {
+      toast(`PNG export failed: ${err.message}`, "err");
+    }
+  }
+
+  function exportTableCsv() {
+    const resp = state.lastQueryResp;
+    if (!resp || !resp.columns || resp.columns.length === 0) {
+      toast("No tabular query results to export", "err");
+      return;
+    }
+    const cols = resp.columns;
+    const rows = resp.rows || [];
+    const lines = [cols.map(csvEscape).join(",")];
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i] || [];
+      lines.push(cols.map((_, cIdx) => csvEscape(cellToCsvString(row[cIdx]))).join(","));
+    }
+    const csv = `${lines.join("\r\n")}\r\n`;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "rust-graph-studio-results.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast(`Exported ${rows.length} row${rows.length === 1 ? "" : "s"} to CSV`);
+  }
+
+  // --- Visual + Node / + Edge Create Modal ---
+  function getKnownNodesMap() {
+    const map = new Map();
+    if (state.overview && state.overview.graph && Array.isArray(state.overview.graph.nodes)) {
+      for (const n of state.overview.graph.nodes) map.set(n.id, n);
+    }
+    for (const n of viewport.nodes) map.set(n.id, n);
+    return map;
+  }
+
+  function refreshNodeDatalist() {
+    const map = getKnownNodesMap();
+    const sorted = Array.from(map.values()).sort((a, b) => a.id - b.id);
+    el.nodeIdDatalist.innerHTML = sorted.map((n) => {
+      const lbl = (n.labels && n.labels.length > 0) ? `:${n.labels.join(":")}` : "Unlabeled";
+      return `<option value="${n.id}" label="#${n.id} — ${escapeHtml(nodeDisplayTitle(n))} (${escapeHtml(lbl)})"></option>`;
+    }).join("");
+  }
+
+  function updateEdgeEndpointPreview(inputEl, previewEl) {
+    const raw = (inputEl.value || "").trim();
+    if (!raw || !/^\d+$/.test(raw)) {
+      previewEl.textContent = "Pick or enter an existing node ID";
+      return;
+    }
+    const id = Number(raw);
+    const node = getKnownNodesMap().get(id);
+    if (node) {
+      const lbl = (node.labels && node.labels.length > 0) ? `:${node.labels.join(":")}` : "Unlabeled";
+      previewEl.textContent = `#${id} · ${nodeDisplayTitle(node)} (${lbl})`;
+    } else {
+      previewEl.textContent = `Node #${id} (not in preview — will match in store)`;
+    }
+  }
+
+  function switchCreateModalMode(mode) {
+    const isNode = mode === "node";
+    el.createTabNode.classList.toggle("active", isNode);
+    el.createTabEdge.classList.toggle("active", !isNode);
+    el.formCreateNode.hidden = !isNode;
+    el.formCreateEdge.hidden = isNode;
+    el.modalCreateTitle.textContent = isNode ? "Create Node" : "Create Relationship";
+    el.createNodeError.hidden = true;
+    el.createEdgeError.hidden = true;
+    if (!isNode) {
+      refreshNodeDatalist();
+      updateEdgeEndpointPreview(el.createEdgeSrc, el.createEdgeSrcPreview);
+      updateEdgeEndpointPreview(el.createEdgeDst, el.createEdgeDstPreview);
+    }
+  }
+
+  function openCreateModal(mode = "node", prefillSrcId = null) {
+    el.modalCreate.hidden = false;
+    if (mode === "edge") {
+      if (prefillSrcId !== null && prefillSrcId !== undefined) {
+        el.createEdgeSrc.value = String(prefillSrcId);
+      } else if (viewport.selected && viewport.selected.kind === "node") {
+        el.createEdgeSrc.value = String(viewport.selected.data.id);
+      }
+    }
+    switchCreateModalMode(mode);
+    window.requestAnimationFrame(() => {
+      if (mode === "node") el.createNodeLabels.focus();
+      else if (el.createEdgeSrc.value) el.createEdgeDst.focus();
+      else el.createEdgeSrc.focus();
+    });
+  }
+
+  function closeModal(modalEl) {
+    if (modalEl) modalEl.hidden = true;
+  }
+
+  function parseModalPropsJson(rawText) {
+    const trimmed = (rawText || "").trim();
+    if (!trimmed) return { ok: true, props: {} };
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      return { ok: false, error: `Invalid properties JSON: ${err.message}` };
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false, error: "Properties must be a JSON object (e.g. {\"name\": \"Ada\"})" };
+    }
+    for (const [k, v] of Object.entries(parsed)) {
+      const err = validateParamValue(v, k);
+      if (err) return { ok: false, error: err };
+    }
+    return { ok: true, props: parsed };
+  }
+
+  async function submitCreateNode(evt) {
+    evt.preventDefault();
+    el.createNodeError.hidden = true;
+    const rawLabels = el.createNodeLabels.value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawLabels.length === 0) {
+      el.createNodeError.textContent = "Please provide at least one node label.";
+      el.createNodeError.hidden = false;
+      return;
+    }
+    const parsedProps = parseModalPropsJson(el.createNodeProps.value);
+    if (!parsedProps.ok) {
+      el.createNodeError.textContent = parsedProps.error;
+      el.createNodeError.hidden = false;
+      return;
+    }
+
+    const labelClause = rawLabels.map((l) => `:${escapeCypherIdent(l)}`).join("");
+    const propEntries = Object.entries(parsedProps.props);
+    const params = {};
+    const propPairs = propEntries.map(([k, v], idx) => {
+      const pName = `p${idx}`;
+      params[pName] = v;
+      return `${escapeCypherIdent(k)}: $${pName}`;
+    });
+    const propsClause = propPairs.length > 0 ? ` {${propPairs.join(", ")}}` : "";
+    const cypher = `CREATE (n${labelClause}${propsClause}) RETURN n`;
+
+    try {
+      const res = await apiRequest("POST", "/api/query", { cypher, params });
+      renderJsonView(res.data, `POST /api/query (create node) · HTTP ${res.status}`);
+      if (!res.ok || !res.data.ok) {
+        el.createNodeError.textContent = res.data.error || "Failed to create node";
+        el.createNodeError.hidden = false;
+        return;
+      }
+      closeModal(el.modalCreate);
+      mergeGraphPayload(res.data.graph, null);
+      const created = res.data.graph && res.data.graph.nodes && res.data.graph.nodes[0];
+      if (created) {
+        viewport.selectNodeById(created.id);
+        toast(`Created node #${created.id} (${nodeDisplayTitle(created)})`);
+      } else {
+        toast("Created new node");
+      }
+      await refreshOverview(false);
+    } catch (err) {
+      el.createNodeError.textContent = `Network error: ${err.message}`;
+      el.createNodeError.hidden = false;
+    }
+  }
+
+  async function submitCreateEdge(evt) {
+    evt.preventDefault();
+    el.createEdgeError.hidden = true;
+    const srcRaw = el.createEdgeSrc.value.trim();
+    const dstRaw = el.createEdgeDst.value.trim();
+    const relType = el.createEdgeType.value.trim();
+
+    if (!/^\d+$/.test(srcRaw) || !/^\d+$/.test(dstRaw)) {
+      el.createEdgeError.textContent = "Source and Target Node IDs must be non-negative integers.";
+      el.createEdgeError.hidden = false;
+      return;
+    }
+    if (!relType) {
+      el.createEdgeError.textContent = "Relationship type must not be empty.";
+      el.createEdgeError.hidden = false;
+      return;
+    }
+    const parsedProps = parseModalPropsJson(el.createEdgeProps.value);
+    if (!parsedProps.ok) {
+      el.createEdgeError.textContent = parsedProps.error;
+      el.createEdgeError.hidden = false;
+      return;
+    }
+
+    const srcId = Number(srcRaw);
+    const dstId = Number(dstRaw);
+    const params = { src: srcId, dst: dstId };
+    const propPairs = Object.entries(parsedProps.props).map(([k, v], idx) => {
+      const pName = `p${idx}`;
+      params[pName] = v;
+      return `${escapeCypherIdent(k)}: $${pName}`;
+    });
+    const propsClause = propPairs.length > 0 ? ` {${propPairs.join(", ")}}` : "";
+    const cypher = `MATCH (a), (b) WHERE id(a) = $src AND id(b) = $dst CREATE (a)-[r:${escapeCypherIdent(relType)}${propsClause}]->(b) RETURN a, r, b`;
+
+    try {
+      const res = await apiRequest("POST", "/api/query", { cypher, params });
+      renderJsonView(res.data, `POST /api/query (create edge) · HTTP ${res.status}`);
+      if (!res.ok || !res.data.ok) {
+        el.createEdgeError.textContent = res.data.error || "Failed to create edge";
+        el.createEdgeError.hidden = false;
+        return;
+      }
+      if (!res.data.stats || res.data.stats.edges_created === 0) {
+        el.createEdgeError.textContent = `Could not find both nodes #${srcId} and #${dstId} in the store.`;
+        el.createEdgeError.hidden = false;
+        return;
+      }
+      closeModal(el.modalCreate);
+      mergeGraphPayload(res.data.graph, srcId);
+      toast(`Created :${relType} edge (#${srcId} → #${dstId})`);
+      await refreshOverview(false);
+    } catch (err) {
+      el.createEdgeError.textContent = `Network error: ${err.message}`;
+      el.createEdgeError.hidden = false;
+    }
+  }
+
+  // --- Searchable Cypher Reference Modal ---
+  function openRefModal() {
+    el.modalRef.hidden = false;
+    renderRefList();
+    window.requestAnimationFrame(() => el.refSearch.focus());
+  }
+
+  function renderRefList() {
+    const q = (state.refQuery || "").trim().toLowerCase();
+    const cat = state.refCategory;
+    const filtered = CYPHER_REFERENCE.filter((entry) => {
+      if (cat !== "all" && entry.kind !== cat) return false;
+      if (!q) return true;
+      return (
+        entry.name.toLowerCase().includes(q) ||
+        entry.group.toLowerCase().includes(q) ||
+        entry.desc.toLowerCase().includes(q) ||
+        entry.snippet.toLowerCase().includes(q)
+      );
+    });
+
+    el.refSummary.textContent = `Showing ${filtered.length} of ${CYPHER_REFERENCE.length} entries · 62 Keywords · 11 Aggregations · 51 Built-in Functions`;
+    if (filtered.length === 0) {
+      el.refList.innerHTML = `<div class="panel-placeholder" style="grid-column:1/-1;">No matching Cypher keywords, aggregations, or functions for &ldquo;${escapeHtml(q)}&rdquo;.</div>`;
+      return;
+    }
+
+    el.refList.innerHTML = filtered.map((entry) => {
+      const idx = CYPHER_REFERENCE.indexOf(entry);
+      return `<div class="ref-card">
+        <div class="ref-card-top">
+          <span class="ref-name">${escapeHtml(entry.name)}</span>
+          <span class="ref-badge ${entry.kind}">${escapeHtml(entry.kind)}</span>
+        </div>
+        <div class="ref-desc">${escapeHtml(entry.desc)}</div>
+        <div class="ref-card-footer">
+          <span class="ref-group">${escapeHtml(entry.group)}</span>
+          <button class="ref-try-btn" data-ref-try="${idx}" type="button">${entry.readOnly ? "Try ▶" : "Load"}</button>
+        </div>
+      </div>`;
+    }).join("");
   }
 
   async function seedDemo() {
@@ -1758,18 +2958,36 @@
     el.btnClear.addEventListener("click", clearGraph);
     el.btnFlush.addEventListener("click", async () => {
       const res = await apiRequest("POST", "/api/flush");
-      if (res.ok) toast("WAL flushed to disk");
-      else toast(res.data.error || "Flush failed", "err");
+      if (res.ok) {
+        toast("WAL flushed to disk");
+        await refreshOverview(false);
+      } else {
+        toast(res.data.error || "Flush failed", "err");
+      }
+    });
+    el.btnCompact.addEventListener("click", compactWal);
+    el.btnRef.addEventListener("click", openRefModal);
+
+    // Editor controls & $ Params drawer
+    el.btnToggleParams.addEventListener("click", () => {
+      setParamsDrawerOpen(!state.paramsOpen);
+      if (state.paramsOpen) el.paramsInput.focus();
+    });
+    el.paramsInput.addEventListener("input", validateParamsUi);
+    el.btnParamsClear.addEventListener("click", () => {
+      el.paramsInput.value = "{}";
+      validateParamsUi();
     });
 
-    // Editor controls
     el.btnRun.addEventListener("click", () => runCypher());
     el.btnExplain.addEventListener("click", () => runExplain());
+    el.btnProfile.addEventListener("click", () => runProfile());
     el.cypherInput.addEventListener("input", autoResizeEditor);
     el.cypherInput.addEventListener("keydown", (evt) => {
       if ((evt.metaKey || evt.ctrlKey) && evt.key === "Enter") {
         evt.preventDefault();
-        if (evt.shiftKey) runExplain();
+        if (evt.altKey) runProfile();
+        else if (evt.shiftKey) runExplain();
         else runCypher();
       } else if (evt.key === "Tab") {
         evt.preventDefault();
@@ -1844,9 +3062,11 @@
       const preset = CYPHER_PRESETS[Number(btn.getAttribute("data-preset"))];
       if (!preset) return;
       if (preset.mode === "explain") {
-        runExplain(preset.cypher);
+        runExplain(preset.cypher, preset.params);
+      } else if (preset.mode === "profile") {
+        runProfile(preset.cypher, preset.params);
       } else {
-        runCypher(preset.cypher);
+        runCypher(preset.cypher, preset.params);
       }
     });
 
@@ -1868,10 +3088,74 @@
       }
       viewport.reheat(1.0);
     });
+    el.btnOpenCreateNode.addEventListener("click", () => openCreateModal("node"));
+    el.btnOpenCreateEdge.addEventListener("click", () => openCreateModal("edge"));
+    el.btnExportPng.addEventListener("click", exportCanvasPng);
+    el.btnExportCsv.addEventListener("click", exportTableCsv);
+
     el.btnInspectorClose.addEventListener("click", () => {
       viewport.selected = null;
       renderInspector(null);
       viewport.render();
+    });
+
+    // Create Node / Edge modal listeners
+    el.btnModalCreateClose.addEventListener("click", () => closeModal(el.modalCreate));
+    el.createTabNode.addEventListener("click", () => switchCreateModalMode("node"));
+    el.createTabEdge.addEventListener("click", () => switchCreateModalMode("edge"));
+    el.formCreateNode.addEventListener("submit", submitCreateNode);
+    el.formCreateEdge.addEventListener("submit", submitCreateEdge);
+    el.createEdgeSrc.addEventListener("input", () => updateEdgeEndpointPreview(el.createEdgeSrc, el.createEdgeSrcPreview));
+    el.createEdgeDst.addEventListener("input", () => updateEdgeEndpointPreview(el.createEdgeDst, el.createEdgeDstPreview));
+
+    // Reference modal listeners
+    el.btnModalRefClose.addEventListener("click", () => closeModal(el.modalRef));
+    el.refSearch.addEventListener("input", () => {
+      state.refQuery = el.refSearch.value;
+      renderRefList();
+    });
+    el.refFilterBar.addEventListener("click", (evt) => {
+      const btn = evt.target.closest("[data-ref-cat]");
+      if (!btn) return;
+      state.refCategory = btn.getAttribute("data-ref-cat") || "all";
+      el.refFilterBar.querySelectorAll("[data-ref-cat]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderRefList();
+    });
+    el.refList.addEventListener("click", (evt) => {
+      const btn = evt.target.closest("[data-ref-try]");
+      if (!btn) return;
+      const entry = CYPHER_REFERENCE[Number(btn.getAttribute("data-ref-try"))];
+      if (!entry) return;
+      closeModal(el.modalRef);
+      el.cypherInput.value = entry.snippet;
+      autoResizeEditor();
+      if (entry.readOnly) {
+        runCypher(entry.snippet);
+      } else {
+        el.cypherInput.focus();
+        toast(`Loaded ${entry.name} snippet into editor`);
+      }
+    });
+
+    // Shared modal backdrop & Escape closing
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = document.getElementById(btn.getAttribute("data-close-modal"));
+        closeModal(target);
+      });
+    });
+    [el.modalCreate, el.modalRef].forEach((modal) => {
+      modal.addEventListener("click", (evt) => {
+        if (evt.target === modal) closeModal(modal);
+      });
+    });
+    document.addEventListener("keydown", (evt) => {
+      if (evt.key === "Escape") {
+        closeModal(el.modalCreate);
+        closeModal(el.modalRef);
+      }
     });
 
     // Copy JSON
@@ -1899,6 +3183,7 @@
     initTheme();
     loadHistory();
     renderPresets();
+    validateParamsUi();
     autoResizeEditor();
     bindUi();
 

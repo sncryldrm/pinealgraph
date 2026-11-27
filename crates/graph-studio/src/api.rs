@@ -2,8 +2,10 @@
 //! comparison loader behind the zero-lock [`StudioApp`].
 
 use crate::demo::seed_demo_graph;
-use graph_core::{Direction, Edge, GraphStore, Node, NodeId, PropertyMap, PropertyValue, Result};
-use graph_engine::{EvalValue, ExecutionStats, QueryEngine, QueryResult};
+use graph_core::{
+    CompactionStats, Direction, Edge, GraphStore, Node, NodeId, PropertyMap, PropertyValue, Result,
+};
+use graph_engine::{EvalValue, ExecutionStats, QueryEngine, QueryParams, QueryResult};
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
@@ -156,17 +158,19 @@ impl StudioApp {
             ("GET", "/api/overview") => self.handle_overview(),
             ("POST", "/api/query") => self.handle_query(body),
             ("POST", "/api/explain") => self.handle_explain(body),
+            ("POST", "/api/profile") => self.handle_profile(body),
             ("POST", "/api/indexes") => self.handle_create_index(body),
             ("DELETE", "/api/indexes") => self.handle_delete_index(body, query_str),
             ("POST", "/api/seed") => self.handle_seed(),
             ("POST", "/api/clear") => self.handle_clear(),
             ("POST", "/api/flush") => self.handle_flush(),
+            ("POST", "/api/compact") => self.handle_compact(),
             ("GET", "/api/benchmarks") => self.handle_benchmarks(),
             (
                 _,
                 "/" | "/index.html" | "/styles.css" | "/app.js" | "/api/health" | "/api/overview"
-                | "/api/query" | "/api/explain" | "/api/indexes" | "/api/seed" | "/api/clear"
-                | "/api/flush" | "/api/benchmarks",
+                | "/api/query" | "/api/explain" | "/api/profile" | "/api/indexes" | "/api/seed"
+                | "/api/clear" | "/api/flush" | "/api/compact" | "/api/benchmarks",
             ) => HttpResponse::error(405, format!("method {method} not allowed for {path}")),
             _ => HttpResponse::error(404, format!("route not found: {path}")),
         }
@@ -199,11 +203,9 @@ impl StudioApp {
 
         let indexes = self.collect_indexes();
 
-        let wal_path = self
-            .store
-            .config()
-            .wal_path()
-            .map(|p| p.to_string_lossy().into_owned());
+        let wal_path_ref = self.store.config().wal_path();
+        let wal_bytes = wal_path_ref.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
+        let wal_path = wal_path_ref.map(|p| p.to_string_lossy().into_owned());
 
         let sync_mode = if wal_path.is_none() {
             "in-memory"
@@ -223,6 +225,7 @@ impl StudioApp {
             rel_types,
             indexes,
             wal_path,
+            wal_bytes,
             sync_mode,
             graph,
         }
@@ -279,6 +282,10 @@ impl StudioApp {
             Ok(parsed) => parsed,
             Err(resp) => return resp,
         };
+        let params = match parse_query_params(req.params) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
 
         let statements = split_statements(&req.cypher);
         if statements.is_empty() {
@@ -289,17 +296,21 @@ impl StudioApp {
         let mut total_stats = ExecutionStats::default();
         let mut last_result = QueryResult::default();
         let mut plans = Vec::with_capacity(statements.len());
+        let mut profiles = Vec::new();
 
         for stmt in &statements {
-            let plan = match self.engine.explain(&self.store, stmt) {
+            let plan = match self.engine.explain_with_params(&self.store, stmt, &params) {
                 Ok(p) => p,
                 Err(err) => return HttpResponse::error(400, err.to_string()),
             };
             plans.push(plan.explain());
 
-            match self.engine.execute(&mut self.store, stmt) {
+            match self.engine.execute_with_params(&mut self.store, stmt, &params) {
                 Ok(res) => {
                     total_stats.merge(&res.stats);
+                    if let Some(prof) = &res.profile {
+                        profiles.push(prof.clone());
+                    }
                     last_result = res;
                 }
                 Err(err) => return HttpResponse::error(400, err.to_string()),
@@ -315,6 +326,11 @@ impl StudioApp {
 
         let (rows, graph) = self.serialize_result_rows_and_graph(&last_result);
         let plan_text = plans.join("\n---\n");
+        let profile = if profiles.is_empty() {
+            None
+        } else {
+            Some(profiles.join("\n---\n"))
+        };
 
         HttpResponse::json(
             200,
@@ -327,6 +343,7 @@ impl StudioApp {
                 elapsed_us,
                 table,
                 plan: plan_text,
+                profile,
             },
         )
     }
@@ -482,6 +499,10 @@ impl StudioApp {
             Ok(parsed) => parsed,
             Err(resp) => return resp,
         };
+        let params = match parse_query_params(req.params) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
 
         let statements = split_statements(&req.cypher);
         if statements.is_empty() {
@@ -490,7 +511,7 @@ impl StudioApp {
 
         let mut plans = Vec::with_capacity(statements.len());
         for stmt in &statements {
-            match self.engine.explain(&self.store, stmt) {
+            match self.engine.explain_with_params(&self.store, stmt, &params) {
                 Ok(plan) => plans.push(plan.explain()),
                 Err(err) => return HttpResponse::error(400, err.to_string()),
             }
@@ -501,6 +522,61 @@ impl StudioApp {
             &ExplainResponse {
                 ok: true,
                 plan: plans.join("\n---\n"),
+            },
+        )
+    }
+
+    fn handle_profile(&mut self, body: &[u8]) -> HttpResponse {
+        let req: CypherRequest = match parse_json_body(body) {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+        let params = match parse_query_params(req.params) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+
+        let statements = split_statements(&req.cypher);
+        if statements.is_empty() {
+            return HttpResponse::error(400, "Cypher query must not be empty");
+        }
+
+        let start = Instant::now();
+        let mut total_stats = ExecutionStats::default();
+        let mut last_result = QueryResult::default();
+        let mut profiles = Vec::with_capacity(statements.len());
+
+        for stmt in &statements {
+            match self.engine.profile_with_params(&mut self.store, stmt, &params) {
+                Ok(res) => {
+                    total_stats.merge(&res.stats);
+                    profiles.push(res.profile.clone().unwrap_or_default());
+                    last_result = res;
+                }
+                Err(err) => return HttpResponse::error(400, err.to_string()),
+            }
+        }
+
+        let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        let mut combined_for_table = last_result.clone();
+        combined_for_table.stats = total_stats.clone();
+        let table = combined_for_table.format_table();
+
+        let (rows, graph) = self.serialize_result_rows_and_graph(&last_result);
+        let profile_text = profiles.join("\n---\n");
+
+        HttpResponse::json(
+            200,
+            &ProfileResponse {
+                ok: true,
+                columns: last_result.columns,
+                rows,
+                graph,
+                stats: total_stats,
+                elapsed_us,
+                table,
+                profile: profile_text,
             },
         )
     }
@@ -621,6 +697,13 @@ impl StudioApp {
         match GraphStore::flush(&mut self.store) {
             Ok(()) => HttpResponse::json(200, &OkResponse { ok: true }),
             Err(err) => HttpResponse::error(500, format!("failed to flush store: {err}")),
+        }
+    }
+
+    fn handle_compact(&mut self) -> HttpResponse {
+        match GraphStore::compact_wal(&mut self.store) {
+            Ok(stats) => HttpResponse::json(200, &CompactResponse { ok: true, stats }),
+            Err(err) => HttpResponse::error(500, format!("failed to compact WAL: {err}")),
         }
     }
 
@@ -758,8 +841,15 @@ struct OverviewResponse {
     rel_types: Vec<NameCountDto>,
     indexes: Vec<IndexDto>,
     wal_path: Option<String>,
+    wal_bytes: Option<u64>,
     sync_mode: &'static str,
     graph: GraphPayloadDto,
+}
+
+#[derive(Debug, Serialize)]
+struct CompactResponse {
+    ok: bool,
+    stats: CompactionStats,
 }
 
 #[derive(Debug, Serialize)]
@@ -782,6 +872,17 @@ struct ClearResponse {
 #[derive(Debug, Deserialize)]
 struct CypherRequest {
     cypher: String,
+    #[serde(default, deserialize_with = "deserialize_optional_raw_params")]
+    params: Option<Value>,
+}
+
+fn deserialize_optional_raw_params<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Serialize)]
@@ -801,6 +902,20 @@ struct QueryResponse {
     elapsed_us: u64,
     table: String,
     plan: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProfileResponse {
+    ok: bool,
+    columns: Vec<String>,
+    rows: Vec<Vec<CellDto>>,
+    graph: GraphPayloadDto,
+    stats: ExecutionStats,
+    elapsed_us: u64,
+    table: String,
+    profile: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -879,6 +994,65 @@ fn parse_json_body<T: for<'de> Deserialize<'de>>(
     }
     serde_json::from_slice(body)
         .map_err(|err| HttpResponse::error(400, format!("invalid JSON request body: {err}")))
+}
+
+fn parse_query_params(raw: Option<Value>) -> std::result::Result<QueryParams, HttpResponse> {
+    let Some(value) = raw else {
+        return Ok(QueryParams::new());
+    };
+    let Value::Object(map) = value else {
+        return Err(HttpResponse::error(
+            400,
+            "field 'params' must be a JSON object",
+        ));
+    };
+
+    let mut out = QueryParams::new();
+    for (key, val) in map {
+        match json_to_property_value(&key, &val) {
+            Ok(prop) => {
+                out.insert(key, prop);
+            }
+            Err(msg) => return Err(HttpResponse::error(400, msg)),
+        }
+    }
+    Ok(out)
+}
+
+fn json_to_property_value(key: &str, value: &Value) -> std::result::Result<PropertyValue, String> {
+    match value {
+        Value::Null => Ok(PropertyValue::Null),
+        Value::Bool(b) => Ok(PropertyValue::Bool(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(PropertyValue::Int(i))
+            } else if let Some(u) = n.as_u64() {
+                match i64::try_from(u) {
+                    Ok(i) => Ok(PropertyValue::Int(i)),
+                    Err(_) => Ok(PropertyValue::Float(u as f64)),
+                }
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() {
+                    Ok(PropertyValue::Float(f))
+                } else {
+                    Err(format!("parameter '${key}' contains a non-finite number"))
+                }
+            } else {
+                Err(format!("parameter '${key}' contains an unsupported number"))
+            }
+        }
+        Value::String(s) => Ok(PropertyValue::String(s.clone())),
+        Value::Array(items) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                list.push(json_to_property_value(key, item)?);
+            }
+            Ok(PropertyValue::List(list))
+        }
+        Value::Object(_) => Err(format!(
+            "parameter '${key}' cannot contain a nested JSON object"
+        )),
+    }
 }
 
 fn parse_index_query_params(query: Option<&str>) -> Option<IndexRequest> {
@@ -1213,7 +1387,18 @@ fn scenario_name_to_id(name: &str) -> Option<&'static str> {
                 Some("write_batch_edges_10k")
             }
         }
-        _ => None,
+        other => {
+            let lower = other.to_ascii_lowercase();
+            if lower.contains("allshortestpaths") || lower.contains("all shortest paths") {
+                Some("query_all_shortest_paths")
+            } else if lower.contains("reduce") && lower.contains("map") {
+                Some("query_reduce_map_projection")
+            } else if lower.contains("wal") && lower.contains("compact") {
+                Some("wal_compaction_10k")
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1315,5 +1500,59 @@ mod tests {
             parse_percentiles("4390.4 / 9900.2 / 14069.7"),
             Some((4390.4, 9900.2, 14069.7))
         );
+        assert_eq!(
+            scenario_name_to_id("allShortestPaths BFS 1..4 (10k graph)"),
+            Some("query_all_shortest_paths")
+        );
+        assert_eq!(
+            scenario_name_to_id("REDUCE + Map Projection (10k graph)"),
+            Some("query_reduce_map_projection")
+        );
+        assert_eq!(
+            scenario_name_to_id("WAL Compaction (10k -> 2k live)"),
+            Some("wal_compaction_10k")
+        );
+    }
+
+    #[test]
+    fn parses_and_validates_query_params() {
+        let ok_params = parse_query_params(Some(serde_json::json!({
+            "name": "Ada",
+            "age": 36,
+            "score": 98.5,
+            "active": true,
+            "empty": null,
+            "tags": ["rust", 1, false]
+        })));
+        assert!(ok_params.is_ok());
+        if let Ok(map) = ok_params {
+            assert_eq!(map.get("name"), Some(&PropertyValue::from("Ada")));
+            assert_eq!(map.get("age"), Some(&PropertyValue::Int(36)));
+            assert_eq!(map.get("score"), Some(&PropertyValue::Float(98.5)));
+            assert_eq!(map.get("active"), Some(&PropertyValue::Bool(true)));
+            assert_eq!(map.get("empty"), Some(&PropertyValue::Null));
+            assert_eq!(
+                map.get("tags"),
+                Some(&PropertyValue::List(vec![
+                    PropertyValue::from("rust"),
+                    PropertyValue::Int(1),
+                    PropertyValue::Bool(false),
+                ]))
+            );
+        }
+
+        // Non-object params rejected with 400
+        for bad in [
+            serde_json::json!([1, 2]),
+            serde_json::json!("bad"),
+            serde_json::json!(42),
+            serde_json::json!(null),
+        ] {
+            let err = parse_query_params(Some(bad));
+            assert!(err.is_err());
+            if let Err(resp) = err {
+                assert_eq!(resp.status, 400);
+            }
+        }
     }
 }

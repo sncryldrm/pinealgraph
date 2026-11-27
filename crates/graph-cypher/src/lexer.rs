@@ -147,10 +147,32 @@ pub enum TokenKind {
     If,
     /// `SHORTESTPATH`
     ShortestPath,
+    /// `ALLSHORTESTPATHS`
+    AllShortestPaths,
+    /// `PROFILE`
+    Profile,
+    /// `FOREACH`
+    Foreach,
+    /// `CALL`
+    Call,
+    /// `SHOW`
+    Show,
+    /// `INDEXES`
+    Indexes,
+    /// `LABELS`
+    Labels,
+    /// `RELATIONSHIP`
+    Relationship,
+    /// `TYPES`
+    Types,
+    /// `REDUCE`
+    Reduce,
 
-    // --- Identifiers & literals ---
+    // --- Identifiers, parameters & literals ---
     /// Unquoted or backtick-escaped identifier.
     Ident(String),
+    /// Query parameter name (`$name`, `` $`quoted param` ``), stored without the leading `$`.
+    Param(String),
     /// 64-bit signed integer literal.
     Int(i64),
     /// 64-bit floating-point literal.
@@ -213,6 +235,8 @@ pub enum TokenKind {
     Slash,
     /// `%`
     Percent,
+    /// `^`
+    Caret,
 
     /// Synthetic end-of-input marker.
     Eof,
@@ -276,6 +300,16 @@ impl TokenKind {
                 | Self::For
                 | Self::If
                 | Self::ShortestPath
+                | Self::AllShortestPaths
+                | Self::Profile
+                | Self::Foreach
+                | Self::Call
+                | Self::Show
+                | Self::Indexes
+                | Self::Labels
+                | Self::Relationship
+                | Self::Types
+                | Self::Reduce
         )
     }
 }
@@ -335,7 +369,18 @@ impl fmt::Display for TokenKind {
             Self::For => write!(f, "FOR"),
             Self::If => write!(f, "IF"),
             Self::ShortestPath => write!(f, "SHORTESTPATH"),
+            Self::AllShortestPaths => write!(f, "ALLSHORTESTPATHS"),
+            Self::Profile => write!(f, "PROFILE"),
+            Self::Foreach => write!(f, "FOREACH"),
+            Self::Call => write!(f, "CALL"),
+            Self::Show => write!(f, "SHOW"),
+            Self::Indexes => write!(f, "INDEXES"),
+            Self::Labels => write!(f, "LABELS"),
+            Self::Relationship => write!(f, "RELATIONSHIP"),
+            Self::Types => write!(f, "TYPES"),
+            Self::Reduce => write!(f, "REDUCE"),
             Self::Ident(name) => write!(f, "identifier '{name}'"),
+            Self::Param(name) => write!(f, "parameter '${name}'"),
             Self::Int(v) => write!(f, "integer '{v}'"),
             Self::Float(v) => write!(f, "float '{v}'"),
             Self::String(s) => write!(f, "string \"{s}\""),
@@ -366,6 +411,7 @@ impl fmt::Display for TokenKind {
             Self::PlusEq => write!(f, "'+='"),
             Self::Slash => write!(f, "'/'"),
             Self::Percent => write!(f, "'%'"),
+            Self::Caret => write!(f, "'^'"),
             Self::Eof => write!(f, "end of input"),
         }
     }
@@ -493,6 +539,11 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     TokenKind::Percent
                 }
+                '^' => {
+                    self.advance();
+                    TokenKind::Caret
+                }
+                '$' => self.lex_param(span)?,
                 '-' => {
                     self.advance();
                     if self.peek_char() == Some('>') {
@@ -730,6 +781,11 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_backtick_ident(&mut self, start_span: Span) -> Result<TokenKind> {
+        let ident = self.lex_backtick_name(start_span)?;
+        Ok(TokenKind::Ident(ident))
+    }
+
+    fn lex_backtick_name(&mut self, start_span: Span) -> Result<String> {
         // Consume opening backtick.
         self.advance();
         let mut ident = String::new();
@@ -747,7 +803,7 @@ impl<'a> Lexer<'a> {
                         message: "empty backtick-escaped identifier".to_owned(),
                     });
                 }
-                return Ok(TokenKind::Ident(ident));
+                return Ok(ident);
             }
             ident.push(ch);
         }
@@ -756,6 +812,32 @@ impl<'a> Lexer<'a> {
             column: start_span.column,
             message: "unterminated backtick-escaped identifier".to_owned(),
         })
+    }
+
+    fn lex_param(&mut self, start_span: Span) -> Result<TokenKind> {
+        // Consume leading '$'.
+        self.advance();
+        match self.peek_char() {
+            Some('`') => {
+                let backtick_span = self.current_span();
+                let name = self.lex_backtick_name(backtick_span)?;
+                Ok(TokenKind::Param(name))
+            }
+            Some(c) if is_ident_start(c) => {
+                let start = self.pos;
+                self.advance();
+                while matches!(self.peek_char(), Some(ch) if is_ident_continue(ch)) {
+                    self.advance();
+                }
+                let name = self.input[start..self.pos].to_owned();
+                Ok(TokenKind::Param(name))
+            }
+            _ => Err(GraphError::Parse {
+                line: start_span.line,
+                column: start_span.column,
+                message: "expected parameter name after '$'".to_owned(),
+            }),
+        }
     }
 
     fn lex_number(&mut self, start_span: Span) -> Result<TokenKind> {
@@ -954,6 +1036,26 @@ fn match_keyword(text: &str) -> Option<TokenKind> {
         Some(TokenKind::If)
     } else if text.eq_ignore_ascii_case("SHORTESTPATH") {
         Some(TokenKind::ShortestPath)
+    } else if text.eq_ignore_ascii_case("ALLSHORTESTPATHS") {
+        Some(TokenKind::AllShortestPaths)
+    } else if text.eq_ignore_ascii_case("PROFILE") {
+        Some(TokenKind::Profile)
+    } else if text.eq_ignore_ascii_case("FOREACH") {
+        Some(TokenKind::Foreach)
+    } else if text.eq_ignore_ascii_case("CALL") {
+        Some(TokenKind::Call)
+    } else if text.eq_ignore_ascii_case("SHOW") {
+        Some(TokenKind::Show)
+    } else if text.eq_ignore_ascii_case("INDEXES") {
+        Some(TokenKind::Indexes)
+    } else if text.eq_ignore_ascii_case("LABELS") {
+        Some(TokenKind::Labels)
+    } else if text.eq_ignore_ascii_case("RELATIONSHIP") {
+        Some(TokenKind::Relationship)
+    } else if text.eq_ignore_ascii_case("TYPES") {
+        Some(TokenKind::Types)
+    } else if text.eq_ignore_ascii_case("REDUCE") {
+        Some(TokenKind::Reduce)
     } else {
         None
     }
@@ -987,7 +1089,8 @@ mod tests {
         let input = "create MaTcH where RETURN set DELETE detach and OR xOr not IS null True false \
                      as DISTINCT order by asc ASCENDING DESC descending skip limit in CONTAINS \
                      starts ends with optional UNWIND merge ON remove UNION all EXPLAIN case WHEN \
-                     then ELSE end EXISTS any NONE single INDEX drop FOR if shortestPath";
+                     then ELSE end EXISTS any NONE single INDEX drop FOR if shortestPath \
+                     allShortestPaths PROFILE foreach CALL show INDEXES labels RELATIONSHIP types REDUCE";
         let tokens = lex_ok(input);
         let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
         let expected = vec![
@@ -1043,19 +1146,32 @@ mod tests {
             TokenKind::For,
             TokenKind::If,
             TokenKind::ShortestPath,
+            TokenKind::AllShortestPaths,
+            TokenKind::Profile,
+            TokenKind::Foreach,
+            TokenKind::Call,
+            TokenKind::Show,
+            TokenKind::Indexes,
+            TokenKind::Labels,
+            TokenKind::Relationship,
+            TokenKind::Types,
+            TokenKind::Reduce,
             TokenKind::Eof,
         ];
+        assert_eq!(expected.len() - 1, 62);
         assert_eq!(kinds, expected);
         for kind in &kinds[..kinds.len() - 1] {
             assert!(kind.is_keyword(), "expected {kind} to report is_keyword()");
             assert!(!kind.to_string().is_empty());
         }
         assert!(!TokenKind::Eof.is_keyword());
+        assert!(!TokenKind::Caret.is_keyword());
+        assert!(!TokenKind::Param("x".to_owned()).is_keyword());
     }
 
     #[test]
     fn lexes_operators_delimiters_and_ranges() {
-        let input = "-> <- - ( ) [ ] { } : | , ; . .. * = =~ <> != < <= > >= + += / % 1..3 xs[1..3] xs[..2] xs[1..]";
+        let input = "-> <- - ( ) [ ] { } : | , ; . .. * = =~ <> != < <= > >= + += / % ^ 2^3 1..3 xs[1..3] xs[..2] xs[1..]";
         let kinds: Vec<TokenKind> = lex_ok(input).into_iter().map(|t| t.kind).collect();
         assert_eq!(
             kinds,
@@ -1088,6 +1204,10 @@ mod tests {
                 TokenKind::PlusEq,
                 TokenKind::Slash,
                 TokenKind::Percent,
+                TokenKind::Caret,
+                TokenKind::Int(2),
+                TokenKind::Caret,
+                TokenKind::Int(3),
                 TokenKind::Int(1),
                 TokenKind::DotDot,
                 TokenKind::Int(3),
@@ -1109,6 +1229,34 @@ mod tests {
                 TokenKind::RBracket,
                 TokenKind::Eof,
             ]
+        );
+        assert_eq!(TokenKind::Caret.to_string(), "'^'");
+    }
+
+    #[test]
+    fn lexes_query_parameters() {
+        let input = "$name $min_age $_x1 $limit $SHOW $`quoted param` $`a``b` $şehir";
+        let tokens = lex_ok(input);
+        assert_eq!(tokens[0].span, Span::new(1, 1));
+        assert_eq!(tokens[1].span, Span::new(1, 7));
+        let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Param("name".to_owned()),
+                TokenKind::Param("min_age".to_owned()),
+                TokenKind::Param("_x1".to_owned()),
+                TokenKind::Param("limit".to_owned()),
+                TokenKind::Param("SHOW".to_owned()),
+                TokenKind::Param("quoted param".to_owned()),
+                TokenKind::Param("a`b".to_owned()),
+                TokenKind::Param("şehir".to_owned()),
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(
+            TokenKind::Param("min_age".to_owned()).to_string(),
+            "parameter '$min_age'"
         );
     }
 
@@ -1225,5 +1373,25 @@ mod tests {
         let (line, col, msg) = lex_err("MATCH (a) WHERE a.x ~ 'foo'");
         assert_eq!((line, col), (1, 21));
         assert!(msg.contains('~'));
+
+        let (line, col, msg) = lex_err("RETURN $");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("parameter name"));
+
+        let (line, col, msg) = lex_err("RETURN $ name");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("parameter name"));
+
+        let (line, col, msg) = lex_err("RETURN $123");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("parameter name"));
+
+        let (line, col, msg) = lex_err("RETURN $``");
+        assert_eq!((line, col), (1, 9));
+        assert!(msg.contains("empty backtick"));
+
+        let (line, col, msg) = lex_err("RETURN $`unclosed");
+        assert_eq!((line, col), (1, 9));
+        assert!(msg.contains("unterminated backtick"));
     }
 }

@@ -284,8 +284,10 @@ pub fn analyze_buffer(input: &str) -> BufferState {
     }
 }
 
-/// Returns `true` if a single input line starts with a `MATCH` clause (optionally followed
-/// by `WHERE ...`) without any terminating `RETURN`, `SET`, `DELETE`, `CREATE`, or `;`.
+/// Returns `true` if a single input line starts with a `MATCH` clause (optionally prefixed
+/// with `EXPLAIN`, `PROFILE`, or `OPTIONAL`, and optionally followed by `WHERE ...`) without
+/// any terminating clause (`RETURN`, `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `DETACH`,
+/// `FOREACH`, or `;`).
 ///
 /// This lets REPL users type idiomatic multi-line queries like:
 /// ```cypher
@@ -299,20 +301,33 @@ pub fn is_incomplete_match_prefix(line: &str) -> bool {
     let Ok(tokens) = tokenize(line) else {
         return false;
     };
-    let Some(first) = tokens.first() else {
-        return false;
-    };
-    if !matches!(first.kind, TokenKind::Match) {
+    let mut idx = 0usize;
+    if matches!(
+        tokens.get(idx).map(|tok| &tok.kind),
+        Some(TokenKind::Explain | TokenKind::Profile)
+    ) {
+        idx += 1;
+    }
+    if matches!(
+        tokens.get(idx).map(|tok| &tok.kind),
+        Some(TokenKind::Optional)
+    ) {
+        idx += 1;
+    }
+    if !matches!(tokens.get(idx).map(|tok| &tok.kind), Some(TokenKind::Match)) {
         return false;
     }
-    !tokens.iter().any(|tok| {
+    !tokens[idx..].iter().any(|tok| {
         matches!(
             tok.kind,
             TokenKind::Return
                 | TokenKind::Create
+                | TokenKind::Merge
                 | TokenKind::Set
+                | TokenKind::Remove
                 | TokenKind::Delete
                 | TokenKind::Detach
+                | TokenKind::Foreach
                 | TokenKind::Semicolon
         )
     })
@@ -363,7 +378,13 @@ mod tests {
         assert!(is_incomplete_match_prefix(
             "MATCH (n:Person) WHERE n.age > 20"
         ));
+        assert!(is_incomplete_match_prefix("PROFILE MATCH (n:Person)"));
+        assert!(is_incomplete_match_prefix("OPTIONAL MATCH (n:Person)"));
         assert!(!is_incomplete_match_prefix("MATCH (n:Person) RETURN n"));
+        assert!(!is_incomplete_match_prefix(
+            "PROFILE MATCH (n:Person) RETURN n"
+        ));
+        assert!(!is_incomplete_match_prefix("MATCH (n:Person) REMOVE n.temp"));
         assert!(!is_incomplete_match_prefix("INVALID CYPHER"));
     }
 }

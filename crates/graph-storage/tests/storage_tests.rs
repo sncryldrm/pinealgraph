@@ -936,3 +936,538 @@ fn visitors_noop_mutations_and_property_index_after_reopen() {
     assert_eq!(mem_store.config().wal_path(), None);
     assert_eq!(mem_store.node_count(), 0);
 }
+
+#[test]
+fn persisted_property_indexes_survive_restart_and_drops_stay_dropped() {
+    for sync_mode in [SyncMode::Fsync, SyncMode::Buffered] {
+        let dir = ok(TempDir::new());
+        let wal_path = dir.path().join("indexes.wal");
+        let cfg = StorageConfig::persistent(&wal_path, sync_mode);
+
+        let (n0, n1, n2) = {
+            let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+            let n0 = ok(store.create_node(
+                vec!["Person".to_owned()],
+                props(&[
+                    ("email", PropertyValue::from("alice@example.com")),
+                    ("age", PropertyValue::Int(30)),
+                ]),
+            ));
+            let n1 = ok(store.create_node(
+                vec!["Person".to_owned()],
+                props(&[
+                    ("email", PropertyValue::from("bob@example.com")),
+                    ("age", PropertyValue::Float(30.0)),
+                ]),
+            ));
+
+            // Create two indexes via GraphStore trait; second call on same pair must write 0 bytes.
+            ok(GraphStore::create_property_index(&mut store, "Person", "email"));
+            ok(GraphStore::create_property_index(&mut store, "Person", "age"));
+            ok(store.flush());
+            let len_after_create = ok(std::fs::metadata(&wal_path)).len();
+            ok(GraphStore::create_property_index(&mut store, "Person", "email"));
+            ok(store.flush());
+            assert_eq!(ok(std::fs::metadata(&wal_path)).len(), len_after_create);
+
+            // Inherent method also persists to WAL.
+            store.create_property_index("Person", "city");
+
+            // Drop one index via GraphStore trait; dropping absent index must write 0 bytes.
+            assert!(ok(GraphStore::drop_property_index(
+                &mut store,
+                "Person",
+                "city"
+            )));
+            ok(store.flush());
+            let len_after_drop = ok(std::fs::metadata(&wal_path)).len();
+            assert!(!ok(GraphStore::drop_property_index(
+                &mut store,
+                "Person",
+                "city"
+            )));
+            assert!(!ok(GraphStore::drop_property_index(
+                &mut store,
+                "Person",
+                "never_existed"
+            )));
+            ok(store.flush());
+            assert_eq!(ok(std::fs::metadata(&wal_path)).len(), len_after_drop);
+
+            // Insert a node AFTER index creation to confirm live indexing & replay ordering.
+            let n2 = ok(store.create_node(
+                vec!["Person".to_owned()],
+                props(&[
+                    ("email", PropertyValue::from("carol@example.com")),
+                    ("age", PropertyValue::Int(42)),
+                ]),
+            ));
+            ok(store.flush());
+            (n0, n1, n2)
+        };
+
+        // Reopen and verify active indexes survived while dropped index stayed dropped.
+        let mut reopened = ok(InMemoryGraphStore::open(cfg.clone()));
+        assert!(reopened.has_property_index("Person", "email"));
+        assert!(reopened.has_property_index("Person", "age"));
+        assert!(!reopened.has_property_index("Person", "city"));
+        assert_eq!(
+            reopened.list_property_indexes(),
+            vec![
+                ("Person".to_owned(), "age".to_owned()),
+                ("Person".to_owned(), "email".to_owned()),
+            ]
+        );
+        assert_eq!(
+            collect_by_property(
+                &reopened,
+                "Person",
+                "email",
+                &PropertyValue::from("alice@example.com")
+            ),
+            BTreeSet::from([n0])
+        );
+        assert_eq!(
+            collect_by_property(
+                &reopened,
+                "Person",
+                "email",
+                &PropertyValue::from("carol@example.com")
+            ),
+            BTreeSet::from([n2])
+        );
+        assert_eq!(
+            collect_by_property(&reopened, "Person", "age", &PropertyValue::Int(30)),
+            BTreeSet::from([n0, n1])
+        );
+
+        // Drop `age` after reopen, close, and verify it stays dropped on a second reopen.
+        assert!(ok(GraphStore::drop_property_index(
+            &mut reopened,
+            "Person",
+            "age"
+        )));
+        ok(reopened.flush());
+        drop(reopened);
+
+        let reopened2 = ok(InMemoryGraphStore::open(cfg));
+        assert!(reopened2.has_property_index("Person", "email"));
+        assert!(!reopened2.has_property_index("Person", "age"));
+        assert!(!reopened2.has_property_index("Person", "city"));
+        assert_eq!(
+            reopened2.list_property_indexes(),
+            vec![("Person".to_owned(), "email".to_owned())]
+        );
+    }
+}
+
+#[test]
+fn compact_wal_heavy_churn_preserves_ids_tombstones_indexes_and_shrinks_wal() {
+    for sync_mode in [SyncMode::Fsync, SyncMode::Buffered] {
+        let dir = ok(TempDir::new());
+        let wal_path = dir.path().join("heavy_churn.wal");
+        let cfg = StorageConfig::persistent(&wal_path, sync_mode);
+
+        let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+
+        // Create 500 nodes.
+        let mut node_batch = Vec::with_capacity(500);
+        for i in 0..500_i64 {
+            let label = if i % 2 == 0 { "Person" } else { "Account" };
+            node_batch.push((
+                vec![label.to_owned()],
+                props(&[
+                    ("uid", PropertyValue::Int(i)),
+                    ("tag", PropertyValue::from(format!("v0_{i}"))),
+                    ("group", PropertyValue::Int(i % 10)),
+                ]),
+            ));
+        }
+        let node_ids = ok(store.create_nodes_batch(node_batch));
+        assert_eq!(node_ids.len(), 500);
+
+        // Create 1,000 edges (including self-loops and cross-links).
+        let mut edge_batch = Vec::with_capacity(1_000);
+        for i in 0..1_000_usize {
+            let src = node_ids[i % 500];
+            let dst = if i % 25 == 0 {
+                src
+            } else {
+                node_ids[(i * 7 + 13) % 500]
+            };
+            edge_batch.push((
+                src,
+                dst,
+                if i % 2 == 0 {
+                    "KNOWS".to_owned()
+                } else {
+                    "LINKS".to_owned()
+                },
+                props(&[
+                    ("eid_seq", PropertyValue::Int(i as i64)),
+                    ("weight", PropertyValue::Float(i as f64 * 0.25)),
+                ]),
+            ));
+        }
+        let edge_ids = ok(store.create_edges_batch(edge_batch));
+        assert_eq!(edge_ids.len(), 1_000);
+
+        // Repeatedly update properties to generate heavy WAL churn.
+        for round in 1..=5_i64 {
+            for &nid in &node_ids {
+                ok(store.set_node_property(
+                    nid,
+                    "tag".to_owned(),
+                    PropertyValue::from(format!("v{round}_{}", nid.as_u64())),
+                ));
+            }
+        }
+        for (idx, &eid) in edge_ids.iter().enumerate() {
+            if idx % 3 == 0 {
+                ok(store.set_edge_property(
+                    eid,
+                    "weight".to_owned(),
+                    PropertyValue::Float(100.0 + idx as f64),
+                ));
+            }
+        }
+
+        // Delete ~80% of nodes leaving tombstones at beginning (0..40), middle, and tail (460..500).
+        // Keeping nodes where 40 <= i < 460 && i % 4 == 0 gives 105 live nodes,
+        // and we also delete ~80%+ of edges (via detach_delete_node + explicit delete_edge).
+        let mut deleted_nodes = BTreeSet::new();
+        for (i, &nid) in node_ids.iter().enumerate() {
+            let keep = (40..460).contains(&i) && (i % 4 == 0);
+            if !keep {
+                ok(store.detach_delete_node(nid));
+                deleted_nodes.insert(nid);
+            }
+        }
+        // Delete half of remaining live edges directly to create extra edge gaps.
+        let remaining_edges = store.all_edge_ids();
+        for (k, &eid) in remaining_edges.iter().enumerate() {
+            if k % 2 == 0 {
+                ok(store.delete_edge(eid));
+            }
+        }
+
+        // Register 2 secondary property indexes (and create+drop a 3rd to verify it stays absent).
+        ok(GraphStore::create_property_index(&mut store, "Person", "uid"));
+        ok(GraphStore::create_property_index(&mut store, "Person", "group"));
+        ok(GraphStore::create_property_index(&mut store, "Account", "uid"));
+        assert!(ok(GraphStore::drop_property_index(
+            &mut store,
+            "Account",
+            "uid"
+        )));
+
+        // Snapshot exact live state before compaction.
+        let expected_nodes: Vec<_> = store
+            .all_node_ids()
+            .into_iter()
+            .map(|id| some(store.get_node(id), "live node before compact").clone())
+            .collect();
+        let expected_edges: Vec<_> = store
+            .all_edge_ids()
+            .into_iter()
+            .map(|id| some(store.get_edge(id), "live edge before compact").clone())
+            .collect();
+        assert_eq!(expected_nodes.len(), 105);
+        assert!(expected_nodes.len() < 150);
+        assert!(expected_edges.len() < 200);
+        assert!(deleted_nodes.contains(&NodeId::new(0)));
+        assert!(deleted_nodes.contains(&NodeId::new(250)));
+        assert!(deleted_nodes.contains(&NodeId::new(499)));
+
+        // Compact WAL!
+        let stats = ok(GraphStore::compact_wal(&mut store));
+        assert!(
+            stats.bytes_after < stats.bytes_before,
+            "expected compacted WAL ({}) to shrink below original ({})",
+            stats.bytes_after,
+            stats.bytes_before
+        );
+        assert_eq!(stats.live_nodes, expected_nodes.len());
+        assert_eq!(stats.live_edges, expected_edges.len());
+        assert_eq!(stats.persisted_indexes, 2);
+
+        // No leftover temp file should remain.
+        let tmp_path = {
+            let mut os = wal_path.as_os_str().to_os_string();
+            os.push(".compact.tmp");
+            std::path::PathBuf::from(os)
+        };
+        assert!(!tmp_path.exists());
+        assert_eq!(ok(std::fs::metadata(&wal_path)).len(), stats.bytes_after);
+
+        drop(store);
+
+        // Reopen from compacted WAL and verify 100% fidelity!
+        let mut reopened = ok(InMemoryGraphStore::open(cfg));
+        assert_eq!(reopened.node_count(), expected_nodes.len());
+        assert_eq!(reopened.edge_count(), expected_edges.len());
+
+        for expected in &expected_nodes {
+            let actual = some(reopened.get_node(expected.id), "surviving node");
+            assert_eq!(actual, expected);
+        }
+        for &deleted_id in &deleted_nodes {
+            assert!(reopened.get_node(deleted_id).is_none());
+        }
+
+        let live_edge_id_set: BTreeSet<EdgeId> = expected_edges.iter().map(|e| e.id).collect();
+        for expected in &expected_edges {
+            let actual = some(reopened.get_edge(expected.id), "surviving edge");
+            assert_eq!(actual, expected);
+        }
+        for eid in 0..1_000_u64 {
+            let id = EdgeId::new(eid);
+            if !live_edge_id_set.contains(&id) {
+                assert!(reopened.get_edge(id).is_none());
+            }
+        }
+
+        // Verify secondary property indexes survived compaction and work via O(1) lookup.
+        assert!(reopened.has_property_index("Person", "uid"));
+        assert!(reopened.has_property_index("Person", "group"));
+        assert!(!reopened.has_property_index("Account", "uid"));
+        assert_eq!(
+            reopened.list_property_indexes(),
+            vec![
+                ("Person".to_owned(), "group".to_owned()),
+                ("Person".to_owned(), "uid".to_owned()),
+            ]
+        );
+        // Node 40 is even -> Person with uid=40, group=0.
+        assert_eq!(
+            collect_by_property(&reopened, "Person", "uid", &PropertyValue::Int(40)),
+            BTreeSet::from([NodeId::new(40)])
+        );
+        // Deleted node 0 must NOT appear in index.
+        assert!(
+            collect_by_property(&reopened, "Person", "uid", &PropertyValue::Int(0)).is_empty()
+        );
+
+        // Verify monotonic ID high-water marks: new node/edge MUST NEVER reuse tombstone slots!
+        let new_node = ok(reopened.create_node(
+            vec!["Person".to_owned()],
+            props(&[("uid", PropertyValue::Int(9_999))]),
+        ));
+        assert_eq!(new_node, NodeId::new(500));
+
+        let new_edge = ok(reopened.create_edge(
+            NodeId::new(40),
+            new_node,
+            "AFTER_COMPACT".to_owned(),
+            PropertyMap::new(),
+        ));
+        assert_eq!(new_edge, EdgeId::new(1_000));
+    }
+}
+
+#[test]
+fn compact_wal_ephemeral_returns_zero_bytes_and_live_counts() {
+    let mut store = InMemoryGraphStore::new_in_memory();
+    let n0 = ok(store.create_node(vec!["Person".to_owned()], PropertyMap::new()));
+    let n1 = ok(store.create_node(vec!["Person".to_owned()], PropertyMap::new()));
+    let _e0 = ok(store.create_edge(n0, n1, "KNOWS".to_owned(), PropertyMap::new()));
+    ok(GraphStore::create_property_index(&mut store, "Person", "name"));
+
+    let stats = ok(store.compact_wal());
+    assert_eq!(stats.bytes_before, 0);
+    assert_eq!(stats.bytes_after, 0);
+    assert_eq!(stats.live_nodes, 2);
+    assert_eq!(stats.live_edges, 1);
+    assert_eq!(stats.persisted_indexes, 1);
+}
+
+#[test]
+fn compact_wal_followed_by_live_mutations_and_reopen_recovers_both() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("compact_then_mutate.wal");
+    let cfg = StorageConfig::persistent(&wal_path, SyncMode::Fsync);
+
+    let (n1, n3, e1, e2) = {
+        let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+        let n0 = ok(store.create_node(
+            vec!["User".to_owned()],
+            props(&[("name", PropertyValue::from("Ghost"))]),
+        ));
+        let n1 = ok(store.create_node(
+            vec!["User".to_owned()],
+            props(&[("name", PropertyValue::from("Alice"))]),
+        ));
+        let n2 = ok(store.create_node(
+            vec!["User".to_owned()],
+            props(&[("name", PropertyValue::from("Temp"))]),
+        ));
+        let e0 = ok(store.create_edge(n0, n1, "OLD".to_owned(), PropertyMap::new()));
+        let e1 = ok(store.create_edge(n1, n1, "SELF".to_owned(), PropertyMap::new()));
+        ok(store.delete_edge(e0));
+        ok(store.delete_node(n0));
+        ok(store.delete_node(n2));
+        ok(GraphStore::create_property_index(&mut store, "User", "name"));
+
+        let stats = ok(store.compact_wal());
+        assert_eq!(stats.live_nodes, 1);
+        assert_eq!(stats.live_edges, 1);
+        assert_eq!(stats.persisted_indexes, 1);
+
+        // Now perform live mutations AFTER compaction on the same store instance!
+        let n3 = ok(store.create_node(
+            vec!["User".to_owned()],
+            props(&[("name", PropertyValue::from("Bob"))]),
+        ));
+        assert_eq!(n3, NodeId::new(3));
+
+        ok(store.set_node_property(n1, "role".to_owned(), PropertyValue::from("admin")));
+        let e2 = ok(store.create_edge(
+            n1,
+            n3,
+            "MENTORS".to_owned(),
+            props(&[("since", PropertyValue::Int(2026))]),
+        ));
+        assert_eq!(e2, EdgeId::new(2));
+        ok(GraphStore::create_property_index(&mut store, "User", "role"));
+        ok(store.flush());
+        (n1, n3, e1, e2)
+    };
+
+    // First reopen verifies compacted snapshot + post-compaction mutations.
+    let mut reopened = ok(InMemoryGraphStore::open(cfg.clone()));
+    assert_eq!(reopened.node_count(), 2);
+    assert_eq!(reopened.edge_count(), 2);
+    assert!(reopened.get_node(NodeId::new(0)).is_none());
+    assert!(reopened.get_node(NodeId::new(2)).is_none());
+    assert_eq!(
+        some(reopened.get_node(n1), "n1").property("role"),
+        Some(&PropertyValue::from("admin"))
+    );
+    assert_eq!(
+        some(reopened.get_node(n3), "n3").property("name"),
+        Some(&PropertyValue::from("Bob"))
+    );
+    assert!(reopened.get_edge(e1).is_some());
+    assert_eq!(
+        some(reopened.get_edge(e2), "e2").property("since"),
+        Some(&PropertyValue::Int(2026))
+    );
+    assert!(reopened.has_property_index("User", "name"));
+    assert!(reopened.has_property_index("User", "role"));
+    assert_eq!(
+        collect_by_property(&reopened, "User", "name", &PropertyValue::from("Bob")),
+        BTreeSet::from([n3])
+    );
+    assert_eq!(
+        collect_by_property(&reopened, "User", "role", &PropertyValue::from("admin")),
+        BTreeSet::from([n1])
+    );
+
+    // Delete EVERYTHING, compact an all-tombstone store, reopen, and ensure IDs STILL advance!
+    ok(reopened.detach_delete_node(n1));
+    ok(reopened.detach_delete_node(n3));
+    let empty_stats = ok(reopened.compact_wal());
+    assert_eq!(empty_stats.live_nodes, 0);
+    assert_eq!(empty_stats.live_edges, 0);
+    assert_eq!(empty_stats.persisted_indexes, 2);
+    drop(reopened);
+
+    let mut reopened2 = ok(InMemoryGraphStore::open(cfg));
+    assert_eq!(reopened2.node_count(), 0);
+    assert_eq!(reopened2.edge_count(), 0);
+    assert!(reopened2.has_property_index("User", "name"));
+    assert!(reopened2.has_property_index("User", "role"));
+    let n4 = ok(reopened2.create_node(vec!["User".to_owned()], PropertyMap::new()));
+    assert_eq!(n4, NodeId::new(4));
+    let e3 = ok(reopened2.create_edge(n4, n4, "LOOP".to_owned(), PropertyMap::new()));
+    assert_eq!(e3, EdgeId::new(3));
+}
+
+#[test]
+fn wal_rejects_advance_next_ids_regression() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("regress.wal");
+
+    // Write valid header + CreateNode(0) + CreateNode(1) + AdvanceNextIds(next_node_id=1, next_edge_id=0)
+    let mut raw = Vec::new();
+    raw.extend_from_slice(WAL_MAGIC);
+    raw.extend_from_slice(&WAL_VERSION.to_le_bytes());
+
+    let frames = [
+        WalRecord::CreateNode {
+            id: NodeId::new(0),
+            labels: Vec::new(),
+            properties: PropertyMap::new(),
+        },
+        WalRecord::CreateNode {
+            id: NodeId::new(1),
+            labels: Vec::new(),
+            properties: PropertyMap::new(),
+        },
+        WalRecord::AdvanceNextIds {
+            next_node_id: 1,
+            next_edge_id: 0,
+        },
+    ];
+    let mut third_offset = 0_u64;
+    for (idx, rec) in frames.iter().enumerate() {
+        if idx == 2 {
+            third_offset = raw.len() as u64;
+        }
+        let mut payload = Vec::new();
+        ok(encode_record(rec, &mut payload));
+        let crc = crc32fast::hash(&payload);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&crc.to_le_bytes());
+        raw.extend_from_slice(&payload);
+    }
+    ok(std::fs::write(&wal_path, &raw));
+
+    let err = InMemoryGraphStore::open(StorageConfig::persistent(&wal_path, SyncMode::Fsync));
+    assert!(matches!(
+        err,
+        Err(GraphError::WalCorruption { offset, .. }) if offset == third_offset
+    ));
+
+    // Also verify edge ID regression is rejected.
+    let edge_wal = dir.path().join("edge_regress.wal");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(WAL_MAGIC);
+    raw.extend_from_slice(&WAL_VERSION.to_le_bytes());
+    let edge_frames = [
+        WalRecord::CreateNode {
+            id: NodeId::new(0),
+            labels: Vec::new(),
+            properties: PropertyMap::new(),
+        },
+        WalRecord::CreateEdge {
+            id: EdgeId::new(0),
+            src: NodeId::new(0),
+            dst: NodeId::new(0),
+            rel_type: "SELF".to_owned(),
+            properties: PropertyMap::new(),
+        },
+        WalRecord::AdvanceNextIds {
+            next_node_id: 1,
+            next_edge_id: 0,
+        },
+    ];
+    let mut regress_offset = 0_u64;
+    for (idx, rec) in edge_frames.iter().enumerate() {
+        if idx == 2 {
+            regress_offset = raw.len() as u64;
+        }
+        let mut payload = Vec::new();
+        ok(encode_record(rec, &mut payload));
+        let crc = crc32fast::hash(&payload);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&crc.to_le_bytes());
+        raw.extend_from_slice(&payload);
+    }
+    ok(std::fs::write(&edge_wal, &raw));
+    let err = InMemoryGraphStore::open(StorageConfig::persistent(&edge_wal, SyncMode::Fsync));
+    assert!(matches!(
+        err,
+        Err(GraphError::WalCorruption { offset, .. }) if offset == regress_offset
+    ));
+}

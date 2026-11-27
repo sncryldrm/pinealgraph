@@ -1,20 +1,90 @@
-//! Local `rust-graph-db` benchmark scenarios covering all 5 scenario families (21 scenarios):
+//! Local `rust-graph-db` benchmark scenarios covering all 5 scenario families (24 scenarios):
 //! 1. Single and batch (`10k`, `100k`) node & edge writes (`ops/sec`, `p50`/`p95`/`p99`)
 //! 2. Property `SET` (update) and `DETACH DELETE` speed
 //! 3. 1-hop, 2-hop, 3-hop, and filtered `MATCH ... WHERE ... RETURN` traversal latency
-//! 4. Advanced Cypher (`OPTIONAL MATCH`+`COALESCE`, `WITH`+aggregation, `UNWIND`+`CASE`, `shortestPath`, `MERGE` upsert)
-//! 5. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost
+//! 4. Advanced Cypher (`OPTIONAL MATCH`+`COALESCE`, `WITH`+aggregation, `UNWIND`+`CASE`, `shortestPath`, `allShortestPaths`, `REDUCE`+map projection, `MERGE` upsert)
+//! 5. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost & WAL compaction
 
 use crate::report::ScenarioRecord;
 use crate::stats::{LatencyCollector, MetricSummary};
 use crate::workload::{SyntheticGraph, WorkloadConfig};
 use graph_core::{GraphStore, NodeId, PropertyValue};
-use graph_engine::QueryEngine;
+use graph_engine::{QueryEngine, QueryParams};
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::time::Instant;
 use tempfile::tempdir;
+
+/// Parameterized Phase 5 `allShortestPaths` Cypher query shared by `rust-graph-db` and Neo4j 5 CE.
+pub const ALL_SHORTEST_PATHS_QUERY: &str = "MATCH (a:Person {uid: $src}), (b:Person {uid: $dst}), p = allShortestPaths((a)-[:KNOWS*1..4]->(b)) RETURN length(p) AS hops";
+
+/// Parameterized Phase 5 `REDUCE` + map projection Cypher query shared by `rust-graph-db` and Neo4j 5 CE.
+pub const REDUCE_MAP_PROJECTION_QUERY: &str = "MATCH (a:Person {uid: $uid})-[:KNOWS]->(b:Person) WITH a, collect(b.score) AS scores RETURN a { .uid, .city, total: reduce(s = 0.0, x IN scores | s + x) } AS summary";
+
+/// Pre-builds deterministic `$src`/`$dst` parameter maps for [`ALL_SHORTEST_PATHS_QUERY`].
+pub fn all_shortest_path_params(graph: &SyntheticGraph, count: usize) -> Vec<QueryParams> {
+    graph
+        .all_shortest_path_pairs(count)
+        .into_iter()
+        .map(|(src, dst)| {
+            let mut params = QueryParams::new();
+            params.insert("src".to_owned(), PropertyValue::Int(src));
+            params.insert("dst".to_owned(), PropertyValue::Int(dst));
+            params
+        })
+        .collect()
+}
+
+/// Pre-builds deterministic `$uid` parameter maps for [`REDUCE_MAP_PROJECTION_QUERY`].
+pub fn reduce_map_projection_params(graph: &SyntheticGraph, count: usize) -> Vec<QueryParams> {
+    if count == 0 || graph.anchor_uids.is_empty() {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|i| {
+            let uid = graph.anchor_uids[i % graph.anchor_uids.len()];
+            let mut params = QueryParams::new();
+            params.insert("uid".to_owned(), PropertyValue::Int(uid));
+            params
+        })
+        .collect()
+}
+
+/// Builds a persistent WAL-backed store populated with `graph.nodes`, detach-deletes 80% of
+/// nodes (`idx % 5 != 0`), flushes pending WAL frames, and returns `(store, expected_live_nodes)`.
+pub fn prepare_wal_compaction_store(
+    graph: &SyntheticGraph,
+    wal_path: &Path,
+) -> Result<(InMemoryGraphStore, usize), String> {
+    let mut store = InMemoryGraphStore::open(StorageConfig::persistent(
+        wal_path,
+        SyncMode::Buffered,
+    ))
+    .map_err(|err| format!("failed to open WAL compaction store: {err}"))?;
+
+    let node_ids = store
+        .create_nodes_batch(graph.to_node_batch())
+        .map_err(|err| format!("WAL compaction batch node insert failed: {err}"))?;
+
+    let mut deleted = 0_usize;
+    for (idx, &nid) in node_ids.iter().enumerate() {
+        if idx % 5 != 0 {
+            store
+                .detach_delete_node(nid)
+                .map_err(|err| format!("WAL compaction detach-delete failed: {err}"))?;
+            deleted += 1;
+        }
+    }
+
+    store
+        .flush()
+        .map_err(|err| format!("WAL compaction setup flush failed: {err}"))?;
+
+    let expected_live = node_ids.len().saturating_sub(deleted);
+    Ok((store, expected_live))
+}
 
 /// Populates an [`InMemoryGraphStore`] with the nodes and edges of `graph` and
 /// optionally creates secondary property indexes on `(:Person {uid})` and `(:Person {city})`.
@@ -79,14 +149,14 @@ pub fn delete_person_by_uid(store: &mut InMemoryGraphStore, uid: i64) -> Result<
     Ok(())
 }
 
-/// Runs all 5 scenario families (21 scenarios total) and merges optional Neo4j metrics by ID.
+/// Runs all 5 scenario families (24 scenarios total) and merges optional Neo4j metrics by ID.
 pub fn run_all_scenarios(
     config: &WorkloadConfig,
     small_graph: &SyntheticGraph,
     large_graph: &SyntheticGraph,
     neo4j_metrics: &BTreeMap<String, MetricSummary>,
 ) -> Result<Vec<ScenarioRecord>, String> {
-    let mut records = Vec::with_capacity(21);
+    let mut records = Vec::with_capacity(24);
 
     // Family 1 & 2: Single/batch writes, SET, DELETE
     let mut write_and_mut = run_write_and_mutation_scenarios(config, small_graph, large_graph, neo4j_metrics)?;
@@ -306,6 +376,25 @@ pub fn run_traversal_and_query_scenarios(
         config.warmup_iters,
     )?;
 
+    // Phase 5 parameterized Cypher read-only scenarios (run before mutating MERGE upsert)
+    let asp_params = all_shortest_path_params(graph, config.query_samples);
+    let all_shortest_paths_metric = bench_cypher_parameterized_queries(
+        &engine,
+        &mut store,
+        ALL_SHORTEST_PATHS_QUERY,
+        &asp_params,
+        config.warmup_iters,
+    )?;
+
+    let rmp_params = reduce_map_projection_params(graph, config.query_samples);
+    let reduce_map_proj_metric = bench_cypher_parameterized_queries(
+        &engine,
+        &mut store,
+        REDUCE_MAP_PROJECTION_QUERY,
+        &rmp_params,
+        config.warmup_iters,
+    )?;
+
     // Advanced Cypher mutating MERGE upsert (exercises both ON MATCH and ON CREATE + cleans up synthetic UIDs)
     let merge_upsert_metric = bench_merge_upsert_queries(
         &engine,
@@ -398,11 +487,29 @@ pub fn run_traversal_and_query_scenarios(
             neo4j: neo4j_metrics.get("query_merge_upsert").cloned(),
             neo4j_note: None,
         },
+        ScenarioRecord {
+            id: "query_all_shortest_paths".to_owned(),
+            name: format!("allShortestPaths BFS 1..4 ({graph_label} graph)"),
+            category: "Cypher Advanced".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: all_shortest_paths_metric,
+            neo4j: neo4j_metrics.get("query_all_shortest_paths").cloned(),
+            neo4j_note: None,
+        },
+        ScenarioRecord {
+            id: "query_reduce_map_projection".to_owned(),
+            name: format!("REDUCE + Map Projection ({graph_label} graph)"),
+            category: "Cypher Advanced".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: reduce_map_proj_metric,
+            neo4j: neo4j_metrics.get("query_reduce_map_projection").cloned(),
+            neo4j_note: None,
+        },
     ])
 }
 
 /// Runs WAL durability comparison scenarios (`SyncMode::Fsync` vs. `SyncMode::Buffered`)
-/// for both single-node and batched writes.
+/// for both single-node and batched writes, plus WAL compaction after 80% delete churn.
 pub fn run_wal_scenarios(
     config: &WorkloadConfig,
     small_graph: &SyntheticGraph,
@@ -411,6 +518,7 @@ pub fn run_wal_scenarios(
     let wal_single_buffered = bench_wal_single_writes(config, small_graph, SyncMode::Buffered)?;
     let wal_batch_fsync = bench_wal_batch_writes(config, small_graph, SyncMode::Fsync)?;
     let wal_batch_buffered = bench_wal_batch_writes(config, small_graph, SyncMode::Buffered)?;
+    let wal_compaction = bench_wal_compaction(config, small_graph)?;
 
     let wal_note = Some("N/A (embedded WAL)".to_owned());
     let batch_label = format_count(small_graph.nodes.len());
@@ -450,6 +558,15 @@ pub fn run_wal_scenarios(
             unit_label: "batch".to_owned(),
             rust_db: wal_batch_buffered,
             neo4j: None,
+            neo4j_note: wal_note.clone(),
+        },
+        ScenarioRecord {
+            id: "wal_compaction_10k".to_owned(),
+            name: format!("WAL Compaction {batch_label} (80% deleted)"),
+            category: "WAL Durability".to_owned(),
+            unit_label: "batch".to_owned(),
+            rust_db: wal_compaction,
+            neo4j: None,
             neo4j_note: wal_note,
         },
     ])
@@ -480,6 +597,38 @@ fn bench_cypher_queries(
         let res = engine
             .execute(store, q)
             .map_err(|err| format!("query failed (`{q}`): {err}"))?;
+        std::hint::black_box(res.rows.len());
+        collector.record_duration(start.elapsed(), 1);
+    }
+
+    Ok(collector.finish())
+}
+
+fn bench_cypher_parameterized_queries(
+    engine: &QueryEngine,
+    store: &mut InMemoryGraphStore,
+    cypher: &str,
+    params_list: &[QueryParams],
+    warmup_iters: usize,
+) -> Result<MetricSummary, String> {
+    if params_list.is_empty() {
+        return Ok(MetricSummary::empty());
+    }
+
+    for i in 0..warmup_iters {
+        let params = &params_list[i % params_list.len()];
+        let res = engine
+            .execute_with_params(store, cypher, params)
+            .map_err(|err| format!("warmup parameterized query failed (`{cypher}`): {err}"))?;
+        std::hint::black_box(res.rows.len());
+    }
+
+    let mut collector = LatencyCollector::with_capacity(params_list.len());
+    for params in params_list {
+        let start = Instant::now();
+        let res = engine
+            .execute_with_params(store, cypher, params)
+            .map_err(|err| format!("parameterized query failed (`{cypher}`): {err}"))?;
         std::hint::black_box(res.rows.len());
         collector.record_duration(start.elapsed(), 1);
     }
@@ -798,6 +947,47 @@ fn bench_wal_batch_writes(
     Ok(collector.finish())
 }
 
+fn bench_wal_compaction(
+    config: &WorkloadConfig,
+    graph: &SyntheticGraph,
+) -> Result<MetricSummary, String> {
+    let iters = config.batch_iters.max(1);
+    let warmup = 1_usize;
+    let mut collector = LatencyCollector::with_capacity(iters);
+
+    for iter in 0..(warmup + iters) {
+        let dir =
+            tempdir().map_err(|err| format!("failed to create WAL compaction tempdir: {err}"))?;
+        let wal_path = dir.path().join("compact.wal");
+        let (mut store, expected_live) = prepare_wal_compaction_store(graph, &wal_path)?;
+
+        let start = Instant::now();
+        let stats = store
+            .compact_wal()
+            .map_err(|err| format!("WAL compaction failed: {err}"))?;
+        let elapsed = start.elapsed();
+
+        if stats.bytes_after >= stats.bytes_before {
+            return Err(format!(
+                "WAL compaction did not shrink WAL file (before={} B, after={} B)",
+                stats.bytes_before, stats.bytes_after
+            ));
+        }
+        if stats.live_nodes != expected_live {
+            return Err(format!(
+                "WAL compaction live_nodes mismatch: expected {expected_live}, got {}",
+                stats.live_nodes
+            ));
+        }
+
+        if iter >= warmup {
+            collector.record_duration(elapsed, stats.live_nodes as u64);
+        }
+    }
+
+    Ok(collector.finish())
+}
+
 fn format_count(n: usize) -> String {
     if n >= 1_000 && n % 1_000 == 0 {
         format!("{}k", n / 1_000)
@@ -831,7 +1021,7 @@ mod tests {
             Err(err) => panic!("run_all_scenarios failed: {err}"),
         };
 
-        assert_eq!(records.len(), 21);
+        assert_eq!(records.len(), 24);
         let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
         for expected in [
             "write_single_node",
@@ -851,10 +1041,13 @@ mod tests {
             "query_unwind_case",
             "query_shortest_path",
             "query_merge_upsert",
+            "query_all_shortest_paths",
+            "query_reduce_map_projection",
             "wal_single_fsync_on",
             "wal_single_fsync_off",
             "wal_batch_10k_fsync_on",
             "wal_batch_10k_fsync_off",
+            "wal_compaction_10k",
         ] {
             assert!(ids.contains(&expected), "missing scenario id `{expected}`");
         }
@@ -980,12 +1173,111 @@ mod tests {
             assert!((1..=5).contains(&hops), "unexpected shortestPath hops: {hops}");
         }
 
-        // 5. MERGE Upsert ON CREATE/MATCH + cleanup returns store to exact original node count
+        // 5. Phase 5: parameterized allShortestPaths BFS 1..4
+        let asp_params = all_shortest_path_params(&graph, 5);
+        assert_eq!(asp_params.len(), 5);
+        for params in &asp_params {
+            let asp_plan = match engine.explain_with_params(&store, ALL_SHORTEST_PATHS_QUERY, params)
+            {
+                Ok(p) => p,
+                Err(err) => panic!("explain_with_params allShortestPaths failed: {err}"),
+            };
+            assert!(
+                asp_plan.explain().contains("PropertyIndexSeek"),
+                "expected PropertyIndexSeek for parameterized allShortestPaths:\n{}",
+                asp_plan.explain()
+            );
+            let asp_res =
+                match engine.execute_with_params(&mut store, ALL_SHORTEST_PATHS_QUERY, params) {
+                    Ok(r) => r,
+                    Err(err) => panic!("allShortestPaths failed: {err}"),
+                };
+            assert_eq!(asp_res.columns, vec!["hops"]);
+            assert!(!asp_res.rows.is_empty());
+            let first_hops = asp_res.rows[0][0].as_i64().unwrap_or(0);
+            assert!(
+                (1..=4).contains(&first_hops),
+                "unexpected allShortestPaths hops: {first_hops}"
+            );
+            for row in &asp_res.rows {
+                assert_eq!(row[0].as_i64(), Some(first_hops));
+            }
+        }
+
+        // 6. Phase 5: parameterized REDUCE + Map Projection
+        let rmp_params = reduce_map_projection_params(&graph, 5);
+        assert_eq!(rmp_params.len(), 5);
+        for params in &rmp_params {
+            let rmp_plan =
+                match engine.explain_with_params(&store, REDUCE_MAP_PROJECTION_QUERY, params) {
+                    Ok(p) => p,
+                    Err(err) => panic!("explain_with_params REDUCE+MapProjection failed: {err}"),
+                };
+            assert!(
+                rmp_plan.explain().contains("PropertyIndexSeek"),
+                "expected PropertyIndexSeek for parameterized REDUCE+MapProjection:\n{}",
+                rmp_plan.explain()
+            );
+            let rmp_res =
+                match engine.execute_with_params(&mut store, REDUCE_MAP_PROJECTION_QUERY, params) {
+                    Ok(r) => r,
+                    Err(err) => panic!("REDUCE+MapProjection failed: {err}"),
+                };
+            assert_eq!(rmp_res.columns, vec!["summary"]);
+            assert_eq!(rmp_res.rows.len(), 1);
+            let Some(map) = rmp_res.rows[0][0].as_map() else {
+                panic!("expected EvalValue::Map summary, got {:?}", rmp_res.rows[0][0]);
+            };
+            assert_eq!(map.get("uid").and_then(|v| v.as_i64()), params.get("uid").and_then(PropertyValue::as_i64));
+            assert!(map.get("city").and_then(|v| v.as_str()).is_some());
+            let total = map.get("total").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            assert!(total >= 0.0, "expected non-negative reduced score total, got {total}");
+        }
+
+        // 7. MERGE Upsert ON CREATE/MATCH + cleanup returns store to exact original node count
         let merge_metric = match bench_merge_upsert_queries(&engine, &mut store, &graph, 10, 2) {
             Ok(m) => m,
             Err(err) => panic!("bench_merge_upsert_queries failed: {err}"),
         };
         assert_eq!(merge_metric.sample_count, 10);
         assert_eq!(store.node_count(), initial_node_count);
+    }
+
+    #[test]
+    fn wal_compaction_scenario_shrinks_wal_and_preserves_live_nodes() {
+        let graph = SyntheticGraph::generate(250, 6, DEFAULT_SEED);
+        let dir = match tempdir() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let wal_path = dir.path().join("compact_test.wal");
+        let (mut store, expected_live) = match prepare_wal_compaction_store(&graph, &wal_path) {
+            Ok(v) => v,
+            Err(err) => panic!("prepare_wal_compaction_store failed: {err}"),
+        };
+        assert_eq!(expected_live, 50);
+        assert_eq!(store.node_count(), expected_live);
+
+        let stats = match store.compact_wal() {
+            Ok(s) => s,
+            Err(err) => panic!("compact_wal failed: {err}"),
+        };
+        assert_eq!(stats.live_nodes, expected_live);
+        assert!(
+            stats.bytes_after < stats.bytes_before,
+            "expected compacted WAL {} B < before {} B",
+            stats.bytes_after,
+            stats.bytes_before
+        );
+        drop(store);
+
+        let reopened = match InMemoryGraphStore::open(StorageConfig::persistent(
+            &wal_path,
+            SyncMode::Buffered,
+        )) {
+            Ok(s) => s,
+            Err(err) => panic!("reopen compacted WAL failed: {err}"),
+        };
+        assert_eq!(reopened.node_count(), expected_live);
     }
 }

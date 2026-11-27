@@ -1,12 +1,14 @@
-use crate::config::StorageConfig;
+use crate::config::{StorageConfig, SyncMode};
 use crate::index::{LabelIndex, PropertyIndex};
 use crate::wal::{WalRecord, WalWriter};
 use graph_core::{
-    AdjEntry, Direction, Edge, EdgeId, GraphError, GraphStore, Node, NodeId, PropertyMap,
-    PropertyValue, Result,
+    AdjEntry, CompactionStats, Direction, Edge, EdgeId, GraphError, GraphStore, Node, NodeId,
+    PropertyMap, PropertyValue, Result,
 };
 use std::collections::HashMap;
+use std::fs::{self, File};
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 
 /// Compact, copyable adjacency record stored in per-node `outgoing` and `incoming` lists.
 ///
@@ -105,30 +107,216 @@ impl InMemoryGraphStore {
         &self.config
     }
 
-    /// Registers an in-memory secondary equality index for `(label, key)` and backfills all
-    /// existing live nodes carrying `label`. Calling this again for an already-indexed pair is a
-    /// safe no-op.
+    /// Registers a secondary equality index for `(label, key)` and backfills all existing live
+    /// nodes carrying `label`. Calling this again for an already-indexed pair is a safe no-op.
+    ///
+    /// When WAL persistence is enabled, this method performs best-effort WAL persistence before
+    /// updating memory; prefer [`GraphStore::create_property_index`] or
+    /// [`Self::create_property_index_persisted`] to handle I/O errors explicitly.
     pub fn create_property_index(&mut self, label: impl Into<String>, key: impl Into<String>) {
         let label = label.into();
         let key = key.into();
-        if !self.property_index.register_index(label.clone(), key.clone()) {
+        if self.property_index.has_index(&label, &key) {
             return;
         }
-        for &node_id in self.label_index.nodes_slice(&label) {
-            if let Some(node) = Self::node_index(node_id)
-                .and_then(|idx| self.nodes.get(idx))
-                .and_then(Option::as_ref)
-            {
-                if let Some(val) = node.property(&key) {
-                    self.property_index.insert_single(&label, &key, val, node_id);
-                }
+        if let Some(wal) = &mut self.wal {
+            if wal.append_create_property_index(&label, &key).is_err() {
+                return;
             }
         }
+        self.apply_create_property_index(label, key);
+    }
+
+    /// Registers a secondary equality index for `(label, key)`, writing WAL tag `16` before
+    /// backfilling in memory when persistence is enabled. No-op (and writes no WAL frame) if
+    /// already indexed.
+    pub fn create_property_index_persisted(
+        &mut self,
+        label: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Result<()> {
+        let label = label.into();
+        let key = key.into();
+        if self.property_index.has_index(&label, &key) {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_create_property_index(&label, &key)?;
+        }
+        self.apply_create_property_index(label, key);
+        Ok(())
     }
 
     /// Drops an existing secondary equality index for `(label, key)`. Returns `true` if removed.
+    ///
+    /// When WAL persistence is enabled, this method performs best-effort WAL persistence before
+    /// updating memory; prefer [`GraphStore::drop_property_index`] or
+    /// [`Self::drop_property_index_persisted`] to handle I/O errors explicitly.
     pub fn drop_property_index(&mut self, label: &str, key: &str) -> bool {
-        self.property_index.drop_index(label, key)
+        if !self.property_index.has_index(label, key) {
+            return false;
+        }
+        if let Some(wal) = &mut self.wal {
+            if wal.append_drop_property_index(label, key).is_err() {
+                return false;
+            }
+        }
+        self.apply_drop_property_index(label, key)
+    }
+
+    /// Drops an existing secondary equality index for `(label, key)`, writing WAL tag `17` before
+    /// updating memory when persistence is enabled. Returns `true` if the index existed (and
+    /// writes no WAL frame if absent).
+    pub fn drop_property_index_persisted(&mut self, label: &str, key: &str) -> Result<bool> {
+        if !self.property_index.has_index(label, key) {
+            return Ok(false);
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_drop_property_index(label, key)?;
+        }
+        Ok(self.apply_drop_property_index(label, key))
+    }
+
+    /// Rewrites persistent WAL state into a crash-safe, atomically replaced snapshot of all live
+    /// nodes, live edges, monotonic ID high-water marks, and registered secondary property
+    /// indexes.
+    ///
+    /// Ephemeral in-memory stores return zero-byte [`CompactionStats`] with live counts.
+    pub fn compact_wal(&mut self) -> Result<CompactionStats> {
+        let Some(wal_path) = self.config.wal_path.clone() else {
+            return Ok(CompactionStats {
+                bytes_before: 0,
+                bytes_after: 0,
+                live_nodes: self.live_nodes,
+                live_edges: self.live_edges,
+                persisted_indexes: self.property_index.list_indexes().len(),
+            });
+        };
+
+        if let Some(wal) = &mut self.wal {
+            wal.flush()?;
+        }
+        let bytes_before = fs::metadata(&wal_path)?.len();
+        let tmp_path = Self::compaction_temp_path(&wal_path);
+
+        let persisted_indexes = match self.write_compacted_wal(&tmp_path) {
+            Ok(count) => count,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = fs::rename(&tmp_path, &wal_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+
+        // Best-effort sync of the parent directory so the atomic rename is durable on POSIX.
+        if let Some(parent) = wal_path.parent() {
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
+
+        // Release old WAL handle before reopening at EOF of the compacted WAL file.
+        self.wal = None;
+        let (new_writer, bytes_after) = WalWriter::open_append(&wal_path, self.config.sync_mode)?;
+        self.wal = Some(new_writer);
+
+        Ok(CompactionStats {
+            bytes_before,
+            bytes_after,
+            live_nodes: self.live_nodes,
+            live_edges: self.live_edges,
+            persisted_indexes,
+        })
+    }
+
+    fn compaction_temp_path(wal_path: &Path) -> PathBuf {
+        let mut os = wal_path.as_os_str().to_os_string();
+        os.push(".compact.tmp");
+        PathBuf::from(os)
+    }
+
+    fn write_compacted_wal(&self, tmp_path: &Path) -> Result<usize> {
+        let mut writer = WalWriter::create_fresh(tmp_path, SyncMode::Buffered)?;
+        let total_node_slots = self.nodes.len() as u64;
+        let total_edge_slots = self.edges.len() as u64;
+        let mut emitted_node_cursor: u64 = 0;
+        let mut emitted_edge_cursor: u64 = 0;
+
+        // Emit live nodes grouped into contiguous ID runs, advancing past deleted tombstone gaps.
+        let mut node_run: Vec<&Node> = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.nodes.len() {
+            if self.nodes[idx].is_none() {
+                idx += 1;
+                continue;
+            }
+            let run_start = idx as u64;
+            if run_start > emitted_node_cursor {
+                writer.append_advance_next_ids(run_start, emitted_edge_cursor)?;
+            }
+            node_run.clear();
+            while idx < self.nodes.len() {
+                match self.nodes[idx].as_ref() {
+                    Some(node) => {
+                        node_run.push(node);
+                        idx += 1;
+                    }
+                    None => break,
+                }
+            }
+            writer.append_compacted_nodes(&node_run)?;
+            emitted_node_cursor = idx as u64;
+        }
+
+        // Emit live edges grouped into contiguous ID runs, advancing past deleted tombstone gaps.
+        let mut edge_run: Vec<&Edge> = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.edges.len() {
+            if self.edges[idx].is_none() {
+                idx += 1;
+                continue;
+            }
+            let run_start = idx as u64;
+            if run_start > emitted_edge_cursor {
+                writer.append_advance_next_ids(total_node_slots, run_start)?;
+                emitted_node_cursor = total_node_slots;
+            }
+            edge_run.clear();
+            while idx < self.edges.len() {
+                match self.edges[idx].as_ref() {
+                    Some(edge) => {
+                        edge_run.push(edge);
+                        idx += 1;
+                    }
+                    None => break,
+                }
+            }
+            writer.append_compacted_edges(&edge_run)?;
+            emitted_edge_cursor = idx as u64;
+        }
+
+        // Preserve exact monotonic high-water marks when tail slots are tombstones.
+        if emitted_node_cursor < total_node_slots || emitted_edge_cursor < total_edge_slots {
+            writer.append_advance_next_ids(total_node_slots, total_edge_slots)?;
+        }
+
+        // Persist every active secondary property index deterministically.
+        let indexes = self.property_index.list_indexes();
+        for (label, key) in &indexes {
+            writer.append_create_property_index(label, key)?;
+        }
+
+        writer.flush()?;
+        Ok(indexes.len())
     }
 
     // --- Internal ID & Interning Helpers ---
@@ -433,6 +621,27 @@ impl InMemoryGraphStore {
         self.apply_delete_node(id);
     }
 
+    fn apply_create_property_index(&mut self, label: String, key: String) -> bool {
+        if !self.property_index.register_index(label.clone(), key.clone()) {
+            return false;
+        }
+        for &node_id in self.label_index.nodes_slice(&label) {
+            if let Some(node) = Self::node_index(node_id)
+                .and_then(|idx| self.nodes.get(idx))
+                .and_then(Option::as_ref)
+            {
+                if let Some(val) = node.property(&key) {
+                    self.property_index.insert_single(&label, &key, val, node_id);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_drop_property_index(&mut self, label: &str, key: &str) -> bool {
+        self.property_index.drop_index(label, key)
+    }
+
     // --- WAL Replay ---
 
     fn replay_record(&mut self, record: WalRecord, offset: u64) -> Result<()> {
@@ -576,6 +785,59 @@ impl InMemoryGraphStore {
                     return Err(corrupt(format!("DetachDeleteNode on missing {id}")));
                 }
                 self.apply_detach_delete_node(id);
+            }
+            WalRecord::CreatePropertyIndex { label, key } => {
+                self.apply_create_property_index(label, key);
+            }
+            WalRecord::DropPropertyIndex { label, key } => {
+                self.apply_drop_property_index(&label, &key);
+            }
+            WalRecord::AdvanceNextIds {
+                next_node_id,
+                next_edge_id,
+            } => {
+                let current_nodes = self.nodes.len() as u64;
+                let current_edges = self.edges.len() as u64;
+                if next_node_id < current_nodes {
+                    return Err(corrupt(format!(
+                        "AdvanceNextIds node ID regression: current {current_nodes}, found {next_node_id}"
+                    )));
+                }
+                if next_edge_id < current_edges {
+                    return Err(corrupt(format!(
+                        "AdvanceNextIds edge ID regression: current {current_edges}, found {next_edge_id}"
+                    )));
+                }
+                let target_nodes = usize::try_from(next_node_id).map_err(|_| {
+                    corrupt(format!("AdvanceNextIds node ID {next_node_id} overflows usize"))
+                })?;
+                let target_edges = usize::try_from(next_edge_id).map_err(|_| {
+                    corrupt(format!("AdvanceNextIds edge ID {next_edge_id} overflows usize"))
+                })?;
+
+                let add_nodes = target_nodes - self.nodes.len();
+                if add_nodes > 0 {
+                    self.nodes.try_reserve(add_nodes).map_err(|err| {
+                        corrupt(format!("AdvanceNextIds node allocation failed: {err}"))
+                    })?;
+                    self.outgoing.try_reserve(add_nodes).map_err(|err| {
+                        corrupt(format!("AdvanceNextIds outgoing allocation failed: {err}"))
+                    })?;
+                    self.incoming.try_reserve(add_nodes).map_err(|err| {
+                        corrupt(format!("AdvanceNextIds incoming allocation failed: {err}"))
+                    })?;
+                    self.nodes.resize_with(target_nodes, || None);
+                    self.outgoing.resize_with(target_nodes, Vec::new);
+                    self.incoming.resize_with(target_nodes, Vec::new);
+                }
+
+                let add_edges = target_edges - self.edges.len();
+                if add_edges > 0 {
+                    self.edges.try_reserve(add_edges).map_err(|err| {
+                        corrupt(format!("AdvanceNextIds edge allocation failed: {err}"))
+                    })?;
+                    self.edges.resize_with(target_edges, || None);
+                }
             }
         }
         Ok(())
@@ -778,12 +1040,11 @@ impl GraphStore for InMemoryGraphStore {
     }
 
     fn create_property_index(&mut self, label: &str, key: &str) -> Result<()> {
-        InMemoryGraphStore::create_property_index(self, label, key);
-        Ok(())
+        self.create_property_index_persisted(label, key)
     }
 
     fn drop_property_index(&mut self, label: &str, key: &str) -> Result<bool> {
-        Ok(InMemoryGraphStore::drop_property_index(self, label, key))
+        self.drop_property_index_persisted(label, key)
     }
 
     fn list_labels(&self) -> Vec<(String, usize)> {
@@ -1116,5 +1377,9 @@ impl GraphStore for InMemoryGraphStore {
             wal.flush()?;
         }
         Ok(())
+    }
+
+    fn compact_wal(&mut self) -> Result<CompactionStats> {
+        InMemoryGraphStore::compact_wal(self)
     }
 }

@@ -1,9 +1,9 @@
 //! Recursive-descent parser turning a Cypher token stream into an AST [`Query`].
 
 use crate::ast::{
-    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, NodePattern, OrderByItem, Pattern,
-    Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem, SortDirection, UnaryOp,
-    UnionBranch, WithClause,
+    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, MapProjectionItem, NodePattern,
+    OrderByItem, Pattern, Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem,
+    ShortestPathMode, ShowKind, SortDirection, UnaryOp, UnionBranch, WithClause,
 };
 use crate::lexer::{tokenize_with_ranges, RawToken, Span, TokenKind};
 use graph_core::{Direction, GraphError, PropertyValue, Result};
@@ -41,15 +41,47 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<Query> {
-        let explain = self.eat(&TokenKind::Explain);
-        let first_clauses = self.parse_branch_clauses(false)?;
-
-        let mut union_branches: Vec<(bool, Vec<Clause>)> = Vec::new();
-        while self.eat(&TokenKind::Union) {
-            let all = self.eat(&TokenKind::All);
-            let branch_clauses = self.parse_branch_clauses(true)?;
-            union_branches.push((all, branch_clauses));
+        let mut explain = false;
+        let mut profile = false;
+        if self.eat(&TokenKind::Explain) {
+            explain = true;
+            if self.check(&TokenKind::Profile) {
+                let span = self.current_span();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: "cannot combine EXPLAIN and PROFILE".to_owned(),
+                });
+            }
+            if self.check(&TokenKind::Explain) {
+                let span = self.current_span();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: "duplicate EXPLAIN modifier".to_owned(),
+                });
+            }
+        } else if self.eat(&TokenKind::Profile) {
+            profile = true;
+            if self.check(&TokenKind::Explain) {
+                let span = self.current_span();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: "cannot combine EXPLAIN and PROFILE".to_owned(),
+                });
+            }
+            if self.check(&TokenKind::Profile) {
+                let span = self.current_span();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: "duplicate PROFILE modifier".to_owned(),
+                });
+            }
         }
+
+        let query = self.parse_query_body(explain, profile, false)?;
 
         // Optional single trailing semicolon.
         self.eat(&TokenKind::Semicolon);
@@ -64,12 +96,31 @@ impl<'a> Parser<'a> {
             });
         }
 
+        Ok(query)
+    }
+
+    fn parse_query_body(
+        &mut self,
+        explain: bool,
+        profile: bool,
+        stop_on_rbrace: bool,
+    ) -> Result<Query> {
+        let first_clauses = self.parse_branch_clauses(false, stop_on_rbrace)?;
+
+        let mut union_branches: Vec<(bool, Vec<Clause>)> = Vec::new();
+        while self.eat(&TokenKind::Union) {
+            let all = self.eat(&TokenKind::All);
+            let branch_clauses = self.parse_branch_clauses(true, stop_on_rbrace)?;
+            union_branches.push((all, branch_clauses));
+        }
+
         let mut tail: Option<Box<UnionBranch>> = None;
         for (all, branch_clauses) in union_branches.into_iter().rev() {
             tail = Some(Box::new(UnionBranch {
                 all,
                 query: Query {
                     explain: false,
+                    profile: false,
                     clauses: branch_clauses,
                     union: tail,
                 },
@@ -78,16 +129,22 @@ impl<'a> Parser<'a> {
 
         Ok(Query {
             explain,
+            profile,
             clauses: first_clauses,
             union: tail,
         })
     }
 
-    fn parse_branch_clauses(&mut self, after_union: bool) -> Result<Vec<Clause>> {
+    fn parse_branch_clauses(
+        &mut self,
+        after_union: bool,
+        stop_on_rbrace: bool,
+    ) -> Result<Vec<Clause>> {
         let mut clauses = Vec::new();
         while !self.is_eof()
             && !self.check(&TokenKind::Semicolon)
             && !self.check(&TokenKind::Union)
+            && !(stop_on_rbrace && self.check(&TokenKind::RBrace))
         {
             let clause = self.parse_clause()?;
             let is_return = matches!(clause, Clause::Return(_));
@@ -101,6 +158,8 @@ impl<'a> Parser<'a> {
             let span = self.current_span();
             let message = if after_union {
                 "expected query after UNION".to_owned()
+            } else if stop_on_rbrace {
+                "empty CALL subquery".to_owned()
             } else {
                 "empty query".to_owned()
             };
@@ -132,6 +191,9 @@ impl<'a> Parser<'a> {
             TokenKind::Set => self.parse_set_clause(),
             TokenKind::Remove => self.parse_remove_clause(),
             TokenKind::Delete | TokenKind::Detach => self.parse_delete_clause(),
+            TokenKind::Foreach => self.parse_foreach_clause(),
+            TokenKind::Call => self.parse_call_subquery_clause(),
+            TokenKind::Show => self.parse_show_clause(),
             TokenKind::Return => self.parse_return_clause(),
             TokenKind::Where => {
                 let span = self.current_span();
@@ -158,8 +220,8 @@ impl<'a> Parser<'a> {
                     column: span.column,
                     message: format!(
                         "expected clause (CREATE, CREATE INDEX, DROP INDEX, MATCH, OPTIONAL MATCH, \
-                         WITH, UNWIND, MERGE, SET, REMOVE, DELETE, DETACH DELETE, or RETURN), \
-                         found {found}"
+                         WITH, UNWIND, MERGE, SET, REMOVE, DELETE, DETACH DELETE, FOREACH, CALL, \
+                         SHOW, or RETURN), found {found}"
                     ),
                 })
             }
@@ -170,14 +232,143 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Create)?;
         let start_span = self.current_span();
         let patterns = self.parse_pattern_list()?;
-        if patterns.iter().any(|p| p.shortest_path) {
+        if let Some(mode) = patterns.iter().find_map(|p| p.shortest_path) {
+            let fn_name = shortest_path_fn_name(mode);
             return Err(GraphError::Parse {
                 line: start_span.line,
                 column: start_span.column,
-                message: "shortestPath() is not allowed in CREATE clauses".to_owned(),
+                message: format!("{fn_name} is not allowed in CREATE clauses"),
             });
         }
         Ok(Clause::Create(patterns))
+    }
+
+    fn parse_foreach_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Foreach)?;
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            let span = self.current_span();
+            return Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message: "expression nesting exceeds maximum depth".to_owned(),
+            });
+        }
+        self.expr_depth += 1;
+        let result = self.parse_foreach_body();
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_foreach_body(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::LParen)?;
+        let variable = self.parse_variable("in FOREACH clause")?;
+        self.expect(&TokenKind::In)?;
+        let list = self.parse_expr()?;
+        self.expect(&TokenKind::Pipe)?;
+
+        let mut mutations = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.is_eof() {
+            let clause = match self.current_kind() {
+                TokenKind::Create => {
+                    if self.peek_kind(1) == &TokenKind::Index {
+                        let span = self.current_span();
+                        return Err(GraphError::Parse {
+                            line: span.line,
+                            column: span.column,
+                            message: "CREATE INDEX is not allowed inside FOREACH".to_owned(),
+                        });
+                    }
+                    self.parse_create_clause()?
+                }
+                TokenKind::Merge => self.parse_merge_clause()?,
+                TokenKind::Set => self.parse_set_clause()?,
+                TokenKind::Remove => self.parse_remove_clause()?,
+                TokenKind::Delete | TokenKind::Detach => self.parse_delete_clause()?,
+                TokenKind::Foreach => self.parse_foreach_clause()?,
+                other => {
+                    let span = self.current_span();
+                    let found = other.clone();
+                    return Err(GraphError::Parse {
+                        line: span.line,
+                        column: span.column,
+                        message: format!(
+                            "only updating clauses (CREATE, MERGE, SET, REMOVE, DELETE, \
+                             DETACH DELETE, FOREACH) are allowed inside FOREACH, found {found}"
+                        ),
+                    });
+                }
+            };
+            mutations.push(clause);
+        }
+
+        if mutations.is_empty() {
+            let span = self.current_span();
+            return Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message: "FOREACH requires at least one updating clause after '|'".to_owned(),
+            });
+        }
+
+        self.expect(&TokenKind::RParen)?;
+        Ok(Clause::Foreach {
+            variable,
+            list,
+            mutations,
+        })
+    }
+
+    fn parse_call_subquery_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Call)?;
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            let span = self.current_span();
+            return Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message: "expression nesting exceeds maximum depth".to_owned(),
+            });
+        }
+        self.expr_depth += 1;
+        let result = self.parse_call_subquery_body();
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_call_subquery_body(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::LBrace)?;
+        let subquery = self.parse_query_body(false, false, true)?;
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Clause::CallSubquery(Box::new(subquery)))
+    }
+
+    fn parse_show_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Show)?;
+        match self.current_kind() {
+            TokenKind::Indexes => {
+                self.advance();
+                Ok(Clause::Show(ShowKind::Indexes))
+            }
+            TokenKind::Labels => {
+                self.advance();
+                Ok(Clause::Show(ShowKind::Labels))
+            }
+            TokenKind::Relationship => {
+                self.advance();
+                self.expect(&TokenKind::Types)?;
+                Ok(Clause::Show(ShowKind::RelationshipTypes))
+            }
+            other => {
+                let span = self.current_span();
+                let found = other.clone();
+                Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: format!(
+                        "expected INDEXES, LABELS, or RELATIONSHIP TYPES after SHOW, found {found}"
+                    ),
+                })
+            }
+        }
     }
 
     fn parse_create_index_clause(&mut self) -> Result<Clause> {
@@ -316,11 +507,12 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Merge)?;
         let pat_span = self.current_span();
         let pattern = self.parse_pattern()?;
-        if pattern.shortest_path {
+        if let Some(mode) = pattern.shortest_path {
+            let fn_name = shortest_path_fn_name(mode);
             return Err(GraphError::Parse {
                 line: pat_span.line,
                 column: pat_span.column,
-                message: "shortestPath() is not allowed in MERGE clauses".to_owned(),
+                message: format!("{fn_name} is not allowed in MERGE clauses"),
             });
         }
 
@@ -556,7 +748,12 @@ impl<'a> Parser<'a> {
             None
         };
 
-        if self.check(&TokenKind::ShortestPath) {
+        let shortest_mode = match self.current_kind() {
+            TokenKind::ShortestPath => Some(ShortestPathMode::Single),
+            TokenKind::AllShortestPaths => Some(ShortestPathMode::All),
+            _ => None,
+        };
+        if let Some(mode) = shortest_mode {
             let sp_span = self.current_span();
             self.advance();
             self.expect(&TokenKind::LParen)?;
@@ -569,16 +766,18 @@ impl<'a> Parser<'a> {
             }
             self.expect(&TokenKind::RParen)?;
             if segments.is_empty() {
+                let fn_name = shortest_path_fn_name(mode);
                 return Err(GraphError::Parse {
                     line: sp_span.line,
                     column: sp_span.column,
-                    message: "shortestPath() requires at least one relationship in the pattern"
-                        .to_owned(),
+                    message: format!(
+                        "{fn_name} requires at least one relationship in the pattern"
+                    ),
                 });
             }
             return Ok(Pattern {
                 path_var,
-                shortest_path: true,
+                shortest_path: Some(mode),
                 start,
                 segments,
             });
@@ -594,7 +793,7 @@ impl<'a> Parser<'a> {
 
         Ok(Pattern {
             path_var,
-            shortest_path: false,
+            shortest_path: None,
             start,
             segments,
         })
@@ -798,8 +997,11 @@ impl<'a> Parser<'a> {
     // 7. Additive (+, -)
     // 8. Multiplicative (*, /, %)
     // 9. Unary (-)
-    // 10. Postfix (.prop, [idx], [start..end], :Label) & Primary (literals, variables, lists,
-    //     list comprehensions, maps, CASE, EXISTS, list predicates, function calls, parens)
+    // 10. Power (^, left-associative; allows unary `-` on RHS, so `-2^2 == -(2^2)`, `(-2)^2 == 4`,
+    //     `2^-1 == 2^(-1)`, and `2^3^2 == (2^3)^2`)
+    // 11. Postfix (.prop, [idx], [start..end], { ... }, :Label) & Primary (literals, $params,
+    //     variables, lists, list comprehensions, maps, CASE, EXISTS, list predicates, REDUCE,
+    //     function calls, parens)
 
     fn parse_expr(&mut self) -> Result<Expr> {
         if self.expr_depth >= MAX_EXPR_DEPTH {
@@ -1010,6 +1212,42 @@ impl<'a> Parser<'a> {
                 expr: Box::new(expr?),
             });
         }
+        self.parse_power()
+    }
+
+    fn parse_power(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_postfix()?;
+        while self.eat(&TokenKind::Caret) {
+            let right = self.parse_power_rhs()?;
+            expr = Expr::Binary {
+                left: Box::new(expr),
+                op: BinaryOp::Pow,
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    /// Parses the right-hand operand of `^`, allowing unary `-` (e.g. `2 ^ -1`)
+    /// while keeping `^` strictly left-associative (`2 ^ 3 ^ 2 == (2 ^ 3) ^ 2`).
+    fn parse_power_rhs(&mut self) -> Result<Expr> {
+        if self.eat(&TokenKind::Minus) {
+            if self.expr_depth >= MAX_EXPR_DEPTH {
+                let span = self.current_span();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: "expression nesting exceeds maximum depth".to_owned(),
+                });
+            }
+            self.expr_depth += 1;
+            let expr = self.parse_power_rhs();
+            self.expr_depth -= 1;
+            return Ok(Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(expr?),
+            });
+        }
         self.parse_postfix()
     }
 
@@ -1060,6 +1298,12 @@ impl<'a> Parser<'a> {
                         };
                     }
                 }
+            } else if self.check(&TokenKind::LBrace) {
+                let items = self.parse_map_projection_items()?;
+                expr = Expr::MapProjection {
+                    expr: Box::new(expr),
+                    items,
+                };
             } else if self.eat(&TokenKind::Colon) {
                 let first_label = self.parse_symbolic_name("label name after ':'")?;
                 if self.check(&TokenKind::Colon) {
@@ -1122,6 +1366,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::Literal(PropertyValue::String(s)))
             }
+            TokenKind::Param(name) => {
+                self.advance();
+                Ok(Expr::Parameter(name))
+            }
             TokenKind::Case => {
                 self.advance();
                 self.parse_case_expr()
@@ -1145,6 +1393,17 @@ impl<'a> Parser<'a> {
             TokenKind::Single => {
                 self.advance();
                 self.parse_list_predicate(ListPredicateKind::Single)
+            }
+            TokenKind::Reduce => {
+                self.advance();
+                self.parse_reduce_expr()
+            }
+            TokenKind::Labels if self.peek_kind(1) == &TokenKind::LParen => {
+                let raw = self.current_raw();
+                let name = self.input[raw.start..raw.end].to_owned();
+                self.advance();
+                self.advance();
+                self.parse_function_call(name)
             }
             TokenKind::Ident(name) => {
                 self.advance();
@@ -1228,17 +1487,67 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_reduce_expr(&mut self) -> Result<Expr> {
+        self.expect(&TokenKind::LParen)?;
+        let accumulator = self.parse_variable("for accumulator in REDUCE expression")?;
+        self.expect(&TokenKind::Eq)?;
+        let init = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let variable = self.parse_variable("for loop variable in REDUCE expression")?;
+        self.expect(&TokenKind::In)?;
+        let list = self.parse_expr()?;
+        self.expect(&TokenKind::Pipe)?;
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(Expr::Reduce {
+            accumulator,
+            init: Box::new(init),
+            variable,
+            list: Box::new(list),
+            expr: Box::new(expr),
+        })
+    }
+
+    fn parse_map_projection_items(&mut self) -> Result<Vec<MapProjectionItem>> {
+        self.expect(&TokenKind::LBrace)?;
+        let mut items = Vec::new();
+        if !self.check(&TokenKind::RBrace) {
+            loop {
+                if self.eat(&TokenKind::Dot) {
+                    if self.eat(&TokenKind::Star) {
+                        items.push(MapProjectionItem::AllProperties);
+                    } else {
+                        let prop = self.parse_symbolic_name(
+                            "property name or '*' after '.' in map projection",
+                        )?;
+                        items.push(MapProjectionItem::Property(prop));
+                    }
+                } else {
+                    let key = self.parse_symbolic_name("map projection key or '.'")?;
+                    self.expect(&TokenKind::Colon)?;
+                    let value = self.parse_expr()?;
+                    items.push(MapProjectionItem::Entry { key, value });
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(items)
+    }
+
     fn parse_exists_expr(&mut self) -> Result<Expr> {
         self.expect(&TokenKind::LParen)?;
 
         let may_be_pattern = matches!(
             self.current_kind(),
-            TokenKind::LParen | TokenKind::ShortestPath
+            TokenKind::LParen | TokenKind::ShortestPath | TokenKind::AllShortestPaths
         ) || (matches!(self.current_kind(), TokenKind::Ident(_))
             && matches!(self.peek_kind(1), TokenKind::Eq)
             && matches!(
                 self.peek_kind(2),
-                TokenKind::LParen | TokenKind::ShortestPath
+                TokenKind::LParen | TokenKind::ShortestPath | TokenKind::AllShortestPaths
             ));
 
         if may_be_pattern {
@@ -1550,6 +1859,14 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Returns the canonical Cypher function name for a [`ShortestPathMode`].
+const fn shortest_path_fn_name(mode: ShortestPathMode) -> &'static str {
+    match mode {
+        ShortestPathMode::Single => "shortestPath()",
+        ShortestPathMode::All => "allShortestPaths()",
+    }
+}
+
 /// Returns `true` when a parsed pattern inside `EXISTS(...)` is unambiguously a graph pattern
 /// rather than a bare parenthesized variable like `EXISTS((a))`.
 fn is_exists_pattern(pat: &Pattern) -> bool {
@@ -1560,7 +1877,7 @@ fn is_exists_pattern(pat: &Pattern) -> bool {
 /// a valid Cypher expression (e.g., contains a relationship, anonymous node, or inline map).
 fn is_strictly_pattern_only(pat: &Pattern) -> bool {
     pat.path_var.is_some()
-        || pat.shortest_path
+        || pat.shortest_path.is_some()
         || !pat.segments.is_empty()
         || pat.start.variable.is_none()
         || !pat.start.properties.is_empty()
@@ -1609,6 +1926,8 @@ mod tests {
         assert_serde_bounds::<Query>();
         assert_serde_bounds::<UnionBranch>();
         assert_serde_bounds::<Clause>();
+        assert_serde_bounds::<ShowKind>();
+        assert_serde_bounds::<ShortestPathMode>();
         assert_serde_bounds::<Pattern>();
         assert_serde_bounds::<NodePattern>();
         assert_serde_bounds::<RelPattern>();
@@ -1623,6 +1942,7 @@ mod tests {
         assert_serde_bounds::<UnaryOp>();
         assert_serde_bounds::<BinaryOp>();
         assert_serde_bounds::<ListPredicateKind>();
+        assert_serde_bounds::<MapProjectionItem>();
         assert_serde_bounds::<Expr>();
         assert_serde_bounds::<Span>();
     }
@@ -1635,11 +1955,12 @@ mod tests {
              (b:Person {name: \"Bob\"});",
         );
         assert!(!query.explain);
+        assert!(!query.profile);
         assert!(query.union.is_none());
         assert_eq!(query.clauses.len(), 1);
         let expected = Clause::Create(vec![Pattern {
             path_var: None,
-            shortest_path: false,
+            shortest_path: None,
             start: NodePattern {
                 variable: Some("a".to_owned()),
                 labels: vec!["Person".to_owned(), "Admin".to_owned()],
@@ -1721,7 +2042,7 @@ mod tests {
         };
         let pat = &patterns[0];
         assert_eq!(pat.path_var.as_deref(), Some("p"));
-        assert!(!pat.shortest_path);
+        assert_eq!(pat.shortest_path, None);
         assert_eq!(pat.segments.len(), 6);
 
         assert_eq!(pat.segments[0].0.rel_types, vec!["A", "B"]);
@@ -1785,7 +2106,7 @@ mod tests {
             panic!("expected MATCH");
         };
         assert_eq!(patterns[0].path_var.as_deref(), Some("p"));
-        assert!(patterns[0].shortest_path);
+        assert_eq!(patterns[0].shortest_path, Some(ShortestPathMode::Single));
         assert_eq!(patterns[0].segments.len(), 1);
         assert_eq!(
             patterns[0].segments[0].0.length,
@@ -1800,7 +2121,7 @@ mod tests {
             panic!("expected MATCH");
         };
         assert_eq!(patterns[0].path_var, None);
-        assert!(patterns[0].shortest_path);
+        assert_eq!(patterns[0].shortest_path, Some(ShortestPathMode::Single));
         assert_eq!(
             patterns[0].segments[0].0.length,
             Some(LengthRange {
@@ -1974,6 +2295,7 @@ mod tests {
              MATCH (c:City) RETURN c.name AS name;",
         );
         assert!(q.explain);
+        assert!(!q.profile);
         assert_eq!(q.clauses.len(), 2);
 
         let Some(first_union) = q.union.as_deref() else {
@@ -1981,6 +2303,7 @@ mod tests {
         };
         assert!(first_union.all);
         assert!(!first_union.query.explain);
+        assert!(!first_union.query.profile);
         assert_eq!(first_union.query.clauses.len(), 2);
 
         let Some(second_union) = first_union.query.union.as_deref() else {
@@ -1988,6 +2311,7 @@ mod tests {
         };
         assert!(!second_union.all);
         assert!(!second_union.query.explain);
+        assert!(!second_union.query.profile);
         assert_eq!(second_union.query.clauses.len(), 2);
         assert!(second_union.query.union.is_none());
     }
@@ -3008,5 +3332,764 @@ mod tests {
         assert!(pats[0].start.properties.is_empty());
         assert_eq!(pats[1].start.labels, vec!["Person"]);
         assert_eq!(pats[2].start.properties.len(), 1);
+    }
+
+    #[test]
+    fn parses_profile_and_all_shortest_paths() {
+        let q1 = parse_ok(
+            "PROFILE MATCH (a:Person) RETURN a.name UNION ALL MATCH (b:Company) RETURN b.name",
+        );
+        assert!(!q1.explain);
+        assert!(q1.profile);
+        assert_eq!(q1.clauses.len(), 2);
+        let Some(union) = q1.union.as_deref() else {
+            panic!("expected UNION branch");
+        };
+        assert!(union.all);
+        assert!(!union.query.explain);
+        assert!(!union.query.profile);
+
+        let q2 = parse_ok(
+            "MATCH p = allShortestPaths((a:Person {name: 'Alice'})-[:KNOWS*1..5]->(b:Person {name: 'Bob'})) RETURN p",
+        );
+        let Clause::Match { patterns, .. } = &q2.clauses[0] else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].path_var.as_deref(), Some("p"));
+        assert_eq!(patterns[0].shortest_path, Some(ShortestPathMode::All));
+        assert_eq!(patterns[0].segments.len(), 1);
+        assert_eq!(
+            patterns[0].segments[0].0.length,
+            Some(LengthRange {
+                min: Some(1),
+                max: Some(5)
+            })
+        );
+
+        let q3 = parse_ok("MATCH ALLSHORTESTPATHS((a)-[*..4]->(b)) RETURN a, b");
+        let Clause::Match { patterns, .. } = &q3.clauses[0] else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].path_var, None);
+        assert_eq!(patterns[0].shortest_path, Some(ShortestPathMode::All));
+
+        let ex_all_sp = parse_where_expr("EXISTS(allShortestPaths((a)-[:R*1..3]->(b)))");
+        assert!(matches!(
+            ex_all_sp,
+            Expr::ExistsPattern(pat) if pat.shortest_path == Some(ShortestPathMode::All)
+        ));
+    }
+
+    #[test]
+    fn parses_show_clauses() {
+        let q1 = parse_ok("SHOW INDEXES");
+        assert_eq!(q1.clauses, vec![Clause::Show(ShowKind::Indexes)]);
+
+        let q2 = parse_ok("show labels;");
+        assert_eq!(q2.clauses, vec![Clause::Show(ShowKind::Labels)]);
+
+        let q3 = parse_ok("ShOw ReLaTiOnShIp TyPeS;");
+        assert_eq!(q3.clauses, vec![Clause::Show(ShowKind::RelationshipTypes)]);
+
+        let q4 = parse_ok("EXPLAIN SHOW INDEXES");
+        assert!(q4.explain);
+        assert!(!q4.profile);
+        assert_eq!(q4.clauses, vec![Clause::Show(ShowKind::Indexes)]);
+
+        let q5 = parse_ok("PROFILE SHOW RELATIONSHIP TYPES");
+        assert!(!q5.explain);
+        assert!(q5.profile);
+        assert_eq!(q5.clauses, vec![Clause::Show(ShowKind::RelationshipTypes)]);
+    }
+
+    #[test]
+    fn parses_foreach_and_nested_foreach() {
+        let q1 = parse_ok(
+            "MATCH p = (a)-[:KNOWS*1..3]->(b) \
+             FOREACH (n IN nodes(p) | \
+               SET n.visited = true \
+               REMOVE n:Unvisited \
+               MERGE (t:Tag {name: n.name}) ON CREATE SET t.count = 1 ON MATCH SET t.count = t.count + 1 \
+               CREATE (n)-[:TAGGED]->(t)) \
+             RETURN p",
+        );
+        assert_eq!(q1.clauses.len(), 3);
+        let Clause::Foreach {
+            variable,
+            list,
+            mutations,
+        } = &q1.clauses[1]
+        else {
+            panic!("expected FOREACH clause");
+        };
+        assert_eq!(variable, "n");
+        assert!(matches!(
+            list,
+            Expr::FunctionCall { name, args, .. } if name == "nodes" && args.len() == 1
+        ));
+        assert_eq!(mutations.len(), 4);
+        assert!(matches!(mutations[0], Clause::Set(_)));
+        assert!(matches!(mutations[1], Clause::Remove(_)));
+        assert!(matches!(mutations[2], Clause::Merge { .. }));
+        assert!(matches!(mutations[3], Clause::Create(_)));
+
+        // Nested FOREACH + DELETE / DETACH DELETE + $param list
+        let q2 = parse_ok(
+            "FOREACH (row IN $matrix | \
+               FOREACH (cell IN row | CREATE (:Cell {v: cell})) \
+               DETACH DELETE row) \
+             FOREACH (r IN $edges | DELETE r)",
+        );
+        assert_eq!(q2.clauses.len(), 2);
+        let Clause::Foreach {
+            variable,
+            list,
+            mutations,
+        } = &q2.clauses[0]
+        else {
+            panic!("expected outer FOREACH");
+        };
+        assert_eq!(variable, "row");
+        assert_eq!(*list, Expr::Parameter("matrix".to_owned()));
+        assert_eq!(mutations.len(), 2);
+        assert!(matches!(
+            &mutations[0],
+            Clause::Foreach { variable, mutations: inner, .. }
+                if variable == "cell" && inner.len() == 1 && matches!(inner[0], Clause::Create(_))
+        ));
+        assert!(matches!(
+            &mutations[1],
+            Clause::Delete { detach: true, .. }
+        ));
+        assert!(matches!(
+            &q2.clauses[1],
+            Clause::Foreach { mutations, .. }
+                if matches!(mutations.as_slice(), [Clause::Delete { detach: false, .. }])
+        ));
+    }
+
+    #[test]
+    fn parses_call_subquery_union_and_nested() {
+        let q1 = parse_ok(
+            "MATCH (p:Person) WHERE p.active = true \
+             CALL { \
+               WITH p \
+               MATCH (p)-[:KNOWS]->(f:Person) \
+               RETURN f ORDER BY f.age DESC LIMIT 3 \
+             } \
+             RETURN p.name, f.name",
+        );
+        assert_eq!(q1.clauses.len(), 3);
+        let Clause::CallSubquery(sub) = &q1.clauses[1] else {
+            panic!("expected CALL subquery");
+        };
+        assert!(!sub.explain);
+        assert!(!sub.profile);
+        assert!(sub.union.is_none());
+        assert_eq!(sub.clauses.len(), 3);
+        assert!(matches!(sub.clauses[0], Clause::With(_)));
+        assert!(matches!(sub.clauses[1], Clause::Match { .. }));
+        assert!(matches!(sub.clauses[2], Clause::Return(_)));
+
+        // CALL subquery with UNION ALL + UNION
+        let q2 = parse_ok(
+            "MATCH (p:Person) \
+             CALL { \
+               WITH p MATCH (p)-[:FRIEND]->(x) RETURN x \
+               UNION ALL \
+               WITH p MATCH (p)-[:COWORKER]->(x) RETURN x \
+               UNION \
+               WITH p MATCH (p)-[:MENTOR]->(x) RETURN x \
+             } \
+             RETURN p, x",
+        );
+        let Clause::CallSubquery(sub) = &q2.clauses[1] else {
+            panic!("expected CALL subquery");
+        };
+        let Some(u1) = sub.union.as_deref() else {
+            panic!("expected first UNION inside CALL");
+        };
+        assert!(u1.all);
+        let Some(u2) = u1.query.union.as_deref() else {
+            panic!("expected second UNION inside CALL");
+        };
+        assert!(!u2.all);
+        assert!(u2.query.union.is_none());
+
+        // Unit CALL subquery (mutations only, no RETURN) + nested CALL
+        let q3 = parse_ok(
+            "UNWIND $names AS name \
+             CALL { \
+               WITH name \
+               CALL { WITH name CREATE (:Person {name: name}) } \
+             } \
+             RETURN count(*) AS created",
+        );
+        assert_eq!(q3.clauses.len(), 3);
+        let Clause::CallSubquery(outer_sub) = &q3.clauses[1] else {
+            panic!("expected outer CALL subquery");
+        };
+        assert_eq!(outer_sub.clauses.len(), 2);
+        assert!(matches!(outer_sub.clauses[1], Clause::CallSubquery(_)));
+    }
+
+    #[test]
+    fn parses_parameters_and_reduce_expressions() {
+        let q = parse_ok(
+            "MATCH (p:Person {name: $name}) \
+             WHERE p.age >= $min_age AND p.city = $`quoted param` \
+             SET p += $extra \
+             RETURN $user.name, $items[0], $items[1..3], \
+             REDUCE(acc = 0, x IN [1, 2, 3] | acc + x) AS total, \
+             reduce(s = '', n IN nodes(p) | s + n.name) AS joined \
+             SKIP $skip LIMIT $limit",
+        );
+        assert_eq!(q.clauses.len(), 3);
+        let Clause::Match {
+            patterns,
+            where_clause,
+            ..
+        } = &q.clauses[0]
+        else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(
+            patterns[0].start.properties[0],
+            ("name".to_owned(), Expr::Parameter("name".to_owned()))
+        );
+        assert!(where_clause.is_some());
+
+        let Clause::Set(set_items) = &q.clauses[1] else {
+            panic!("expected SET");
+        };
+        assert_eq!(
+            set_items[0],
+            SetItem::MergeProperties {
+                variable: "p".to_owned(),
+                value: Expr::Parameter("extra".to_owned()),
+            }
+        );
+
+        let Clause::Return(ret) = &q.clauses[2] else {
+            panic!("expected RETURN");
+        };
+        assert_eq!(
+            ret.items[0].expr,
+            Expr::Property {
+                expr: Box::new(Expr::Parameter("user".to_owned())),
+                key: "name".to_owned(),
+            }
+        );
+        assert_eq!(
+            ret.items[1].expr,
+            Expr::Index {
+                expr: Box::new(Expr::Parameter("items".to_owned())),
+                index: Box::new(Expr::Literal(PropertyValue::Int(0))),
+            }
+        );
+        assert!(matches!(
+            &ret.items[2].expr,
+            Expr::Slice { expr, .. } if **expr == Expr::Parameter("items".to_owned())
+        ));
+        assert_eq!(
+            ret.items[3].expr,
+            Expr::Reduce {
+                accumulator: "acc".to_owned(),
+                init: Box::new(Expr::Literal(PropertyValue::Int(0))),
+                variable: "x".to_owned(),
+                list: Box::new(Expr::List(vec![
+                    Expr::Literal(PropertyValue::Int(1)),
+                    Expr::Literal(PropertyValue::Int(2)),
+                    Expr::Literal(PropertyValue::Int(3)),
+                ])),
+                expr: Box::new(Expr::Binary {
+                    left: Box::new(Expr::Variable("acc".to_owned())),
+                    op: BinaryOp::Add,
+                    right: Box::new(Expr::Variable("x".to_owned())),
+                }),
+            }
+        );
+        assert!(matches!(
+            &ret.items[4].expr,
+            Expr::Reduce { accumulator, variable, .. } if accumulator == "s" && variable == "n"
+        ));
+        assert_eq!(ret.skip, Some(Expr::Parameter("skip".to_owned())));
+        assert_eq!(ret.limit, Some(Expr::Parameter("limit".to_owned())));
+    }
+
+    #[test]
+    fn parses_map_projections_vs_map_literals_and_patterns() {
+        let q = parse_ok(
+            "MATCH (p:Person {name: 'Ada'}) \
+             WHERE p { .name } = {name: 'Ada'} \
+             WITH p { .* } AS full_map, p \
+             RETURN {a: 1, b: 2}, \
+             p { .name, .age, doubleAge: p.age * 2, friendCount: count(f), .* }, \
+             p {}, \
+             p { .name }.name, \
+             $user { .name, active: true }['name'], \
+             [x IN xs | x { .name }], \
+             [x IN p { .items }.items WHERE x > 1 | x], \
+             [x IN p { .where }]",
+        );
+        assert_eq!(q.clauses.len(), 3);
+
+        // Pattern property map stays NodePattern.properties
+        let Clause::Match {
+            patterns,
+            where_clause,
+            ..
+        } = &q.clauses[0]
+        else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].start.properties.len(), 1);
+        assert_eq!(patterns[0].start.properties[0].0, "name");
+        assert_eq!(
+            *where_clause,
+            Some(Expr::Binary {
+                left: Box::new(Expr::MapProjection {
+                    expr: Box::new(Expr::Variable("p".to_owned())),
+                    items: vec![MapProjectionItem::Property("name".to_owned())],
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Map(vec![(
+                    "name".to_owned(),
+                    Expr::Literal(PropertyValue::String("Ada".to_owned())),
+                )])),
+            })
+        );
+
+        let Clause::With(with) = &q.clauses[1] else {
+            panic!("expected WITH");
+        };
+        assert_eq!(
+            with.items[0].expr,
+            Expr::MapProjection {
+                expr: Box::new(Expr::Variable("p".to_owned())),
+                items: vec![MapProjectionItem::AllProperties],
+            }
+        );
+
+        let Clause::Return(ret) = &q.clauses[2] else {
+            panic!("expected RETURN");
+        };
+        // Regular map literal still parses as Expr::Map
+        assert!(matches!(&ret.items[0].expr, Expr::Map(entries) if entries.len() == 2));
+        // Full map projection with .prop, key: expr, and .*
+        assert_eq!(
+            ret.items[1].expr,
+            Expr::MapProjection {
+                expr: Box::new(Expr::Variable("p".to_owned())),
+                items: vec![
+                    MapProjectionItem::Property("name".to_owned()),
+                    MapProjectionItem::Property("age".to_owned()),
+                    MapProjectionItem::Entry {
+                        key: "doubleAge".to_owned(),
+                        value: Expr::Binary {
+                            left: Box::new(Expr::Property {
+                                expr: Box::new(Expr::Variable("p".to_owned())),
+                                key: "age".to_owned(),
+                            }),
+                            op: BinaryOp::Mul,
+                            right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                        },
+                    },
+                    MapProjectionItem::Entry {
+                        key: "friendCount".to_owned(),
+                        value: Expr::FunctionCall {
+                            name: "count".to_owned(),
+                            distinct: false,
+                            args: vec![Expr::Variable("f".to_owned())],
+                        },
+                    },
+                    MapProjectionItem::AllProperties,
+                ],
+            }
+        );
+        // Empty map projection
+        assert_eq!(
+            ret.items[2].expr,
+            Expr::MapProjection {
+                expr: Box::new(Expr::Variable("p".to_owned())),
+                items: Vec::new(),
+            }
+        );
+        // Chained property / index access on map projection
+        assert!(matches!(
+            &ret.items[3].expr,
+            Expr::Property { expr, key }
+                if key == "name" && matches!(expr.as_ref(), Expr::MapProjection { .. })
+        ));
+        assert!(matches!(
+            &ret.items[4].expr,
+            Expr::Index { expr, .. }
+                if matches!(expr.as_ref(), Expr::MapProjection { expr: inner, .. }
+                    if matches!(inner.as_ref(), Expr::Parameter(name) if name == "user"))
+        ));
+        // List comprehension with map projection vs list literal containing `{ .where }`
+        assert!(matches!(
+            &ret.items[5].expr,
+            Expr::ListComprehension { map: Some(m), .. }
+                if matches!(m.as_ref(), Expr::MapProjection { .. })
+        ));
+        assert!(matches!(
+            &ret.items[6].expr,
+            Expr::ListComprehension { filter: Some(_), map: Some(_), .. }
+        ));
+        assert!(matches!(
+            &ret.items[7].expr,
+            Expr::List(elems) if elems.len() == 1
+                && matches!(&elems[0], Expr::Binary { op: BinaryOp::In, .. })
+        ));
+    }
+
+    #[test]
+    fn parses_power_precedence_and_associativity() {
+        // 2 * 3 ^ 2  ==>  2 * (3 ^ 2)
+        let e1 = parse_where_expr("2 * 3 ^ 2 = 18");
+        let Expr::Binary { left, .. } = e1 else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::Binary {
+                left: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                op: BinaryOp::Mul,
+                right: Box::new(Expr::Binary {
+                    left: Box::new(Expr::Literal(PropertyValue::Int(3))),
+                    op: BinaryOp::Pow,
+                    right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                }),
+            }
+        );
+
+        // -2 ^ 2  ==>  -(2 ^ 2)
+        let e2 = parse_where_expr("-2 ^ 2 = -4");
+        let Expr::Binary { left, .. } = e2 else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(Expr::Binary {
+                    left: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                    op: BinaryOp::Pow,
+                    right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                }),
+            }
+        );
+
+        // (-2) ^ 2  ==>  (-2) ^ 2
+        let e3 = parse_where_expr("(-2) ^ 2 = 4");
+        let Expr::Binary { left, .. } = e3 else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::Binary {
+                left: Box::new(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                }),
+                op: BinaryOp::Pow,
+                right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+            }
+        );
+
+        // 2 ^ -1  ==>  2 ^ (-1)
+        let e4 = parse_where_expr("2 ^ -1 = 0.5");
+        let Expr::Binary { left, .. } = e4 else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::Binary {
+                left: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                op: BinaryOp::Pow,
+                right: Box::new(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(Expr::Literal(PropertyValue::Int(1))),
+                }),
+            }
+        );
+
+        // Left-associative: 2 ^ 3 ^ 2  ==>  (2 ^ 3) ^ 2
+        let e5 = parse_where_expr("2 ^ 3 ^ 2 = 64");
+        let Expr::Binary { left, .. } = e5 else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::Binary {
+                left: Box::new(Expr::Binary {
+                    left: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                    op: BinaryOp::Pow,
+                    right: Box::new(Expr::Literal(PropertyValue::Int(3))),
+                }),
+                op: BinaryOp::Pow,
+                right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+            }
+        );
+
+        // Left-associative with unary minus on RHS: 2 ^ -3 ^ 2 ==> (2 ^ (-3)) ^ 2
+        let e6 = parse_where_expr("2 ^ -3 ^ 2 > 0");
+        let Expr::Binary { left, .. } = e6 else {
+            panic!("expected Gt");
+        };
+        assert_eq!(
+            *left,
+            Expr::Binary {
+                left: Box::new(Expr::Binary {
+                    left: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                    op: BinaryOp::Pow,
+                    right: Box::new(Expr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(Expr::Literal(PropertyValue::Int(3))),
+                    }),
+                }),
+                op: BinaryOp::Pow,
+                right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+            }
+        );
+
+        // 2 * -3 ^ 2  ==>  2 * (-(3 ^ 2))
+        let e7 = parse_where_expr("2 * -3 ^ 2 = -18");
+        let Expr::Binary { left, .. } = e7 else {
+            panic!("expected Eq");
+        };
+        assert_eq!(
+            *left,
+            Expr::Binary {
+                left: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                op: BinaryOp::Mul,
+                right: Box::new(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(Expr::Binary {
+                        left: Box::new(Expr::Literal(PropertyValue::Int(3))),
+                        op: BinaryOp::Pow,
+                        right: Box::new(Expr::Literal(PropertyValue::Int(2))),
+                    }),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_phase5_contextual_keywords_and_labels_function() {
+        let query = parse_ok(
+            "MATCH (n:Profile:Show {show: 1, profile: 'ok', types: [], labels: [], call: true}) \
+             -[:CALL|RELATIONSHIP|TYPES]->(m:Labels) \
+             WHERE n.show = 1 AND n.profile = 'ok' AND n.types = [] AND n.labels = [] \
+               AND n.call = true AND n.foreach IS NULL AND n.indexes IS NULL \
+               AND n.relationship IS NULL AND n.reduce IS NULL AND n.allShortestPaths IS NULL \
+             RETURN labels(n) AS labels, LABELS(m) AS upper_labels, \
+               n.reduce AS reduce, n.show AS show, n.profile AS profile, n.call AS call, \
+               n.types AS types, n { .show, .profile, .types, .labels, .call, reduce: 42 }",
+        );
+        let Clause::Match { patterns, .. } = &query.clauses[0] else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].start.labels, vec!["Profile", "Show"]);
+        assert_eq!(
+            patterns[0].segments[0].0.rel_types,
+            vec!["CALL", "RELATIONSHIP", "TYPES"]
+        );
+        assert_eq!(patterns[0].segments[0].1.labels, vec!["Labels"]);
+
+        let Clause::Return(ret) = &query.clauses[1] else {
+            panic!("expected RETURN");
+        };
+        assert_eq!(
+            ret.items[0].expr,
+            Expr::FunctionCall {
+                name: "labels".to_owned(),
+                distinct: false,
+                args: vec![Expr::Variable("n".to_owned())],
+            }
+        );
+        assert_eq!(ret.items[0].alias.as_deref(), Some("labels"));
+        assert_eq!(
+            ret.items[1].expr,
+            Expr::FunctionCall {
+                name: "LABELS".to_owned(),
+                distinct: false,
+                args: vec![Expr::Variable("m".to_owned())],
+            }
+        );
+        assert_eq!(ret.items[2].alias.as_deref(), Some("reduce"));
+        assert_eq!(ret.items[3].alias.as_deref(), Some("show"));
+        assert_eq!(ret.items[4].alias.as_deref(), Some("profile"));
+        assert_eq!(ret.items[5].alias.as_deref(), Some("call"));
+        assert_eq!(ret.items[6].alias.as_deref(), Some("types"));
+        assert!(matches!(
+            &ret.items[7].expr,
+            Expr::MapProjection { items, .. } if items.len() == 6
+        ));
+
+        let idx_q = parse_ok("CREATE INDEX show IF NOT EXISTS FOR (n:Profile) ON (n.types)");
+        assert_eq!(
+            idx_q.clauses,
+            vec![Clause::CreateIndex {
+                label: "Profile".to_owned(),
+                property: "types".to_owned(),
+                if_not_exists: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn reports_phase5_syntax_error_coordinates_and_depth_guards() {
+        // EXPLAIN / PROFILE conflicts and bare PROFILE
+        let (line, col, msg) = parse_err("EXPLAIN PROFILE MATCH (a) RETURN a");
+        assert_eq!((line, col), (1, 9));
+        assert!(msg.contains("cannot combine EXPLAIN and PROFILE"));
+
+        let (line, col, msg) = parse_err("PROFILE EXPLAIN MATCH (a) RETURN a");
+        assert_eq!((line, col), (1, 9));
+        assert!(msg.contains("cannot combine EXPLAIN and PROFILE"));
+
+        let (line, col, msg) = parse_err("EXPLAIN EXPLAIN MATCH (a) RETURN a");
+        assert_eq!((line, col), (1, 9));
+        assert!(msg.contains("duplicate EXPLAIN"));
+
+        let (line, col, msg) = parse_err("PROFILE PROFILE MATCH (a) RETURN a");
+        assert_eq!((line, col), (1, 9));
+        assert!(msg.contains("duplicate PROFILE"));
+
+        let (line, col, msg) = parse_err("PROFILE");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("empty query"));
+
+        let (line, col, msg) = parse_err("MATCH (a) RETURN a\nUNION PROFILE MATCH (b) RETURN b");
+        assert_eq!((line, col), (2, 7));
+        assert!(msg.contains("PROFILE"));
+
+        // allShortestPaths errors
+        let (line, col, msg) = parse_err("MATCH allShortestPaths((a)) RETURN a");
+        assert_eq!((line, col), (1, 7));
+        assert!(msg.contains("allShortestPaths() requires at least one relationship"));
+
+        let (line, col, msg) = parse_err("CREATE allShortestPaths((a)-[:R]->(b))");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("allShortestPaths() is not allowed in CREATE"));
+
+        let (line, col, msg) = parse_err("MERGE allShortestPaths((a)-[:R]->(b))");
+        assert_eq!((line, col), (1, 7));
+        assert!(msg.contains("allShortestPaths() is not allowed in MERGE"));
+
+        // SHOW errors
+        let (line, col, msg) = parse_err("SHOW");
+        assert_eq!((line, col), (1, 5));
+        assert!(msg.contains("INDEXES, LABELS, or RELATIONSHIP TYPES"));
+
+        let (line, col, msg) = parse_err("SHOW FOO");
+        assert_eq!((line, col), (1, 6));
+        assert!(msg.contains("INDEXES, LABELS, or RELATIONSHIP TYPES"));
+
+        let (line, col, msg) = parse_err("SHOW RELATIONSHIP");
+        assert_eq!((line, col), (1, 18));
+        assert!(msg.contains("TYPES"));
+
+        // FOREACH validation errors
+        let (line, col, msg) = parse_err("FOREACH (x IN [1] | RETURN x)");
+        assert_eq!((line, col), (1, 21));
+        assert!(msg.contains("only updating clauses"));
+
+        let (line, col, msg) = parse_err("FOREACH (x IN [1] |\n  MATCH (n) SET n.x = x)");
+        assert_eq!((line, col), (2, 3));
+        assert!(msg.contains("only updating clauses"));
+
+        let (line, col, msg) = parse_err("FOREACH (x IN [1] | CREATE INDEX FOR (n:A) ON (n.b))");
+        assert_eq!((line, col), (1, 21));
+        assert!(msg.contains("CREATE INDEX is not allowed inside FOREACH"));
+
+        let (line, col, msg) = parse_err("FOREACH (x IN [1] | )");
+        assert_eq!((line, col), (1, 21));
+        assert!(msg.contains("at least one updating clause"));
+
+        // CALL subquery errors
+        let (line, col, msg) = parse_err("CALL {}");
+        assert_eq!((line, col), (1, 7));
+        assert!(msg.contains("empty CALL subquery"));
+
+        let (line, col, msg) = parse_err("CALL { MATCH (a) RETURN a");
+        assert_eq!((line, col), (1, 26));
+        assert!(msg.contains("expected '}'"));
+
+        let (line, col, msg) = parse_err("CALL { MATCH (a) RETURN a; }");
+        assert_eq!((line, col), (1, 26));
+        assert!(msg.contains("expected '}'"));
+
+        let (line, col, msg) = parse_err("CALL { EXPLAIN MATCH (a) RETURN a }");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("EXPLAIN"));
+
+        let (line, col, msg) = parse_err("CALL { MATCH (a) RETURN a UNION }");
+        assert_eq!((line, col), (1, 33));
+        assert!(msg.contains("UNION"));
+
+        let (line, col, msg) = parse_err("CALL db.labels()");
+        assert_eq!((line, col), (1, 6));
+        assert!(msg.contains("expected '{'"));
+
+        // REDUCE and MapProjection syntax errors
+        let (line, col, msg) = parse_err("RETURN REDUCE(acc = 0, x IN xs)");
+        assert_eq!((line, col), (1, 31));
+        assert!(msg.contains("'|'"));
+
+        let (line, col, msg) = parse_err("RETURN REDUCE(acc, x IN xs | acc)");
+        assert_eq!((line, col), (1, 18));
+        assert!(msg.contains("'='"));
+
+        let (line, col, msg) = parse_err("RETURN p { . }");
+        assert_eq!((line, col), (1, 14));
+        assert!(msg.contains("property name or '*'"));
+
+        let (line, col, msg) = parse_err("RETURN p { name }");
+        assert_eq!((line, col), (1, 17));
+        assert!(msg.contains("':'"));
+
+        let (line, col, msg) = parse_err("RETURN p { .name");
+        assert_eq!((line, col), (1, 17));
+        assert!(msg.contains("'}'"));
+
+        let (line, col, msg) = parse_err("RETURN labels");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("LABELS"));
+
+        // Depth guards across all Phase 5 recursive constructs
+        let deep_reduce = format!(
+            "RETURN {}0{}",
+            "REDUCE(a = 0, x IN [1] | ".repeat(80),
+            ")".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_reduce);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_map_proj = format!("RETURN {}p{}", "p { k: ".repeat(80), " }".repeat(80));
+        let (_line, _col, msg) = parse_err(&deep_map_proj);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_call = format!(
+            "{}RETURN 1{}",
+            "CALL { ".repeat(80),
+            " }".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_call);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_foreach = format!(
+            "{}SET a.x = 1{}",
+            "FOREACH (x IN [1] | ".repeat(80),
+            ")".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_foreach);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_pow_rhs = format!("RETURN 2 ^ {}1", "-".repeat(80));
+        let (_line, _col, msg) = parse_err(&deep_pow_rhs);
+        assert!(msg.contains("maximum depth"));
     }
 }

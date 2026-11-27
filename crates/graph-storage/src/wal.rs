@@ -25,6 +25,12 @@ const MAX_LIST_DEPTH: usize = 64;
 /// Buffered writer capacity for WAL writes (64 KiB).
 const WAL_BUF_CAPACITY: usize = 64 * 1024;
 
+/// Target batch frame payload size in bytes during WAL compaction (4 MiB).
+const COMPACT_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of entities packed into a single compaction batch frame.
+const COMPACT_BATCH_MAX_ITEMS: usize = 4096;
+
 // Stable binary record tags — NEVER renumber existing variants.
 const TAG_CREATE_NODE: u8 = 1;
 const TAG_CREATE_NODES_BATCH: u8 = 2;
@@ -41,6 +47,9 @@ const TAG_REMOVE_EDGE_PROPERTY: u8 = 12;
 const TAG_DELETE_EDGE: u8 = 13;
 const TAG_DELETE_NODE: u8 = 14;
 const TAG_DETACH_DELETE_NODE: u8 = 15;
+const TAG_CREATE_PROPERTY_INDEX: u8 = 16;
+const TAG_DROP_PROPERTY_INDEX: u8 = 17;
+const TAG_ADVANCE_NEXT_IDS: u8 = 18;
 
 // PropertyValue binary type tags.
 const VAL_NULL: u8 = 0;
@@ -159,6 +168,28 @@ pub enum WalRecord {
     DetachDeleteNode {
         /// Target node ID.
         id: NodeId,
+    },
+    /// Registers a secondary equality property index for `(label, key)`.
+    CreatePropertyIndex {
+        /// Indexed node label.
+        label: String,
+        /// Indexed property key.
+        key: String,
+    },
+    /// Drops a secondary equality property index for `(label, key)`.
+    DropPropertyIndex {
+        /// Indexed node label.
+        label: String,
+        /// Indexed property key.
+        key: String,
+    },
+    /// Advances monotonic `next_node_id` and `next_edge_id` counters to preserve sparse
+    /// tombstone gaps across WAL compaction without reusing deleted IDs.
+    AdvanceNextIds {
+        /// Target next node ID (monotonically non-decreasing).
+        next_node_id: u64,
+        /// Target next edge ID (monotonically non-decreasing).
+        next_edge_id: u64,
     },
 }
 
@@ -317,6 +348,50 @@ impl WalWriter {
                 sync_mode,
                 encode_buf: Vec::with_capacity(4096),
             },
+        ))
+    }
+
+    /// Creates or truncates a fresh WAL file at `path`, writes the 12-byte WAL header, and
+    /// returns an append-ready writer.
+    pub(crate) fn create_fresh(path: &Path, sync_mode: SyncMode) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+
+        let mut header = [0_u8; WAL_HEADER_LEN];
+        header[..8].copy_from_slice(WAL_MAGIC);
+        header[8..12].copy_from_slice(&WAL_VERSION.to_le_bytes());
+        file.write_all(&header)?;
+
+        let writer = BufWriter::with_capacity(WAL_BUF_CAPACITY, file);
+        Ok(Self {
+            writer,
+            sync_mode,
+            encode_buf: Vec::with_capacity(4096),
+        })
+    }
+
+    /// Opens an existing WAL file positioned at EOF for appending new frames, returning the
+    /// writer alongside the current file size in bytes.
+    pub(crate) fn open_append(path: &Path, sync_mode: SyncMode) -> Result<(Self, u64)> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.seek(SeekFrom::End(0))?;
+        let writer = BufWriter::with_capacity(WAL_BUF_CAPACITY, file);
+        Ok((
+            Self {
+                writer,
+                sync_mode,
+                encode_buf: Vec::with_capacity(4096),
+            },
+            len,
         ))
     }
 
@@ -488,6 +563,148 @@ impl WalWriter {
         self.write_encoded_frame()
     }
 
+    pub(crate) fn append_create_property_index(&mut self, label: &str, key: &str) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_CREATE_PROPERTY_INDEX);
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
+    pub(crate) fn append_drop_property_index(&mut self, label: &str, key: &str) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_DROP_PROPERTY_INDEX);
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
+    pub(crate) fn append_advance_next_ids(
+        &mut self,
+        next_node_id: u64,
+        next_edge_id: u64,
+    ) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_ADVANCE_NEXT_IDS);
+        encode_u64(&mut self.encode_buf, next_node_id);
+        encode_u64(&mut self.encode_buf, next_edge_id);
+        self.write_encoded_frame()
+    }
+
+    /// Writes a contiguous run of live node references into one or more WAL frames during
+    /// compaction without cloning `Node` payloads, automatically chunking large runs.
+    pub(crate) fn append_compacted_nodes(&mut self, nodes: &[&Node]) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        if nodes.len() == 1 {
+            return self.append_create_node(nodes[0]);
+        }
+
+        let mut batch_count: u32 = 0;
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_CREATE_NODES_BATCH);
+        self.encode_buf.extend_from_slice(&0_u32.to_le_bytes());
+
+        for &node in nodes {
+            let checkpoint = self.encode_buf.len();
+            encode_u64(&mut self.encode_buf, node.id.as_u64());
+            encode_strings(&mut self.encode_buf, &node.labels)?;
+            encode_property_map(&mut self.encode_buf, &node.properties)?;
+
+            if batch_count > 0 && self.encode_buf.len() > MAX_FRAME_PAYLOAD_LEN {
+                self.encode_buf.truncate(checkpoint);
+                self.encode_buf[1..5].copy_from_slice(&batch_count.to_le_bytes());
+                self.write_encoded_frame()?;
+
+                batch_count = 0;
+                self.encode_buf.clear();
+                encode_u8(&mut self.encode_buf, TAG_CREATE_NODES_BATCH);
+                self.encode_buf.extend_from_slice(&0_u32.to_le_bytes());
+                encode_u64(&mut self.encode_buf, node.id.as_u64());
+                encode_strings(&mut self.encode_buf, &node.labels)?;
+                encode_property_map(&mut self.encode_buf, &node.properties)?;
+            }
+
+            batch_count += 1;
+            if batch_count as usize >= COMPACT_BATCH_MAX_ITEMS
+                || self.encode_buf.len() >= COMPACT_BATCH_TARGET_BYTES
+            {
+                self.encode_buf[1..5].copy_from_slice(&batch_count.to_le_bytes());
+                self.write_encoded_frame()?;
+                batch_count = 0;
+                self.encode_buf.clear();
+                encode_u8(&mut self.encode_buf, TAG_CREATE_NODES_BATCH);
+                self.encode_buf.extend_from_slice(&0_u32.to_le_bytes());
+            }
+        }
+
+        if batch_count > 0 {
+            self.encode_buf[1..5].copy_from_slice(&batch_count.to_le_bytes());
+            self.write_encoded_frame()?;
+        }
+        Ok(())
+    }
+
+    /// Writes a contiguous run of live edge references into one or more WAL frames during
+    /// compaction without cloning `Edge` payloads, automatically chunking large runs.
+    pub(crate) fn append_compacted_edges(&mut self, edges: &[&Edge]) -> Result<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        if edges.len() == 1 {
+            return self.append_create_edge(edges[0]);
+        }
+
+        let mut batch_count: u32 = 0;
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_CREATE_EDGES_BATCH);
+        self.encode_buf.extend_from_slice(&0_u32.to_le_bytes());
+
+        for &edge in edges {
+            let checkpoint = self.encode_buf.len();
+            encode_u64(&mut self.encode_buf, edge.id.as_u64());
+            encode_u64(&mut self.encode_buf, edge.src.as_u64());
+            encode_u64(&mut self.encode_buf, edge.dst.as_u64());
+            encode_str(&mut self.encode_buf, &edge.rel_type)?;
+            encode_property_map(&mut self.encode_buf, &edge.properties)?;
+
+            if batch_count > 0 && self.encode_buf.len() > MAX_FRAME_PAYLOAD_LEN {
+                self.encode_buf.truncate(checkpoint);
+                self.encode_buf[1..5].copy_from_slice(&batch_count.to_le_bytes());
+                self.write_encoded_frame()?;
+
+                batch_count = 0;
+                self.encode_buf.clear();
+                encode_u8(&mut self.encode_buf, TAG_CREATE_EDGES_BATCH);
+                self.encode_buf.extend_from_slice(&0_u32.to_le_bytes());
+                encode_u64(&mut self.encode_buf, edge.id.as_u64());
+                encode_u64(&mut self.encode_buf, edge.src.as_u64());
+                encode_u64(&mut self.encode_buf, edge.dst.as_u64());
+                encode_str(&mut self.encode_buf, &edge.rel_type)?;
+                encode_property_map(&mut self.encode_buf, &edge.properties)?;
+            }
+
+            batch_count += 1;
+            if batch_count as usize >= COMPACT_BATCH_MAX_ITEMS
+                || self.encode_buf.len() >= COMPACT_BATCH_TARGET_BYTES
+            {
+                self.encode_buf[1..5].copy_from_slice(&batch_count.to_le_bytes());
+                self.write_encoded_frame()?;
+                batch_count = 0;
+                self.encode_buf.clear();
+                encode_u8(&mut self.encode_buf, TAG_CREATE_EDGES_BATCH);
+                self.encode_buf.extend_from_slice(&0_u32.to_le_bytes());
+            }
+        }
+
+        if batch_count > 0 {
+            self.encode_buf[1..5].copy_from_slice(&batch_count.to_le_bytes());
+            self.write_encoded_frame()?;
+        }
+        Ok(())
+    }
+
     fn write_encoded_frame(&mut self) -> Result<()> {
         let payload_len = u32::try_from(self.encode_buf.len()).map_err(|_| {
             GraphError::Serialization("WAL payload exceeds u32 length limit".to_owned())
@@ -623,6 +840,24 @@ pub fn encode_record(record: &WalRecord, buf: &mut Vec<u8>) -> Result<()> {
             encode_u8(buf, TAG_DETACH_DELETE_NODE);
             encode_u64(buf, id.as_u64());
         }
+        WalRecord::CreatePropertyIndex { label, key } => {
+            encode_u8(buf, TAG_CREATE_PROPERTY_INDEX);
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
+        WalRecord::DropPropertyIndex { label, key } => {
+            encode_u8(buf, TAG_DROP_PROPERTY_INDEX);
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
+        WalRecord::AdvanceNextIds {
+            next_node_id,
+            next_edge_id,
+        } => {
+            encode_u8(buf, TAG_ADVANCE_NEXT_IDS);
+            encode_u64(buf, *next_node_id);
+            encode_u64(buf, *next_edge_id);
+        }
     }
     Ok(())
 }
@@ -745,6 +980,24 @@ pub fn decode_record(payload: &[u8], frame_offset: u64) -> Result<WalRecord> {
         TAG_DETACH_DELETE_NODE => {
             let id = NodeId::new(dec.read_u64()?);
             WalRecord::DetachDeleteNode { id }
+        }
+        TAG_CREATE_PROPERTY_INDEX => {
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::CreatePropertyIndex { label, key }
+        }
+        TAG_DROP_PROPERTY_INDEX => {
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::DropPropertyIndex { label, key }
+        }
+        TAG_ADVANCE_NEXT_IDS => {
+            let next_node_id = dec.read_u64()?;
+            let next_edge_id = dec.read_u64()?;
+            WalRecord::AdvanceNextIds {
+                next_node_id,
+                next_edge_id,
+            }
         }
         other => {
             return Err(GraphError::WalCorruption {
@@ -1081,15 +1334,59 @@ mod tests {
             WalRecord::DetachDeleteNode {
                 id: NodeId::new(0),
             },
+            WalRecord::CreatePropertyIndex {
+                label: "Person".to_owned(),
+                key: "email".to_owned(),
+            },
+            WalRecord::DropPropertyIndex {
+                label: "Person".to_owned(),
+                key: "email".to_owned(),
+            },
+            WalRecord::AdvanceNextIds {
+                next_node_id: 500,
+                next_edge_id: 1_000,
+            },
         ];
 
         let mut buf = Vec::new();
-        for rec in &records {
+        for (idx, rec) in records.iter().enumerate() {
             buf.clear();
             ok_or_fail(encode_record(rec, &mut buf));
+            // Stable tag numbers 1..=18 must never shift.
+            assert_eq!(buf.first().copied(), Some((idx + 1) as u8));
             let decoded = ok_or_fail(decode_record(&buf, 12));
             assert_eq!(&decoded, rec);
         }
+    }
+
+    #[test]
+    fn decode_rejects_truncated_phase5_records() {
+        // Truncated CreatePropertyIndex (missing key)
+        let mut buf = Vec::new();
+        encode_u8(&mut buf, TAG_CREATE_PROPERTY_INDEX);
+        ok_or_fail(encode_str(&mut buf, "Person"));
+        assert!(matches!(
+            decode_record(&buf, 32),
+            Err(GraphError::WalCorruption { offset: 32, .. })
+        ));
+
+        // Truncated DropPropertyIndex (missing key)
+        buf.clear();
+        encode_u8(&mut buf, TAG_DROP_PROPERTY_INDEX);
+        ok_or_fail(encode_str(&mut buf, "Person"));
+        assert!(matches!(
+            decode_record(&buf, 40),
+            Err(GraphError::WalCorruption { offset: 40, .. })
+        ));
+
+        // Truncated AdvanceNextIds (only 8 bytes instead of 16)
+        buf.clear();
+        encode_u8(&mut buf, TAG_ADVANCE_NEXT_IDS);
+        encode_u64(&mut buf, 10);
+        assert!(matches!(
+            decode_record(&buf, 48),
+            Err(GraphError::WalCorruption { offset: 48, .. })
+        ));
     }
 
     #[test]

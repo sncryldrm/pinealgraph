@@ -15,7 +15,8 @@ pub use graph_core;
 pub use graph_cypher;
 pub use plan::{
     AggregateExpr, LengthSpec, LogicalPlan, NodeSpec, PathSegmentRef, PatternSpec, PhysicalPlan,
-    PlanBinaryOp, PlanExpr, PlanListPredicateKind, PlanUnaryOp, Planner, RelSpec, RemoveSpec,
-    ReturnSpec, SetSpec, SortSpec,
+    PlanBinaryOp, PlanExpr, PlanListPredicateKind, PlanMapProjectionItem, PlanReduceExpr,
+    PlanUnaryOp, Planner, RelSpec, RemoveSpec, ReturnSpec, SetSpec, ShortestPathMode, ShowKind,
+    SortSpec,
 };
-pub use result::{EvalValue, ExecutionStats, QueryResult};
+pub use result::{EvalValue, ExecutionStats, QueryParams, QueryResult};

@@ -1,23 +1,74 @@
 //! Pattern-matching, streaming traversal, aggregation, and mutation executor over `GraphStore`.
 
 use crate::eval::{
-    eval_expr, eval_expr_scalar, eval_non_negative_usize, eval_to_property_value,
-    materialize_binding, BindingValue, DistinctKey, ExecRow,
+    canonical_float, eval_expr, eval_expr_scalar, eval_non_negative_usize, eval_predicate,
+    eval_to_property_value, materialize_binding, try_borrow_scalar, BindingValue, BorrowedScalar,
+    CanonicalNumber, DistinctKey, ExecCtx, ExecRow,
 };
 use crate::plan::{
     physical_output_columns, AggregateExpr, PathSegmentRef, PatternSpec, PhysicalPlan, PlanExpr,
-    RemoveSpec, ReturnSpec, SetSpec, SortSpec,
+    RemoveSpec, ReturnSpec, SetSpec, ShortestPathMode, ShowKind, SortSpec,
 };
-use crate::result::{EvalValue, ExecutionStats, QueryResult};
+use crate::result::{EvalValue, ExecutionStats, QueryParams, QueryResult};
 use graph_core::{
     AdjEntry, Direction, EdgeId, GraphError, GraphStore, NodeId, PropertyMap, PropertyValue, Result,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::ControlFlow;
+use std::time::Instant;
+
+/// Fast non-cryptographic multiplicative hasher (FxHash-style) for internal aggregation group
+/// tables and `COUNT(DISTINCT)` ID sets where SipHash overhead dominates hot loops.
+#[derive(Debug, Default)]
+struct FastHasher {
+    state: u64,
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.state;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = (self.state.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 
 /// Default maximum hop depth for unbounded variable-length patterns (`*` or `*min..`).
 pub const DEFAULT_MAX_UNBOUNDED_HOPS: usize = 32;
+
+/// Safety cap on total reconstructed paths for `allShortestPaths(...)` to prevent
+/// exponential blowup on pathological dense diamond graphs.
+const MAX_ALL_SHORTEST_PATHS: usize = 10_000;
 
 /// Runtime configuration parameters for the query executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,15 +116,29 @@ impl Executor {
         store: &mut S,
         plan: &PhysicalPlan,
     ) -> Result<QueryResult> {
+        let empty = QueryParams::new();
+        self.execute_with_params(store, plan, &empty)
+    }
+
+    /// Executes a compiled `PhysicalPlan` against `store` using named query `params`.
+    pub fn execute_with_params<S: GraphStore>(
+        &self,
+        store: &mut S,
+        plan: &PhysicalPlan,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        let mut ctx = ExecCtx::new(params, self.config);
+
         // Streaming zero-intermediate-row fast paths for read-only projections & SkipLimit!
         match plan {
             PhysicalPlan::Project { input, items } if is_streamable(input) => {
                 let columns = items.iter().map(|i| i.output_name.clone()).collect();
-                let rows = self.stream_project_rows(store, input, items, 0, None)?;
+                let rows = self.stream_project_rows(store, input, items, 0, None, &mut ctx)?;
                 return Ok(QueryResult {
                     columns,
                     rows,
                     stats: ExecutionStats::default(),
+                    profile: None,
                 });
             }
             PhysicalPlan::SkipLimit { input, skip, limit } => {
@@ -84,19 +149,24 @@ impl Executor {
                 {
                     if is_streamable(proj_in) {
                         let skip_n = match skip {
-                            Some(expr) => eval_non_negative_usize(store, expr, "SKIP")?,
+                            Some(expr) => eval_non_negative_usize(store, expr, "SKIP", &mut ctx)?,
                             None => 0,
                         };
                         let limit_n = match limit {
-                            Some(expr) => Some(eval_non_negative_usize(store, expr, "LIMIT")?),
+                            Some(expr) => {
+                                Some(eval_non_negative_usize(store, expr, "LIMIT", &mut ctx)?)
+                            }
                             None => None,
                         };
                         let columns = items.iter().map(|i| i.output_name.clone()).collect();
-                        let rows = self.stream_project_rows(store, proj_in, items, skip_n, limit_n)?;
+                        let rows = self.stream_project_rows(
+                            store, proj_in, items, skip_n, limit_n, &mut ctx,
+                        )?;
                         return Ok(QueryResult {
                             columns,
                             rows,
                             stats: ExecutionStats::default(),
+                            profile: None,
                         });
                     }
                 }
@@ -105,7 +175,7 @@ impl Executor {
         }
 
         let mut stats = ExecutionStats::default();
-        let rows = self.eval_plan(store, plan, None, &mut stats)?;
+        let rows = self.eval_plan(store, plan, None, &mut ctx, &mut stats)?;
         let columns = physical_output_columns(plan);
 
         if columns.is_empty() {
@@ -113,6 +183,7 @@ impl Executor {
                 columns,
                 rows: Vec::new(),
                 stats,
+                profile: None,
             });
         }
 
@@ -121,6 +192,48 @@ impl Executor {
             columns,
             rows: projected_rows,
             stats,
+            profile: None,
+        })
+    }
+
+    /// Executes a compiled `PhysicalPlan` with per-operator profiling enabled.
+    pub fn profile<S: GraphStore>(
+        &self,
+        store: &mut S,
+        plan: &PhysicalPlan,
+    ) -> Result<QueryResult> {
+        let empty = QueryParams::new();
+        self.profile_with_params(store, plan, &empty)
+    }
+
+    /// Executes a compiled `PhysicalPlan` with query `params` and per-operator profiling enabled.
+    pub fn profile_with_params<S: GraphStore>(
+        &self,
+        store: &mut S,
+        plan: &PhysicalPlan,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        let mut ctx = ExecCtx::new(params, self.config);
+        let mut stats = ExecutionStats::default();
+        let (rows, prof_tree) = self.eval_plan_profiled(store, plan, None, &mut ctx, &mut stats)?;
+        let columns = physical_output_columns(plan);
+        let profile_str = Some(prof_tree.format());
+
+        if columns.is_empty() {
+            return Ok(QueryResult {
+                columns,
+                rows: Vec::new(),
+                stats,
+                profile: profile_str,
+            });
+        }
+
+        let projected_rows = rows.into_iter().map(|r| r.projected).collect();
+        Ok(QueryResult {
+            columns,
+            rows: projected_rows,
+            stats,
+            profile: profile_str,
         })
     }
 
@@ -130,21 +243,29 @@ impl Executor {
         store: &S,
         probe_plan: &PhysicalPlan,
         arg_row: &ExecRow,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<bool> {
         let mut found = false;
         if is_streamable(probe_plan) {
             let mut scratch = ExecRow::with_capacity(arg_row.bindings.len() + 4);
-            let _ = self.visit_plan(store, probe_plan, Some(arg_row), &mut scratch, &mut |_| {
-                found = true;
-                Ok(ControlFlow::Break(()))
-            })?;
+            let _ = self.visit_plan(
+                store,
+                probe_plan,
+                Some(arg_row),
+                ctx,
+                &mut scratch,
+                &mut |_, _| {
+                    found = true;
+                    Ok(ControlFlow::Break(()))
+                },
+            )?;
             return Ok(found);
         }
-        let rows = self.eval_readonly_plan(store, probe_plan, Some(arg_row))?;
+        let rows = self.eval_readonly_plan(store, probe_plan, Some(arg_row), ctx)?;
         Ok(!rows.is_empty())
     }
 
-    /// Streams a pure read-only scan/filter/expand pipeline straight into projected output rows
+    /// Streams a pure read-only scan/filter/expand/unwind pipeline straight into projected output rows
     /// without allocating intermediate `ExecRow` vectors, stopping immediately once `limit` rows
     /// have been emitted.
     fn stream_project_rows<S: GraphStore>(
@@ -154,6 +275,7 @@ impl Executor {
         items: &[ReturnSpec],
         skip: usize,
         limit: Option<usize>,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<Vec<EvalValue>>> {
         if limit == Some(0) {
             return Ok(Vec::new());
@@ -162,14 +284,14 @@ impl Executor {
         let mut seen: usize = 0;
         let mut scratch = ExecRow::with_capacity(6);
 
-        let _ = self.visit_plan(store, input, None, &mut scratch, &mut |row| {
+        let _ = self.visit_plan(store, input, None, ctx, &mut scratch, &mut |row, ctx| {
             if seen < skip {
                 seen += 1;
                 return Ok(ControlFlow::Continue(()));
             }
             let mut projected = Vec::with_capacity(items.len());
             for item in items {
-                projected.push(eval_expr(store, row, &item.expr)?);
+                projected.push(eval_expr(store, row, &item.expr, ctx)?);
             }
             out.push(projected);
             if let Some(lim) = limit {
@@ -183,20 +305,21 @@ impl Executor {
         Ok(out)
     }
 
-    /// Push-based zero-row-clone streaming visitor over read-only scan/filter/expand pipelines.
+    /// Push-based zero-row-clone streaming visitor over read-only scan/filter/expand/unwind pipelines.
     fn visit_plan<S: GraphStore>(
         &self,
         store: &S,
         plan: &PhysicalPlan,
         arg: Option<&ExecRow>,
+        ctx: &mut ExecCtx<'_>,
         scratch: &mut ExecRow,
-        emit: &mut dyn FnMut(&mut ExecRow) -> Result<ControlFlow<()>>,
+        emit: &mut dyn FnMut(&mut ExecRow, &mut ExecCtx<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<ControlFlow<()>> {
         match plan {
             PhysicalPlan::SingleRow => {
                 scratch.bindings.clear();
                 scratch.used_edges.clear();
-                emit(scratch)
+                emit(scratch, ctx)
             }
 
             PhysicalPlan::Argument => {
@@ -205,7 +328,7 @@ impl Executor {
                 if let Some(a) = arg {
                     scratch.bindings.extend(a.bindings.iter().cloned());
                 }
-                emit(scratch)
+                emit(scratch, ctx)
             }
 
             PhysicalPlan::AllNodesScan { var, early_limit } => {
@@ -222,7 +345,7 @@ impl Executor {
 
                 store.for_each_node_id(&mut |nid| {
                     scratch.bindings[saved_len].1 = BindingValue::Node(nid);
-                    match emit(scratch) {
+                    match emit(scratch, ctx) {
                         Ok(ControlFlow::Continue(())) => {
                             count += 1;
                             if early_limit.is_some_and(|lim| count >= lim) {
@@ -272,7 +395,7 @@ impl Executor {
 
                 store.for_each_node_with_label(label, &mut |nid| {
                     scratch.bindings[saved_len].1 = BindingValue::Node(nid);
-                    match emit(scratch) {
+                    match emit(scratch, ctx) {
                         Ok(ControlFlow::Continue(())) => {
                             count += 1;
                             if early_limit.is_some_and(|lim| count >= lim) {
@@ -324,7 +447,7 @@ impl Executor {
 
                 store.for_each_node_by_property(label, property, value, &mut |nid| {
                     scratch.bindings[saved_len].1 = BindingValue::Node(nid);
-                    match emit(scratch) {
+                    match emit(scratch, ctx) {
                         Ok(ControlFlow::Continue(())) => {
                             count += 1;
                             if early_limit.is_some_and(|lim| count >= lim) {
@@ -365,10 +488,9 @@ impl Executor {
                     return Ok(ControlFlow::Break(()));
                 }
                 let mut count: usize = 0;
-                self.visit_plan(store, input, arg, scratch, &mut |row| {
-                    let val = eval_expr(store, row, predicate)?;
-                    if val.as_bool() == Some(true) {
-                        let cf = emit(row)?;
+                self.visit_plan(store, input, arg, ctx, scratch, &mut |row, ctx| {
+                    if eval_predicate(store, row, predicate, ctx)? {
+                        let cf = emit(row, ctx)?;
                         count += 1;
                         if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
                             return Ok(ControlFlow::Break(()));
@@ -400,8 +522,16 @@ impl Executor {
                     None
                 };
                 let mut count: usize = 0;
+                // Hoist binding name strings out of the outer loop so we perform ZERO String
+                // heap clones across all scanned outer rows!
+                let mut reused_to_name = if !*target_bound {
+                    Some(to_var.clone())
+                } else {
+                    None
+                };
+                let mut reused_edge_name = edge_var.clone();
 
-                self.visit_plan(store, input, arg, scratch, &mut |row| {
+                self.visit_plan(store, input, arg, ctx, scratch, &mut |row, ctx| {
                     let Some(from_id) = resolve_node_var(row, from_var, "expand")? else {
                         return Ok(ControlFlow::Continue(()));
                     };
@@ -432,8 +562,8 @@ impl Executor {
 
                     let to_slot = if !*target_bound {
                         let idx = row.bindings.len();
-                        row.bindings
-                            .push((to_var.clone(), BindingValue::Node(NodeId::new(0))));
+                        let name = reused_to_name.take().unwrap_or_else(|| to_var.clone());
+                        row.bindings.push((name, BindingValue::Node(NodeId::new(0))));
                         Some(idx)
                     } else {
                         None
@@ -441,8 +571,8 @@ impl Executor {
                     let edge_slot = if expected_edge.is_none() {
                         if let Some(ev) = edge_var {
                             let idx = row.bindings.len();
-                            row.bindings
-                                .push((ev.clone(), BindingValue::Edge(EdgeId::new(0))));
+                            let name = reused_edge_name.take().unwrap_or_else(|| ev.clone());
+                            row.bindings.push((name, BindingValue::Edge(EdgeId::new(0))));
                             Some(idx)
                         } else {
                             None
@@ -482,8 +612,13 @@ impl Executor {
                             return ControlFlow::Continue(());
                         }
                         if !edge_properties.is_empty() {
-                            match edge_matches_properties(store, row, entry.edge_id, edge_properties)
-                            {
+                            match edge_matches_properties(
+                                store,
+                                row,
+                                entry.edge_id,
+                                edge_properties,
+                                ctx,
+                            ) {
                                 Ok(true) => {}
                                 Ok(false) => return ControlFlow::Continue(()),
                                 Err(e) => {
@@ -502,9 +637,9 @@ impl Executor {
                         row.used_edges.push(entry.edge_id);
 
                         if let Some(pf) = post_filter {
-                            match eval_expr(store, row, pf) {
-                                Ok(v) if v.as_bool() == Some(true) => {}
-                                Ok(_) => {
+                            match eval_predicate(store, row, pf, ctx) {
+                                Ok(true) => {}
+                                Ok(false) => {
                                     row.used_edges.truncate(saved_used_len);
                                     return ControlFlow::Continue(());
                                 }
@@ -516,7 +651,7 @@ impl Executor {
                             }
                         }
 
-                        match emit(row) {
+                        match emit(row, ctx) {
                             Ok(cf) => {
                                 row.used_edges.truncate(saved_used_len);
                                 count += 1;
@@ -535,6 +670,17 @@ impl Executor {
                         }
                     });
 
+                    // Recycle pushed binding name strings back into hoisted slots (reverse push order).
+                    if edge_slot.is_some() {
+                        if let Some((name, _)) = row.bindings.pop() {
+                            reused_edge_name = Some(name);
+                        }
+                    }
+                    if to_slot.is_some() {
+                        if let Some((name, _)) = row.bindings.pop() {
+                            reused_to_name = Some(name);
+                        }
+                    }
                     row.bindings.truncate(saved_len);
                     row.used_edges.truncate(saved_used_len);
 
@@ -578,7 +724,7 @@ impl Executor {
                 };
                 let mut count: usize = 0;
 
-                self.visit_plan(store, input, arg, scratch, &mut |row| {
+                self.visit_plan(store, input, arg, ctx, scratch, &mut |row, ctx| {
                     let Some(from_id) = resolve_node_var(row, from_var, "variable-length expand")?
                     else {
                         return Ok(ControlFlow::Continue(()));
@@ -628,11 +774,11 @@ impl Executor {
                                 row.bindings[idx].1 = BindingValue::EdgeList(Vec::new());
                             }
                             let pass = match post_filter {
-                                Some(pf) => eval_expr(store, row, pf)?.as_bool() == Some(true),
+                                Some(pf) => eval_expr(store, row, pf, ctx)?.as_bool() == Some(true),
                                 None => true,
                             };
                             if pass {
-                                let cf = emit(row)?;
+                                let cf = emit(row, ctx)?;
                                 count += 1;
                                 if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
                                     stop = true;
@@ -650,6 +796,7 @@ impl Executor {
                             single_rel_type,
                             rel_types,
                             edge_properties,
+                            ctx,
                         )?;
                         let mut stack: Vec<VarExpandFrame> = vec![VarExpandFrame {
                             neighbors: initial_neighbors,
@@ -694,7 +841,7 @@ impl Executor {
                                     }
                                     row.used_edges.extend_from_slice(&path_edges);
                                     let pass = match post_filter {
-                                        Some(pf) => match eval_expr(store, row, pf) {
+                                        Some(pf) => match eval_expr(store, row, pf, ctx) {
                                             Ok(v) => v.as_bool() == Some(true),
                                             Err(e) => {
                                                 row.bindings.truncate(saved_len);
@@ -705,7 +852,7 @@ impl Executor {
                                         None => true,
                                     };
                                     if pass {
-                                        let cf = match emit(row) {
+                                        let cf = match emit(row, ctx) {
                                             Ok(c) => c,
                                             Err(e) => {
                                                 row.bindings.truncate(saved_len);
@@ -735,6 +882,7 @@ impl Executor {
                                     single_rel_type,
                                     rel_types,
                                     edge_properties,
+                                    ctx,
                                 )?;
                                 stack.push(VarExpandFrame {
                                     neighbors: child_neighbors,
@@ -759,6 +907,7 @@ impl Executor {
 
             PhysicalPlan::ShortestPath {
                 input,
+                mode,
                 from_var,
                 to_var,
                 path_var,
@@ -780,7 +929,7 @@ impl Executor {
                 }
                 let mut count: usize = 0;
 
-                self.visit_plan(store, input, arg, scratch, &mut |row| {
+                self.visit_plan(store, input, arg, ctx, scratch, &mut |row, ctx| {
                     let Some(from_id) = resolve_node_var(row, from_var, "shortestPath start")?
                     else {
                         return Ok(ControlFlow::Continue(()));
@@ -789,53 +938,99 @@ impl Executor {
                         return Ok(ControlFlow::Continue(()));
                     };
 
-                    let Some((nodes, edges)) = bfs_shortest_path(
-                        store,
-                        row,
-                        from_id,
-                        to_id,
-                        *direction,
-                        rel_types,
-                        *min_hops,
-                        effective_max,
-                        edge_properties,
-                    )?
-                    else {
-                        return Ok(ControlFlow::Continue(()));
+                    let paths = match mode {
+                        ShortestPathMode::Single => match bfs_shortest_path(
+                            store,
+                            row,
+                            from_id,
+                            to_id,
+                            *direction,
+                            rel_types,
+                            *min_hops,
+                            effective_max,
+                            edge_properties,
+                            ctx,
+                        )? {
+                            Some(p) => vec![p],
+                            None => return Ok(ControlFlow::Continue(())),
+                        },
+                        ShortestPathMode::All => {
+                            let path_cap = if post_filter.is_none() {
+                                early_limit
+                                    .map(|lim| lim.saturating_sub(count).min(MAX_ALL_SHORTEST_PATHS))
+                                    .unwrap_or(MAX_ALL_SHORTEST_PATHS)
+                            } else {
+                                MAX_ALL_SHORTEST_PATHS
+                            };
+                            bfs_all_shortest_paths(
+                                store,
+                                row,
+                                from_id,
+                                to_id,
+                                *direction,
+                                rel_types,
+                                *min_hops,
+                                effective_max,
+                                edge_properties,
+                                path_cap,
+                                ctx,
+                            )?
+                        }
                     };
 
                     let saved_len = row.bindings.len();
                     let saved_used_len = row.used_edges.len();
-                    if let Some(ev) = edge_list_var {
-                        row.bindings
-                            .push((ev.clone(), BindingValue::EdgeList(edges.clone())));
-                    }
-                    if let Some(pv) = path_var {
-                        row.bindings.push((
-                            pv.clone(),
-                            BindingValue::Path {
-                                nodes,
-                                edges: edges.clone(),
-                            },
-                        ));
-                    }
-                    row.used_edges.extend_from_slice(&edges);
-
-                    let pass = match post_filter {
-                        Some(pf) => eval_expr(store, row, pf)?.as_bool() == Some(true),
-                        None => true,
-                    };
                     let mut stop = false;
-                    if pass {
-                        let cf = emit(row)?;
-                        count += 1;
-                        if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
-                            stop = true;
+
+                    for (nodes, edges) in paths {
+                        if let Some(ev) = edge_list_var {
+                            row.bindings
+                                .push((ev.clone(), BindingValue::EdgeList(edges.clone())));
+                        }
+                        if let Some(pv) = path_var {
+                            row.bindings.push((
+                                pv.clone(),
+                                BindingValue::Path {
+                                    nodes,
+                                    edges: edges.clone(),
+                                },
+                            ));
+                        }
+                        row.used_edges.extend_from_slice(&edges);
+
+                        let pass = match post_filter {
+                            Some(pf) => match eval_expr(store, row, pf, ctx) {
+                                Ok(v) => v.as_bool() == Some(true),
+                                Err(e) => {
+                                    row.bindings.truncate(saved_len);
+                                    row.used_edges.truncate(saved_used_len);
+                                    return Err(e);
+                                }
+                            },
+                            None => true,
+                        };
+                        if pass {
+                            let cf = match emit(row, ctx) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    row.bindings.truncate(saved_len);
+                                    row.used_edges.truncate(saved_used_len);
+                                    return Err(e);
+                                }
+                            };
+                            count += 1;
+                            if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
+                                stop = true;
+                            }
+                        }
+
+                        row.bindings.truncate(saved_len);
+                        row.used_edges.truncate(saved_used_len);
+                        if stop {
+                            break;
                         }
                     }
 
-                    row.bindings.truncate(saved_len);
-                    row.used_edges.truncate(saved_used_len);
                     Ok(if stop {
                         ControlFlow::Break(())
                     } else {
@@ -849,14 +1044,155 @@ impl Executor {
                 path_var,
                 start_var,
                 segments,
-            } => self.visit_plan(store, input, arg, scratch, &mut |row| {
+            } => self.visit_plan(store, input, arg, ctx, scratch, &mut |row, ctx| {
                 let path = build_path_binding(store, row, path_var, start_var, segments)?;
                 let saved_len = row.bindings.len();
                 row.bindings.push((path_var.clone(), path));
-                let cf = emit(row)?;
+                let cf = emit(row, ctx)?;
                 row.bindings.truncate(saved_len);
                 Ok(cf)
             }),
+
+            PhysicalPlan::Unwind {
+                input,
+                expr,
+                alias,
+                early_limit,
+            } => {
+                if *early_limit == Some(0) {
+                    return Ok(ControlFlow::Break(()));
+                }
+                let mut count: usize = 0;
+
+                self.visit_plan(store, input, arg, ctx, scratch, &mut |row, ctx| {
+                    let saved_len = row.bindings.len();
+
+                    // Zero-allocation lazy fast path for `UNWIND range(start, end [, step]) AS alias`.
+                    if let Some(range_opt) = try_eval_lazy_range(store, row, expr, ctx)? {
+                        let Some((start, end, step)) = range_opt else {
+                            return Ok(ControlFlow::Continue(()));
+                        };
+                        row.bindings
+                            .push((alias.clone(), BindingValue::Eval(EvalValue::null())));
+                        let mut cur = start;
+                        let mut stop = false;
+                        if step > 0 {
+                            while cur <= end {
+                                row.bindings[saved_len].1 =
+                                    BindingValue::Eval(EvalValue::from(cur));
+                                let cf = match emit(row, ctx) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        row.bindings.truncate(saved_len);
+                                        return Err(e);
+                                    }
+                                };
+                                count += 1;
+                                if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
+                                    stop = true;
+                                    break;
+                                }
+                                match cur.checked_add(step) {
+                                    Some(next) => cur = next,
+                                    None => break,
+                                }
+                            }
+                        } else {
+                            while cur >= end {
+                                row.bindings[saved_len].1 =
+                                    BindingValue::Eval(EvalValue::from(cur));
+                                let cf = match emit(row, ctx) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        row.bindings.truncate(saved_len);
+                                        return Err(e);
+                                    }
+                                };
+                                count += 1;
+                                if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
+                                    stop = true;
+                                    break;
+                                }
+                                match cur.checked_add(step) {
+                                    Some(next) => cur = next,
+                                    None => break,
+                                }
+                            }
+                        }
+                        row.bindings.truncate(saved_len);
+                        return Ok(if stop {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        });
+                    }
+
+                    let val = eval_expr(store, row, expr, ctx)?;
+                    if val.is_null() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    row.bindings
+                        .push((alias.clone(), BindingValue::Eval(EvalValue::null())));
+                    let mut stop = false;
+                    match val {
+                        EvalValue::Scalar(PropertyValue::List(items)) => {
+                            for elem in items {
+                                row.bindings[saved_len].1 =
+                                    BindingValue::Eval(EvalValue::Scalar(elem));
+                                let cf = match emit(row, ctx) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        row.bindings.truncate(saved_len);
+                                        return Err(e);
+                                    }
+                                };
+                                count += 1;
+                                if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                        }
+                        EvalValue::List(items) => {
+                            for elem in items {
+                                row.bindings[saved_len].1 = BindingValue::from_eval(elem);
+                                let cf = match emit(row, ctx) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        row.bindings.truncate(saved_len);
+                                        return Err(e);
+                                    }
+                                };
+                                count += 1;
+                                if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                        }
+                        other => {
+                            row.bindings[saved_len].1 = BindingValue::from_eval(other);
+                            let cf = match emit(row, ctx) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    row.bindings.truncate(saved_len);
+                                    return Err(e);
+                                }
+                            };
+                            count += 1;
+                            if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
+                                stop = true;
+                            }
+                        }
+                    }
+                    row.bindings.truncate(saved_len);
+                    Ok(if stop {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                })
+            }
 
             _ => Err(GraphError::Execution(
                 "internal error: non-streamable operator passed to visit_plan".to_owned(),
@@ -869,10 +1205,11 @@ impl Executor {
         store: &S,
         plan: &PhysicalPlan,
         arg: Option<&ExecRow>,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         let mut out = Vec::new();
         let mut scratch = ExecRow::with_capacity(6);
-        let _ = self.visit_plan(store, plan, arg, &mut scratch, &mut |row| {
+        let _ = self.visit_plan(store, plan, arg, ctx, &mut scratch, &mut |row, _| {
             out.push(row.clone());
             Ok(ControlFlow::Continue(()))
         })?;
@@ -884,17 +1221,18 @@ impl Executor {
         store: &S,
         plan: &PhysicalPlan,
         arg: Option<&ExecRow>,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         if is_streamable(plan) {
-            return self.materialize_streamable(store, plan, arg);
+            return self.materialize_streamable(store, plan, arg, ctx);
         }
         match plan {
             PhysicalPlan::CartesianProduct { left, right } => {
-                let left_rows = self.eval_readonly_plan(store, left, arg)?;
+                let left_rows = self.eval_readonly_plan(store, left, arg, ctx)?;
                 if left_rows.is_empty() {
                     return Ok(Vec::new());
                 }
-                let right_rows = self.eval_readonly_plan(store, right, arg)?;
+                let right_rows = self.eval_readonly_plan(store, right, arg, ctx)?;
                 if right_rows.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -908,10 +1246,10 @@ impl Executor {
                 if *early_limit == Some(0) {
                     return Ok(Vec::new());
                 }
-                let input_rows = self.eval_readonly_plan(store, input, arg)?;
+                let input_rows = self.eval_readonly_plan(store, input, arg, ctx)?;
                 let mut out = Vec::with_capacity(input_rows.len());
                 for row in input_rows {
-                    if eval_expr(store, &row, predicate)?.as_bool() == Some(true) {
+                    if eval_expr(store, &row, predicate, ctx)?.as_bool() == Some(true) {
                         out.push(row);
                         if early_limit.is_some_and(|lim| out.len() >= lim) {
                             break;
@@ -933,7 +1271,7 @@ impl Executor {
                 post_filter,
                 early_limit,
             } => {
-                let input_rows = self.eval_readonly_plan(store, input, arg)?;
+                let input_rows = self.eval_readonly_plan(store, input, arg, ctx)?;
                 self.exec_expand(
                     store,
                     input_rows,
@@ -947,6 +1285,7 @@ impl Executor {
                     edge_properties,
                     post_filter.as_ref(),
                     *early_limit,
+                    ctx,
                 )
             }
             PhysicalPlan::VarLengthExpand {
@@ -964,7 +1303,7 @@ impl Executor {
                 post_filter,
                 early_limit,
             } => {
-                let input_rows = self.eval_readonly_plan(store, input, arg)?;
+                let input_rows = self.eval_readonly_plan(store, input, arg, ctx)?;
                 self.exec_var_length_expand(
                     store,
                     input_rows,
@@ -980,10 +1319,12 @@ impl Executor {
                     edge_properties,
                     post_filter.as_ref(),
                     *early_limit,
+                    ctx,
                 )
             }
             PhysicalPlan::ShortestPath {
                 input,
+                mode,
                 from_var,
                 to_var,
                 path_var,
@@ -996,10 +1337,11 @@ impl Executor {
                 post_filter,
                 early_limit,
             } => {
-                let input_rows = self.eval_readonly_plan(store, input, arg)?;
+                let input_rows = self.eval_readonly_plan(store, input, arg, ctx)?;
                 self.exec_shortest_path(
                     store,
                     input_rows,
+                    *mode,
                     from_var,
                     to_var,
                     path_var.as_deref(),
@@ -1011,6 +1353,7 @@ impl Executor {
                     edge_properties,
                     post_filter.as_ref(),
                     *early_limit,
+                    ctx,
                 )
             }
             PhysicalPlan::BindPath {
@@ -1019,8 +1362,17 @@ impl Executor {
                 start_var,
                 segments,
             } => {
-                let input_rows = self.eval_readonly_plan(store, input, arg)?;
+                let input_rows = self.eval_readonly_plan(store, input, arg, ctx)?;
                 self.exec_bind_path(store, input_rows, path_var, start_var, segments)
+            }
+            PhysicalPlan::Unwind {
+                input,
+                expr,
+                alias,
+                early_limit,
+            } => {
+                let input_rows = self.eval_readonly_plan(store, input, arg, ctx)?;
+                exec_unwind(store, input_rows, expr, alias, *early_limit, ctx)
             }
             _ => Err(GraphError::Execution(
                 "unsupported operator inside read-only subplan".to_owned(),
@@ -1033,10 +1385,14 @@ impl Executor {
         store: &mut S,
         plan: &PhysicalPlan,
         arg: Option<&ExecRow>,
+        ctx: &mut ExecCtx<'_>,
         stats: &mut ExecutionStats,
     ) -> Result<Vec<ExecRow>> {
+        if matches!(plan, PhysicalPlan::SingleRow) {
+            return Ok(vec![ExecRow::default()]);
+        }
         if is_streamable(plan) {
-            return self.materialize_streamable(store, plan, arg);
+            return self.materialize_streamable(store, plan, arg, ctx);
         }
 
         match plan {
@@ -1048,10 +1404,10 @@ impl Executor {
                 if *early_limit == Some(0) {
                     return Ok(Vec::new());
                 }
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 let mut out = Vec::with_capacity(input_rows.len());
                 for row in input_rows {
-                    let val = eval_expr(store, &row, predicate)?;
+                    let val = eval_expr(store, &row, predicate, ctx)?;
                     if val.as_bool() == Some(true) {
                         out.push(row);
                         if early_limit.is_some_and(|lim| out.len() >= lim) {
@@ -1075,7 +1431,7 @@ impl Executor {
                 post_filter,
                 early_limit,
             } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 self.exec_expand(
                     store,
                     input_rows,
@@ -1089,6 +1445,7 @@ impl Executor {
                     edge_properties,
                     post_filter.as_ref(),
                     *early_limit,
+                    ctx,
                 )
             }
 
@@ -1107,7 +1464,7 @@ impl Executor {
                 post_filter,
                 early_limit,
             } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 self.exec_var_length_expand(
                     store,
                     input_rows,
@@ -1123,11 +1480,13 @@ impl Executor {
                     edge_properties,
                     post_filter.as_ref(),
                     *early_limit,
+                    ctx,
                 )
             }
 
             PhysicalPlan::ShortestPath {
                 input,
+                mode,
                 from_var,
                 to_var,
                 path_var,
@@ -1140,10 +1499,11 @@ impl Executor {
                 post_filter,
                 early_limit,
             } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 self.exec_shortest_path(
                     store,
                     input_rows,
+                    *mode,
                     from_var,
                     to_var,
                     path_var.as_deref(),
@@ -1155,6 +1515,7 @@ impl Executor {
                     edge_properties,
                     post_filter.as_ref(),
                     *early_limit,
+                    ctx,
                 )
             }
 
@@ -1164,16 +1525,16 @@ impl Executor {
                 start_var,
                 segments,
             } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 self.exec_bind_path(store, input_rows, path_var, start_var, segments)
             }
 
             PhysicalPlan::CartesianProduct { left, right } => {
-                let left_rows = self.eval_plan(store, left, arg, stats)?;
+                let left_rows = self.eval_plan(store, left, arg, ctx, stats)?;
                 if left_rows.is_empty() {
                     return Ok(Vec::new());
                 }
-                let right_rows = self.eval_plan(store, right, arg, stats)?;
+                let right_rows = self.eval_plan(store, right, arg, ctx, stats)?;
                 if right_rows.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -1185,10 +1546,10 @@ impl Executor {
                 inner,
                 new_vars,
             } => {
-                let outer_rows = self.eval_plan(store, input, arg, stats)?;
+                let outer_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 let mut out = Vec::with_capacity(outer_rows.len());
                 for row in outer_rows {
-                    let matched = self.eval_readonly_plan(store, inner, Some(&row))?;
+                    let matched = self.eval_readonly_plan(store, inner, Some(&row), ctx)?;
                     if matched.is_empty() {
                         let mut padded = row;
                         for v in new_vars {
@@ -1207,12 +1568,12 @@ impl Executor {
                 items,
                 keep_input_bindings,
             } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_with_project(store, input_rows, items, *keep_input_bindings)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_with_project(store, input_rows, items, *keep_input_bindings, ctx)
             }
 
             PhysicalPlan::ResetScope { input, keep_vars } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 let mut out = Vec::with_capacity(input_rows.len());
                 for row in input_rows {
                     let mut scoped = ExecRow::with_capacity(keep_vars.len());
@@ -1226,27 +1587,14 @@ impl Executor {
                 Ok(out)
             }
 
-            PhysicalPlan::Unwind { input, expr, alias } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                let mut out = Vec::with_capacity(input_rows.len());
-                for row in input_rows {
-                    let val = eval_expr(store, &row, expr)?;
-                    if val.is_null() {
-                        continue;
-                    }
-                    if let Some(items) = val.to_list_items() {
-                        for elem in items {
-                            let mut next = row.clone();
-                            next.set(alias, BindingValue::from_eval(elem));
-                            out.push(next);
-                        }
-                    } else {
-                        let mut next = row;
-                        next.set(alias, BindingValue::from_eval(val));
-                        out.push(next);
-                    }
-                }
-                Ok(out)
+            PhysicalPlan::Unwind {
+                input,
+                expr,
+                alias,
+                early_limit,
+            } => {
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                exec_unwind(store, input_rows, expr, alias, *early_limit, ctx)
             }
 
             PhysicalPlan::MergeOp {
@@ -1256,22 +1604,24 @@ impl Executor {
                 on_create,
                 on_match,
             } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_merge(store, input_rows, pattern, match_plan, on_create, on_match, stats)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_merge(
+                    store, input_rows, pattern, match_plan, on_create, on_match, ctx, stats,
+                )
             }
 
             PhysicalPlan::CreateOp { input, patterns } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_create(store, input_rows, patterns, stats)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_create(store, input_rows, patterns, ctx, stats)
             }
 
             PhysicalPlan::SetOp { input, items } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_set(store, input_rows, items, stats)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_set(store, input_rows, items, ctx, stats)
             }
 
             PhysicalPlan::RemoveOp { input, items } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 self.exec_remove(store, input_rows, items, stats)
             }
 
@@ -1280,8 +1630,8 @@ impl Executor {
                 detach,
                 exprs,
             } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_delete(store, input_rows, *detach, exprs, stats)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_delete(store, input_rows, *detach, exprs, ctx, stats)
             }
 
             PhysicalPlan::CreateIndexOp {
@@ -1315,25 +1665,106 @@ impl Executor {
                 Ok(Vec::new())
             }
 
+            PhysicalPlan::ForeachOp {
+                input,
+                variable,
+                list,
+                body,
+            } => {
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                for row in &input_rows {
+                    let val = eval_expr(store, row, list, ctx)?;
+                    if val.is_null() {
+                        continue;
+                    }
+                    let Some(items) = val.to_list_items() else {
+                        return Err(GraphError::TypeError(format!(
+                            "FOREACH expects a List, got {}",
+                            val.type_name()
+                        )));
+                    };
+                    for elem in items {
+                        let mut scoped = row.clone_bindings_only();
+                        scoped.set(variable, BindingValue::from_eval(elem));
+                        let _ = self.eval_plan(store, body, Some(&scoped), ctx, stats)?;
+                    }
+                }
+                Ok(input_rows)
+            }
+
+            PhysicalPlan::CallSubquery {
+                input,
+                subquery,
+                output_columns,
+                correlated,
+            } => {
+                let outer_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                if outer_rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                // Pure uncorrelated subquery: evaluate once and cross-join with outer rows.
+                if !*correlated && !plan_has_mutations(subquery) {
+                    let sub_rows = self.eval_plan(store, subquery, None, ctx, stats)?;
+                    if output_columns.is_empty() {
+                        return Ok(outer_rows);
+                    }
+                    let mut out =
+                        Vec::with_capacity(outer_rows.len().saturating_mul(sub_rows.len()));
+                    for outer_row in &outer_rows {
+                        for sub_row in &sub_rows {
+                            let mut merged = outer_row.clone();
+                            for (col, val) in output_columns.iter().zip(&sub_row.projected) {
+                                merged.set(col, BindingValue::from_eval(val.clone()));
+                            }
+                            out.push(merged);
+                        }
+                    }
+                    return Ok(out);
+                }
+
+                let mut out = Vec::with_capacity(outer_rows.len());
+                for outer_row in outer_rows {
+                    let sub_arg = if *correlated { Some(&outer_row) } else { None };
+                    let sub_rows = self.eval_plan(store, subquery, sub_arg, ctx, stats)?;
+                    if output_columns.is_empty() {
+                        out.push(outer_row);
+                    } else {
+                        for sub_row in sub_rows {
+                            let mut merged = outer_row.clone();
+                            for (col, val) in output_columns.iter().zip(sub_row.projected) {
+                                merged.set(col, BindingValue::from_eval(val));
+                            }
+                            out.push(merged);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            PhysicalPlan::ShowOp(kind) => Ok(exec_show(store, *kind)),
+
             PhysicalPlan::Aggregate {
                 input,
                 group_by,
                 aggregates,
             } => {
                 if is_streamable(input) {
-                    return self.exec_aggregate_streaming(store, input, arg, group_by, aggregates);
+                    return self.exec_aggregate_streaming(
+                        store, input, arg, group_by, aggregates, ctx,
+                    );
                 }
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_aggregate(store, input_rows, group_by, aggregates)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_aggregate(store, input_rows, group_by, aggregates, ctx)
             }
 
             PhysicalPlan::Project { input, items } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_project(store, input_rows, items)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_project(store, input_rows, items, ctx)
             }
 
             PhysicalPlan::Distinct { input } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 let mut seen: HashSet<Vec<DistinctKey>> = HashSet::with_capacity(input_rows.len());
                 let mut out = Vec::with_capacity(input_rows.len());
                 for row in input_rows {
@@ -1347,20 +1778,20 @@ impl Executor {
             }
 
             PhysicalPlan::Sort { input, items } => {
-                let input_rows = self.eval_plan(store, input, arg, stats)?;
-                self.exec_sort(store, input_rows, items)
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                self.exec_sort(store, input_rows, items, ctx)
             }
 
             PhysicalPlan::SkipLimit { input, skip, limit } => {
                 let skip_n = match skip {
-                    Some(expr) => Some(eval_non_negative_usize(store, expr, "SKIP")?),
+                    Some(expr) => Some(eval_non_negative_usize(store, expr, "SKIP", ctx)?),
                     None => None,
                 };
                 let limit_n = match limit {
-                    Some(expr) => Some(eval_non_negative_usize(store, expr, "LIMIT")?),
+                    Some(expr) => Some(eval_non_negative_usize(store, expr, "LIMIT", ctx)?),
                     None => None,
                 };
-                let mut rows = self.eval_plan(store, input, arg, stats)?;
+                let mut rows = self.eval_plan(store, input, arg, ctx, stats)?;
                 if let Some(s) = skip_n {
                     if s >= rows.len() {
                         rows.clear();
@@ -1382,8 +1813,8 @@ impl Executor {
                         "all sub queries in a UNION must have the same return columns (left={left_cols:?}, right={right_cols:?})"
                     )));
                 }
-                let mut left_rows = self.eval_plan(store, left, arg, stats)?;
-                let right_rows = self.eval_plan(store, right, arg, stats)?;
+                let mut left_rows = self.eval_plan(store, left, arg, ctx, stats)?;
+                let right_rows = self.eval_plan(store, right, arg, ctx, stats)?;
                 left_rows.extend(right_rows);
                 if *all {
                     return Ok(left_rows);
@@ -1406,7 +1837,7 @@ impl Executor {
             | PhysicalPlan::AllNodesScan { .. }
             | PhysicalPlan::LabelScan { .. }
             | PhysicalPlan::PropertyIndexSeek { .. } => {
-                self.materialize_streamable(store, plan, arg)
+                self.materialize_streamable(store, plan, arg, ctx)
             }
         }
     }
@@ -1426,6 +1857,7 @@ impl Executor {
         edge_properties: &[(String, PlanExpr)],
         post_filter: Option<&PlanExpr>,
         early_limit: Option<usize>,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         if early_limit == Some(0) {
             return Ok(Vec::new());
@@ -1496,7 +1928,8 @@ impl Executor {
                     return ControlFlow::Continue(());
                 }
                 if !edge_properties.is_empty() {
-                    match edge_matches_properties(store, &row, entry.edge_id, edge_properties) {
+                    match edge_matches_properties(store, &row, entry.edge_id, edge_properties, ctx)
+                    {
                         Ok(true) => {}
                         Ok(false) => return ControlFlow::Continue(()),
                         Err(e) => {
@@ -1515,7 +1948,7 @@ impl Executor {
                 row.used_edges.push(entry.edge_id);
 
                 if let Some(pf) = post_filter {
-                    match eval_expr(store, &row, pf) {
+                    match eval_expr(store, &row, pf, ctx) {
                         Ok(v) if v.as_bool() == Some(true) => {}
                         Ok(_) => {
                             row.used_edges.truncate(saved_used_len);
@@ -1565,6 +1998,7 @@ impl Executor {
         edge_properties: &[(String, PlanExpr)],
         post_filter: Option<&PlanExpr>,
         early_limit: Option<usize>,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         if early_limit == Some(0) {
             return Ok(Vec::new());
@@ -1629,7 +2063,7 @@ impl Executor {
                         row.bindings[idx].1 = BindingValue::EdgeList(Vec::new());
                     }
                     let pass = match post_filter {
-                        Some(pf) => eval_expr(store, &row, pf)?.as_bool() == Some(true),
+                        Some(pf) => eval_expr(store, &row, pf, ctx)?.as_bool() == Some(true),
                         None => true,
                     };
                     if pass {
@@ -1654,6 +2088,7 @@ impl Executor {
                 single_rel_type,
                 rel_types,
                 edge_properties,
+                ctx,
             )?;
             let mut stack: Vec<VarExpandFrame> = vec![VarExpandFrame {
                 neighbors: initial_neighbors,
@@ -1694,7 +2129,7 @@ impl Executor {
                         }
                         row.used_edges.extend_from_slice(&path_edges);
                         let pass = match post_filter {
-                            Some(pf) => eval_expr(store, &row, pf)?.as_bool() == Some(true),
+                            Some(pf) => eval_expr(store, &row, pf, ctx)?.as_bool() == Some(true),
                             None => true,
                         };
                         if pass {
@@ -1716,6 +2151,7 @@ impl Executor {
                         single_rel_type,
                         rel_types,
                         edge_properties,
+                        ctx,
                     )?;
                     stack.push(VarExpandFrame {
                         neighbors: child_neighbors,
@@ -1736,6 +2172,7 @@ impl Executor {
         &self,
         store: &S,
         input_rows: Vec<ExecRow>,
+        mode: ShortestPathMode,
         from_var: &str,
         to_var: &str,
         path_var: Option<&str>,
@@ -1747,6 +2184,7 @@ impl Executor {
         edge_properties: &[(String, PlanExpr)],
         post_filter: Option<&PlanExpr>,
         early_limit: Option<usize>,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         if early_limit == Some(0) {
             return Ok(Vec::new());
@@ -1757,7 +2195,7 @@ impl Executor {
         }
 
         let mut out = Vec::new();
-        for mut row in input_rows {
+        'outer: for row in input_rows {
             if early_limit.is_some_and(|lim| out.len() >= lim) {
                 break;
             }
@@ -1767,41 +2205,72 @@ impl Executor {
             let Some(to_id) = resolve_node_var(&row, to_var, "shortestPath target")? else {
                 continue;
             };
-            let Some((nodes, edges)) = bfs_shortest_path(
-                store,
-                &row,
-                from_id,
-                to_id,
-                direction,
-                rel_types,
-                min_hops,
-                effective_max,
-                edge_properties,
-            )?
-            else {
-                continue;
+            let paths = match mode {
+                ShortestPathMode::Single => match bfs_shortest_path(
+                    store,
+                    &row,
+                    from_id,
+                    to_id,
+                    direction,
+                    rel_types,
+                    min_hops,
+                    effective_max,
+                    edge_properties,
+                    ctx,
+                )? {
+                    Some(p) => vec![p],
+                    None => continue,
+                },
+                ShortestPathMode::All => {
+                    let path_cap = if post_filter.is_none() {
+                        early_limit
+                            .map(|lim| lim.saturating_sub(out.len()).min(MAX_ALL_SHORTEST_PATHS))
+                            .unwrap_or(MAX_ALL_SHORTEST_PATHS)
+                    } else {
+                        MAX_ALL_SHORTEST_PATHS
+                    };
+                    bfs_all_shortest_paths(
+                        store,
+                        &row,
+                        from_id,
+                        to_id,
+                        direction,
+                        rel_types,
+                        min_hops,
+                        effective_max,
+                        edge_properties,
+                        path_cap,
+                        ctx,
+                    )?
+                }
             };
 
-            if let Some(ev) = edge_list_var {
-                row.set(ev, BindingValue::EdgeList(edges.clone()));
-            }
-            if let Some(pv) = path_var {
-                row.set(
-                    pv,
-                    BindingValue::Path {
-                        nodes,
-                        edges: edges.clone(),
-                    },
-                );
-            }
-            row.used_edges.extend_from_slice(&edges);
+            for (nodes, edges) in paths {
+                let mut next_row = row.clone();
+                if let Some(ev) = edge_list_var {
+                    next_row.set(ev, BindingValue::EdgeList(edges.clone()));
+                }
+                if let Some(pv) = path_var {
+                    next_row.set(
+                        pv,
+                        BindingValue::Path {
+                            nodes,
+                            edges: edges.clone(),
+                        },
+                    );
+                }
+                next_row.used_edges.extend_from_slice(&edges);
 
-            let pass = match post_filter {
-                Some(pf) => eval_expr(store, &row, pf)?.as_bool() == Some(true),
-                None => true,
-            };
-            if pass {
-                out.push(row);
+                let pass = match post_filter {
+                    Some(pf) => eval_expr(store, &next_row, pf, ctx)?.as_bool() == Some(true),
+                    None => true,
+                };
+                if pass {
+                    out.push(next_row);
+                    if early_limit.is_some_and(|lim| out.len() >= lim) {
+                        break 'outer;
+                    }
+                }
             }
         }
         Ok(out)
@@ -1827,12 +2296,13 @@ impl Executor {
         store: &mut S,
         input_rows: Vec<ExecRow>,
         patterns: &[PatternSpec],
+        ctx: &mut ExecCtx<'_>,
         stats: &mut ExecutionStats,
     ) -> Result<Vec<ExecRow>> {
         let mut out = Vec::with_capacity(input_rows.len());
         for mut row in input_rows {
             for pat in patterns {
-                create_pattern_in_store(store, &mut row, pat, false, stats)?;
+                create_pattern_in_store(store, &mut row, pat, false, ctx, stats)?;
             }
             out.push(row);
         }
@@ -1848,25 +2318,75 @@ impl Executor {
         match_plan: &PhysicalPlan,
         on_create: &[SetSpec],
         on_match: &[SetSpec],
+        ctx: &mut ExecCtx<'_>,
         stats: &mut ExecutionStats,
     ) -> Result<Vec<ExecRow>> {
+        // Fast path for indexed single-node `MERGE (n:Label {key: val}) ...` avoiding
+        // `materialize_streamable` scratch/row cloning on every upsert!
+        if let PhysicalPlan::PropertyIndexSeek {
+            var,
+            label,
+            property,
+            value,
+            early_limit,
+        } = match_plan
+        {
+            if *early_limit != Some(0) {
+                let mut out = Vec::with_capacity(input_rows.len());
+                for mut row in input_rows {
+                    let mut matched_ids: Vec<NodeId> = Vec::new();
+                    store.for_each_node_by_property(label, property, value, &mut |nid| {
+                        matched_ids.push(nid);
+                        if early_limit.is_some_and(|lim| matched_ids.len() >= lim) {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    });
+
+                    if matched_ids.is_empty() {
+                        create_pattern_in_store(store, &mut row, pattern, true, ctx, stats)?;
+                        if !on_create.is_empty() {
+                            self.apply_set_to_row(store, &row, on_create, ctx, stats)?;
+                        }
+                        out.push(row);
+                    } else if matched_ids.len() == 1 {
+                        row.set(var, BindingValue::Node(matched_ids[0]));
+                        if !on_match.is_empty() {
+                            self.apply_set_to_row(store, &row, on_match, ctx, stats)?;
+                        }
+                        out.push(row);
+                    } else {
+                        for nid in matched_ids {
+                            let mut next = row.clone();
+                            next.set(var, BindingValue::Node(nid));
+                            if !on_match.is_empty() {
+                                self.apply_set_to_row(store, &next, on_match, ctx, stats)?;
+                            }
+                            out.push(next);
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+        }
+
         let mut out = Vec::with_capacity(input_rows.len());
         for mut row in input_rows {
-            let matched = self.eval_readonly_plan(store, match_plan, Some(&row))?;
+            let matched = self.eval_readonly_plan(store, match_plan, Some(&row), ctx)?;
             if !matched.is_empty() {
-                let updated = if on_match.is_empty() {
-                    matched
-                } else {
-                    self.exec_set(store, matched, on_match, stats)?
-                };
-                out.extend(updated);
-            } else {
-                create_pattern_in_store(store, &mut row, pattern, true, stats)?;
-                let mut created_rows = vec![row];
-                if !on_create.is_empty() {
-                    created_rows = self.exec_set(store, created_rows, on_create, stats)?;
+                if !on_match.is_empty() {
+                    for mrow in &matched {
+                        self.apply_set_to_row(store, mrow, on_match, ctx, stats)?;
+                    }
                 }
-                out.extend(created_rows);
+                out.extend(matched);
+            } else {
+                create_pattern_in_store(store, &mut row, pattern, true, ctx, stats)?;
+                if !on_create.is_empty() {
+                    self.apply_set_to_row(store, &row, on_create, ctx, stats)?;
+                }
+                out.push(row);
             }
         }
         Ok(out)
@@ -1877,153 +2397,166 @@ impl Executor {
         store: &mut S,
         input_rows: Vec<ExecRow>,
         items: &[SetSpec],
+        ctx: &mut ExecCtx<'_>,
         stats: &mut ExecutionStats,
     ) -> Result<Vec<ExecRow>> {
         for row in &input_rows {
-            for item in items {
-                match item {
-                    SetSpec::Property {
-                        variable,
-                        property,
-                        value,
-                    } => {
-                        let new_val = eval_expr_scalar(store, row, value)?;
-                        match resolve_entity_target(row, variable, "SET")? {
-                            EntityTarget::Null => {}
-                            EntityTarget::Node(nid) => {
-                                if new_val.is_null() {
-                                    store.remove_node_property(nid, property)?;
+            self.apply_set_to_row(store, row, items, ctx, stats)?;
+        }
+        Ok(input_rows)
+    }
+
+    fn apply_set_to_row<S: GraphStore>(
+        &self,
+        store: &mut S,
+        row: &ExecRow,
+        items: &[SetSpec],
+        ctx: &mut ExecCtx<'_>,
+        stats: &mut ExecutionStats,
+    ) -> Result<()> {
+        for item in items {
+            match item {
+                SetSpec::Property {
+                    variable,
+                    property,
+                    value,
+                } => {
+                    let new_val = eval_expr_scalar(store, row, value, ctx)?;
+                    match resolve_entity_target(row, variable, "SET")? {
+                        EntityTarget::Null => {}
+                        EntityTarget::Node(nid) => {
+                            if new_val.is_null() {
+                                store.remove_node_property(nid, property)?;
+                            } else {
+                                store.set_node_property(nid, property.clone(), new_val)?;
+                            }
+                            stats.properties_set += 1;
+                        }
+                        EntityTarget::Edge(eid) => {
+                            if new_val.is_null() {
+                                store.remove_edge_property(eid, property)?;
+                            } else {
+                                store.set_edge_property(eid, property.clone(), new_val)?;
+                            }
+                            stats.properties_set += 1;
+                        }
+                    }
+                }
+                SetSpec::AddLabel { variable, label } => match row.get(variable) {
+                    Some(BindingValue::Node(nid)) => {
+                        let nid = *nid;
+                        let already_has = store
+                            .get_node(nid)
+                            .ok_or(GraphError::NodeNotFound(nid))?
+                            .has_label(label);
+                        store.add_node_label(nid, label.clone())?;
+                        if !already_has {
+                            stats.labels_added += 1;
+                        }
+                    }
+                    Some(BindingValue::Eval(EvalValue::Node(n))) => {
+                        let nid = n.id;
+                        let already_has = store
+                            .get_node(nid)
+                            .ok_or(GraphError::NodeNotFound(nid))?
+                            .has_label(label);
+                        store.add_node_label(nid, label.clone())?;
+                        if !already_has {
+                            stats.labels_added += 1;
+                        }
+                    }
+                    Some(BindingValue::Eval(EvalValue::Scalar(PropertyValue::Null))) => {}
+                    Some(other) => {
+                        return Err(GraphError::TypeError(format!(
+                            "cannot add label `:{label}` to {} `{variable}`",
+                            other.type_name()
+                        )));
+                    }
+                    None => {
+                        return Err(GraphError::Execution(format!(
+                            "unbound variable `{variable}` in SET"
+                        )));
+                    }
+                },
+                SetSpec::MergeProperties { variable, value } => {
+                    let evaluated = eval_expr(store, row, value, ctx)?;
+                    let Some(map) = extract_property_map(evaluated, "SET +=")? else {
+                        continue;
+                    };
+                    match resolve_entity_target(row, variable, "SET +=")? {
+                        EntityTarget::Null => {}
+                        EntityTarget::Node(nid) => {
+                            for (k, v) in map {
+                                if v.is_null() {
+                                    store.remove_node_property(nid, &k)?;
                                 } else {
-                                    store.set_node_property(nid, property.clone(), new_val)?;
+                                    let pv = eval_to_property_value(v)?;
+                                    store.set_node_property(nid, k, pv)?;
                                 }
                                 stats.properties_set += 1;
                             }
-                            EntityTarget::Edge(eid) => {
-                                if new_val.is_null() {
-                                    store.remove_edge_property(eid, property)?;
+                        }
+                        EntityTarget::Edge(eid) => {
+                            for (k, v) in map {
+                                if v.is_null() {
+                                    store.remove_edge_property(eid, &k)?;
                                 } else {
-                                    store.set_edge_property(eid, property.clone(), new_val)?;
+                                    let pv = eval_to_property_value(v)?;
+                                    store.set_edge_property(eid, k, pv)?;
                                 }
                                 stats.properties_set += 1;
                             }
                         }
                     }
-                    SetSpec::AddLabel { variable, label } => match row.get(variable) {
-                        Some(BindingValue::Node(nid)) => {
-                            let nid = *nid;
-                            let already_has = store
+                }
+                SetSpec::ReplaceProperties { variable, value } => {
+                    let evaluated = eval_expr(store, row, value, ctx)?;
+                    let Some(map) = extract_property_map(evaluated, "SET =")? else {
+                        continue;
+                    };
+                    match resolve_entity_target(row, variable, "SET =")? {
+                        EntityTarget::Null => {}
+                        EntityTarget::Node(nid) => {
+                            let existing_keys: Vec<String> = store
                                 .get_node(nid)
                                 .ok_or(GraphError::NodeNotFound(nid))?
-                                .has_label(label);
-                            store.add_node_label(nid, label.clone())?;
-                            if !already_has {
-                                stats.labels_added += 1;
-                            }
-                        }
-                        Some(BindingValue::Eval(EvalValue::Node(n))) => {
-                            let nid = n.id;
-                            let already_has = store
-                                .get_node(nid)
-                                .ok_or(GraphError::NodeNotFound(nid))?
-                                .has_label(label);
-                            store.add_node_label(nid, label.clone())?;
-                            if !already_has {
-                                stats.labels_added += 1;
-                            }
-                        }
-                        Some(BindingValue::Eval(EvalValue::Scalar(PropertyValue::Null))) => {}
-                        Some(other) => {
-                            return Err(GraphError::TypeError(format!(
-                                "cannot add label `:{label}` to {} `{variable}`",
-                                other.type_name()
-                            )));
-                        }
-                        None => {
-                            return Err(GraphError::Execution(format!(
-                                "unbound variable `{variable}` in SET"
-                            )));
-                        }
-                    },
-                    SetSpec::MergeProperties { variable, value } => {
-                        let evaluated = eval_expr(store, row, value)?;
-                        let Some(map) = extract_property_map(evaluated, "SET +=")? else {
-                            continue;
-                        };
-                        match resolve_entity_target(row, variable, "SET +=")? {
-                            EntityTarget::Null => {}
-                            EntityTarget::Node(nid) => {
-                                for (k, v) in map {
-                                    if v.is_null() {
-                                        store.remove_node_property(nid, &k)?;
-                                    } else {
-                                        let pv = eval_to_property_value(v)?;
-                                        store.set_node_property(nid, k, pv)?;
-                                    }
+                                .properties
+                                .keys()
+                                .cloned()
+                                .collect();
+                            for k in existing_keys {
+                                if !map.get(&k).is_some_and(|v| !v.is_null()) {
+                                    store.remove_node_property(nid, &k)?;
                                     stats.properties_set += 1;
                                 }
                             }
-                            EntityTarget::Edge(eid) => {
-                                for (k, v) in map {
-                                    if v.is_null() {
-                                        store.remove_edge_property(eid, &k)?;
-                                    } else {
-                                        let pv = eval_to_property_value(v)?;
-                                        store.set_edge_property(eid, k, pv)?;
-                                    }
+                            for (k, v) in map {
+                                if !v.is_null() {
+                                    let pv = eval_to_property_value(v)?;
+                                    store.set_node_property(nid, k, pv)?;
                                     stats.properties_set += 1;
                                 }
                             }
                         }
-                    }
-                    SetSpec::ReplaceProperties { variable, value } => {
-                        let evaluated = eval_expr(store, row, value)?;
-                        let Some(map) = extract_property_map(evaluated, "SET =")? else {
-                            continue;
-                        };
-                        match resolve_entity_target(row, variable, "SET =")? {
-                            EntityTarget::Null => {}
-                            EntityTarget::Node(nid) => {
-                                let existing_keys: Vec<String> = store
-                                    .get_node(nid)
-                                    .ok_or(GraphError::NodeNotFound(nid))?
-                                    .properties
-                                    .keys()
-                                    .cloned()
-                                    .collect();
-                                for k in existing_keys {
-                                    if !map.get(&k).is_some_and(|v| !v.is_null()) {
-                                        store.remove_node_property(nid, &k)?;
-                                        stats.properties_set += 1;
-                                    }
-                                }
-                                for (k, v) in map {
-                                    if !v.is_null() {
-                                        let pv = eval_to_property_value(v)?;
-                                        store.set_node_property(nid, k, pv)?;
-                                        stats.properties_set += 1;
-                                    }
+                        EntityTarget::Edge(eid) => {
+                            let existing_keys: Vec<String> = store
+                                .get_edge(eid)
+                                .ok_or(GraphError::EdgeNotFound(eid))?
+                                .properties
+                                .keys()
+                                .cloned()
+                                .collect();
+                            for k in existing_keys {
+                                if !map.get(&k).is_some_and(|v| !v.is_null()) {
+                                    store.remove_edge_property(eid, &k)?;
+                                    stats.properties_set += 1;
                                 }
                             }
-                            EntityTarget::Edge(eid) => {
-                                let existing_keys: Vec<String> = store
-                                    .get_edge(eid)
-                                    .ok_or(GraphError::EdgeNotFound(eid))?
-                                    .properties
-                                    .keys()
-                                    .cloned()
-                                    .collect();
-                                for k in existing_keys {
-                                    if !map.get(&k).is_some_and(|v| !v.is_null()) {
-                                        store.remove_edge_property(eid, &k)?;
-                                        stats.properties_set += 1;
-                                    }
-                                }
-                                for (k, v) in map {
-                                    if !v.is_null() {
-                                        let pv = eval_to_property_value(v)?;
-                                        store.set_edge_property(eid, k, pv)?;
-                                        stats.properties_set += 1;
-                                    }
+                            for (k, v) in map {
+                                if !v.is_null() {
+                                    let pv = eval_to_property_value(v)?;
+                                    store.set_edge_property(eid, k, pv)?;
+                                    stats.properties_set += 1;
                                 }
                             }
                         }
@@ -2031,7 +2564,7 @@ impl Executor {
                 }
             }
         }
-        Ok(input_rows)
+        Ok(())
     }
 
     fn exec_remove<S: GraphStore>(
@@ -2089,6 +2622,7 @@ impl Executor {
         input_rows: Vec<ExecRow>,
         detach: bool,
         exprs: &[PlanExpr],
+        ctx: &mut ExecCtx<'_>,
         stats: &mut ExecutionStats,
     ) -> Result<Vec<ExecRow>> {
         let mut edges_to_delete: Vec<EdgeId> = Vec::new();
@@ -2140,7 +2674,7 @@ impl Executor {
                     }
                 }
 
-                let val = eval_expr(store, row, expr)?;
+                let val = eval_expr(store, row, expr, ctx)?;
                 match val {
                     EvalValue::Scalar(PropertyValue::Null) => {}
                     EvalValue::Node(n) => {
@@ -2211,11 +2745,12 @@ impl Executor {
         arg: Option<&ExecRow>,
         group_by: &[(String, PlanExpr)],
         aggregates: &[(String, AggregateExpr)],
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         let mut state = AggregateState::new(group_by, aggregates);
         let mut scratch = ExecRow::with_capacity(6);
-        let _ = self.visit_plan(store, input, arg, &mut scratch, &mut |row| {
-            state.accumulate(store, row)?;
+        let _ = self.visit_plan(store, input, arg, ctx, &mut scratch, &mut |row, ctx| {
+            state.accumulate(store, row, ctx)?;
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(state.finish())
@@ -2227,10 +2762,11 @@ impl Executor {
         input_rows: Vec<ExecRow>,
         group_by: &[(String, PlanExpr)],
         aggregates: &[(String, AggregateExpr)],
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         let mut state = AggregateState::new(group_by, aggregates);
         for row in &input_rows {
-            state.accumulate(store, row)?;
+            state.accumulate(store, row, ctx)?;
         }
         Ok(state.finish())
     }
@@ -2241,6 +2777,7 @@ impl Executor {
         input_rows: Vec<ExecRow>,
         items: &[ReturnSpec],
         keep_input_bindings: bool,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         let mut out = Vec::with_capacity(input_rows.len());
         for mut row in input_rows {
@@ -2258,7 +2795,7 @@ impl Executor {
                     let ev = materialize_binding(store, &b)?;
                     (b, ev)
                 } else {
-                    let ev = eval_expr(store, &row, &item.expr)?;
+                    let ev = eval_expr(store, &row, &item.expr, ctx)?;
                     let b = BindingValue::from_eval(ev.clone());
                     (b, ev)
                 };
@@ -2287,13 +2824,14 @@ impl Executor {
         store: &S,
         input_rows: Vec<ExecRow>,
         items: &[ReturnSpec],
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         let mut out = Vec::with_capacity(input_rows.len());
         for mut row in input_rows {
             let mut projected = Vec::with_capacity(items.len());
             let mut new_aliases: Vec<(String, EvalValue)> = Vec::new();
             for item in items {
-                let val = eval_expr(store, &row, &item.expr)?;
+                let val = eval_expr(store, &row, &item.expr, ctx)?;
                 if let Some(alias) = &item.alias {
                     new_aliases.push((alias.clone(), val.clone()));
                 }
@@ -2313,12 +2851,13 @@ impl Executor {
         store: &S,
         input_rows: Vec<ExecRow>,
         items: &[SortSpec],
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<Vec<ExecRow>> {
         let mut keyed: Vec<(Vec<EvalValue>, ExecRow)> = Vec::with_capacity(input_rows.len());
         for row in input_rows {
             let mut keys = Vec::with_capacity(items.len());
             for spec in items {
-                keys.push(eval_expr(store, &row, &spec.expr)?);
+                keys.push(eval_expr(store, &row, &spec.expr, ctx)?);
             }
             keyed.push((keys, row));
         }
@@ -2349,7 +2888,8 @@ fn is_streamable(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Expand { input, .. }
         | PhysicalPlan::VarLengthExpand { input, .. }
         | PhysicalPlan::ShortestPath { input, .. }
-        | PhysicalPlan::BindPath { input, .. } => is_streamable(input),
+        | PhysicalPlan::BindPath { input, .. }
+        | PhysicalPlan::Unwind { input, .. } => is_streamable(input),
         _ => false,
     }
 }
@@ -2528,6 +3068,7 @@ fn bfs_shortest_path<S: GraphStore>(
     min_hops: usize,
     max_hops: usize,
     edge_properties: &[(String, PlanExpr)],
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<Option<(Vec<NodeId>, Vec<EdgeId>)>> {
     if min_hops == 0 && from_id == to_id {
         return Ok(Some((vec![from_id], Vec::new())));
@@ -2573,7 +3114,7 @@ fn bfs_shortest_path<S: GraphStore>(
                 }
             }
             if !edge_properties.is_empty() {
-                match edge_matches_properties(store, row, entry.edge_id, edge_properties) {
+                match edge_matches_properties(store, row, entry.edge_id, edge_properties, ctx) {
                     Ok(true) => {}
                     Ok(false) => return ControlFlow::Continue(()),
                     Err(e) => {
@@ -2628,14 +3169,216 @@ fn bfs_shortest_path<S: GraphStore>(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bfs_all_shortest_paths<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    from_id: NodeId,
+    to_id: NodeId,
+    direction: Direction,
+    rel_types: &[String],
+    min_hops: usize,
+    max_hops: usize,
+    edge_properties: &[(String, PlanExpr)],
+    max_paths: usize,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<Vec<(Vec<NodeId>, Vec<EdgeId>)>> {
+    if max_paths == 0 {
+        return Ok(Vec::new());
+    }
+    if min_hops == 0 && from_id == to_id {
+        return Ok(vec![(vec![from_id], Vec::new())]);
+    }
+    if max_hops == 0 {
+        return Ok(Vec::new());
+    }
+
+    let single_rel_type = if rel_types.len() == 1 {
+        Some(rel_types[0].as_str())
+    } else {
+        None
+    };
+
+    let mut dist: HashMap<NodeId, usize> = HashMap::with_capacity(64);
+    let mut parents: HashMap<NodeId, Vec<(NodeId, EdgeId)>> = HashMap::with_capacity(64);
+    let mut queue: VecDeque<NodeId> = VecDeque::with_capacity(64);
+    dist.insert(from_id, 0);
+    queue.push_back(from_id);
+
+    let mut found_dist: Option<usize> = None;
+    let mut target_parents: Vec<(NodeId, EdgeId)> = Vec::new();
+
+    while let Some(u) = queue.pop_front() {
+        let Some(&depth) = dist.get(&u) else {
+            continue;
+        };
+        if found_dist.is_some_and(|fd| depth >= fd) {
+            break;
+        }
+        if depth >= max_hops {
+            continue;
+        }
+        let next_depth = depth + 1;
+        let mut err: Option<GraphError> = None;
+
+        store.for_each_neighbor(u, direction, single_rel_type, &mut |entry| {
+            if row.used_edges.contains(entry.edge_id) {
+                return ControlFlow::Continue(());
+            }
+            if rel_types.len() > 1 {
+                let Some(edge) = store.get_edge(entry.edge_id) else {
+                    return ControlFlow::Continue(());
+                };
+                if !rel_types.iter().any(|rt| rt == &edge.rel_type) {
+                    return ControlFlow::Continue(());
+                }
+            }
+            if !edge_properties.is_empty() {
+                match edge_matches_properties(store, row, entry.edge_id, edge_properties, ctx) {
+                    Ok(true) => {}
+                    Ok(false) => return ControlFlow::Continue(()),
+                    Err(e) => {
+                        err = Some(e);
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+
+            if entry.neighbor_id == to_id && next_depth >= min_hops {
+                if found_dist.is_none() {
+                    found_dist = Some(next_depth);
+                }
+                if found_dist == Some(next_depth) && !target_parents.contains(&(u, entry.edge_id)) {
+                    target_parents.push((u, entry.edge_id));
+                }
+                return ControlFlow::Continue(());
+            }
+
+            if found_dist.is_some() {
+                return ControlFlow::Continue(());
+            }
+
+            if next_depth < max_hops {
+                match dist.get(&entry.neighbor_id).copied() {
+                    None => {
+                        dist.insert(entry.neighbor_id, next_depth);
+                        parents
+                            .entry(entry.neighbor_id)
+                            .or_default()
+                            .push((u, entry.edge_id));
+                        queue.push_back(entry.neighbor_id);
+                    }
+                    Some(existing_d) if existing_d == next_depth => {
+                        let list = parents.entry(entry.neighbor_id).or_default();
+                        if !list.contains(&(u, entry.edge_id)) {
+                            list.push((u, entry.edge_id));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            ControlFlow::Continue(())
+        });
+
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+
+    let Some(fd) = found_dist else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    let mut rev_nodes = Vec::with_capacity(fd + 1);
+    let mut rev_edges = Vec::with_capacity(fd);
+    rev_nodes.push(to_id);
+
+    for (prev_node, eid) in target_parents {
+        if out.len() >= max_paths {
+            break;
+        }
+        rev_edges.push(eid);
+        rev_nodes.push(prev_node);
+        reconstruct_shortest_paths(
+            from_id,
+            prev_node,
+            fd - 1,
+            &parents,
+            &mut rev_nodes,
+            &mut rev_edges,
+            &mut out,
+            max_paths,
+        );
+        rev_nodes.pop();
+        rev_edges.pop();
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_shortest_paths(
+    from_id: NodeId,
+    curr: NodeId,
+    remaining_hops: usize,
+    parents: &HashMap<NodeId, Vec<(NodeId, EdgeId)>>,
+    rev_nodes: &mut Vec<NodeId>,
+    rev_edges: &mut Vec<EdgeId>,
+    out: &mut Vec<(Vec<NodeId>, Vec<EdgeId>)>,
+    max_paths: usize,
+) {
+    if out.len() >= max_paths {
+        return;
+    }
+    if remaining_hops == 0 {
+        if curr == from_id {
+            let mut nodes = rev_nodes.clone();
+            nodes.reverse();
+            let mut edges = rev_edges.clone();
+            edges.reverse();
+            out.push((nodes, edges));
+        }
+        return;
+    }
+    let Some(plist) = parents.get(&curr) else {
+        return;
+    };
+    for &(prev_node, eid) in plist {
+        if out.len() >= max_paths {
+            return;
+        }
+        if rev_edges.contains(&eid) {
+            continue;
+        }
+        rev_edges.push(eid);
+        rev_nodes.push(prev_node);
+        reconstruct_shortest_paths(
+            from_id,
+            prev_node,
+            remaining_hops - 1,
+            parents,
+            rev_nodes,
+            rev_edges,
+            out,
+            max_paths,
+        );
+        rev_nodes.pop();
+        rev_edges.pop();
+    }
+}
+
 fn create_pattern_in_store<S: GraphStore>(
     store: &mut S,
     row: &mut ExecRow,
     pat: &PatternSpec,
     allow_bound_redeclare: bool,
+    ctx: &mut ExecCtx<'_>,
     stats: &mut ExecutionStats,
 ) -> Result<()> {
-    let start_id = create_or_resolve_node(store, row, &pat.start, allow_bound_redeclare, stats)?;
+    let start_id =
+        create_or_resolve_node(store, row, &pat.start, allow_bound_redeclare, ctx, stats)?;
     let mut prev_id = start_id;
     let mut path_nodes = if pat.path_var.is_some() {
         vec![start_id]
@@ -2646,7 +3389,7 @@ fn create_pattern_in_store<S: GraphStore>(
 
     for (rel, next_node) in &pat.segments {
         let next_id =
-            create_or_resolve_node(store, row, next_node, allow_bound_redeclare, stats)?;
+            create_or_resolve_node(store, row, next_node, allow_bound_redeclare, ctx, stats)?;
         let rel_type = rel.rel_types.first().cloned().ok_or_else(|| {
             GraphError::Planning(
                 "CREATE/MERGE relationship must specify a relationship type".to_owned(),
@@ -2655,7 +3398,7 @@ fn create_pattern_in_store<S: GraphStore>(
 
         let mut props = PropertyMap::new();
         for (k, expr) in &rel.properties {
-            let val = eval_expr_scalar(store, row, expr)?;
+            let val = eval_expr_scalar(store, row, expr, ctx)?;
             if !val.is_null() {
                 props.insert(k.clone(), val);
             }
@@ -2706,6 +3449,7 @@ fn create_or_resolve_node<S: GraphStore>(
     row: &mut ExecRow,
     spec: &crate::plan::NodeSpec,
     allow_bound_redeclare: bool,
+    ctx: &mut ExecCtx<'_>,
     stats: &mut ExecutionStats,
 ) -> Result<NodeId> {
     if let Some(var) = &spec.variable {
@@ -2741,7 +3485,7 @@ fn create_or_resolve_node<S: GraphStore>(
 
     let mut props = PropertyMap::new();
     for (k, expr) in &spec.properties {
-        let val = eval_expr_scalar(store, row, expr)?;
+        let val = eval_expr_scalar(store, row, expr, ctx)?;
         if !val.is_null() {
             props.insert(k.clone(), val);
         }
@@ -2770,12 +3514,13 @@ fn edge_matches_properties<S: GraphStore>(
     row: &ExecRow,
     edge_id: EdgeId,
     edge_properties: &[(String, PlanExpr)],
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<bool> {
     let Some(edge) = store.get_edge(edge_id) else {
         return Ok(false);
     };
     for (key, expr) in edge_properties {
-        let expected = eval_expr(store, row, expr)?;
+        let expected = eval_expr(store, row, expr, ctx)?;
         let actual = edge
             .property(key)
             .cloned()
@@ -2787,6 +3532,7 @@ fn edge_matches_properties<S: GraphStore>(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_filtered_neighbors<S: GraphStore>(
     store: &S,
     row: &ExecRow,
@@ -2795,6 +3541,7 @@ fn collect_filtered_neighbors<S: GraphStore>(
     single_rel_type: Option<&str>,
     rel_types: &[String],
     edge_properties: &[(String, PlanExpr)],
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<Vec<AdjEntry>> {
     let mut neighbors = Vec::new();
     let mut err: Option<GraphError> = None;
@@ -2809,7 +3556,7 @@ fn collect_filtered_neighbors<S: GraphStore>(
             }
         }
         if !edge_properties.is_empty() {
-            match edge_matches_properties(store, row, entry.edge_id, edge_properties) {
+            match edge_matches_properties(store, row, entry.edge_id, edge_properties, ctx) {
                 Ok(true) => {}
                 Ok(false) => return ControlFlow::Continue(()),
                 Err(e) => {
@@ -2828,12 +3575,355 @@ fn collect_filtered_neighbors<S: GraphStore>(
     Ok(neighbors)
 }
 
-// --- Aggregation Accumulators ---
+/// Evaluates `range(start, end [, step])` parameters lazily for `UNWIND` without materializing a `Vec`.
+///
+/// Returns `Ok(None)` if `expr` is not a `range(...)` call, `Ok(Some(None))` if any bound is `null`,
+/// or `Ok(Some(Some((start, end, step))))` for direct iteration.
+fn try_eval_lazy_range<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<Option<Option<(i64, i64, i64)>>> {
+    let PlanExpr::FunctionCall {
+        name,
+        distinct: false,
+        args,
+    } = expr
+    else {
+        return Ok(None);
+    };
+    if !name.eq_ignore_ascii_case("range") || (args.len() != 2 && args.len() != 3) {
+        return Ok(None);
+    }
+
+    let start_v = eval_expr(store, row, &args[0], ctx)?;
+    let end_v = eval_expr(store, row, &args[1], ctx)?;
+    let step_v = if args.len() == 3 {
+        eval_expr(store, row, &args[2], ctx)?
+    } else {
+        EvalValue::from(1_i64)
+    };
+    if start_v.is_null() || end_v.is_null() || step_v.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(start) = start_v.as_i64() else {
+        return Err(GraphError::TypeError(format!(
+            "range() start expects Integer, got {}",
+            start_v.type_name()
+        )));
+    };
+    let Some(end) = end_v.as_i64() else {
+        return Err(GraphError::TypeError(format!(
+            "range() end expects Integer, got {}",
+            end_v.type_name()
+        )));
+    };
+    let Some(step) = step_v.as_i64() else {
+        return Err(GraphError::TypeError(format!(
+            "range() step expects Integer, got {}",
+            step_v.type_name()
+        )));
+    };
+    if step == 0 {
+        return Err(GraphError::Execution(
+            "range() step cannot be zero".to_owned(),
+        ));
+    }
+    Ok(Some(Some((start, end, step))))
+}
+
+fn exec_unwind<S: GraphStore>(
+    store: &S,
+    input_rows: Vec<ExecRow>,
+    expr: &PlanExpr,
+    alias: &str,
+    early_limit: Option<usize>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<Vec<ExecRow>> {
+    if early_limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(early_limit.unwrap_or(input_rows.len()).min(1024));
+    'outer: for row in input_rows {
+        if let Some(range_opt) = try_eval_lazy_range(store, &row, expr, ctx)? {
+            let Some((start, end, step)) = range_opt else {
+                continue;
+            };
+            let mut cur = start;
+            if step > 0 {
+                while cur <= end {
+                    let mut next = row.clone();
+                    next.set(alias, BindingValue::Eval(EvalValue::from(cur)));
+                    out.push(next);
+                    if early_limit.is_some_and(|lim| out.len() >= lim) {
+                        break 'outer;
+                    }
+                    match cur.checked_add(step) {
+                        Some(n) => cur = n,
+                        None => break,
+                    }
+                }
+            } else {
+                while cur >= end {
+                    let mut next = row.clone();
+                    next.set(alias, BindingValue::Eval(EvalValue::from(cur)));
+                    out.push(next);
+                    if early_limit.is_some_and(|lim| out.len() >= lim) {
+                        break 'outer;
+                    }
+                    match cur.checked_add(step) {
+                        Some(n) => cur = n,
+                        None => break,
+                    }
+                }
+            }
+            continue;
+        }
+
+        let val = eval_expr(store, &row, expr, ctx)?;
+        if val.is_null() {
+            continue;
+        }
+        match val {
+            EvalValue::Scalar(PropertyValue::List(items)) => {
+                for elem in items {
+                    let mut next = row.clone();
+                    next.set(alias, BindingValue::Eval(EvalValue::Scalar(elem)));
+                    out.push(next);
+                    if early_limit.is_some_and(|lim| out.len() >= lim) {
+                        break 'outer;
+                    }
+                }
+            }
+            EvalValue::List(items) => {
+                for elem in items {
+                    let mut next = row.clone();
+                    next.set(alias, BindingValue::from_eval(elem));
+                    out.push(next);
+                    if early_limit.is_some_and(|lim| out.len() >= lim) {
+                        break 'outer;
+                    }
+                }
+            }
+            other => {
+                let mut next = row;
+                next.set(alias, BindingValue::from_eval(other));
+                out.push(next);
+                if early_limit.is_some_and(|lim| out.len() >= lim) {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn exec_show<S: GraphStore>(store: &S, kind: ShowKind) -> Vec<ExecRow> {
+    match kind {
+        ShowKind::Indexes => store
+            .list_property_indexes()
+            .into_iter()
+            .map(|(label, prop)| ExecRow {
+                bindings: Vec::new(),
+                used_edges: crate::eval::UsedEdges::default(),
+                projected: vec![EvalValue::from(label), EvalValue::from(prop)],
+            })
+            .collect(),
+        ShowKind::Labels => store
+            .list_labels()
+            .into_iter()
+            .map(|(label, count)| ExecRow {
+                bindings: Vec::new(),
+                used_edges: crate::eval::UsedEdges::default(),
+                projected: vec![EvalValue::from(label), EvalValue::from(count as i64)],
+            })
+            .collect(),
+        ShowKind::RelationshipTypes => store
+            .list_rel_types()
+            .into_iter()
+            .map(|(rt, count)| ExecRow {
+                bindings: Vec::new(),
+                used_edges: crate::eval::UsedEdges::default(),
+                projected: vec![EvalValue::from(rt), EvalValue::from(count as i64)],
+            })
+            .collect(),
+    }
+}
+
+fn plan_has_mutations(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::CreateOp { .. }
+        | PhysicalPlan::MergeOp { .. }
+        | PhysicalPlan::SetOp { .. }
+        | PhysicalPlan::RemoveOp { .. }
+        | PhysicalPlan::DeleteOp { .. }
+        | PhysicalPlan::CreateIndexOp { .. }
+        | PhysicalPlan::DropIndexOp { .. }
+        | PhysicalPlan::ForeachOp { .. } => true,
+
+        PhysicalPlan::SingleRow
+        | PhysicalPlan::Argument
+        | PhysicalPlan::AllNodesScan { .. }
+        | PhysicalPlan::LabelScan { .. }
+        | PhysicalPlan::PropertyIndexSeek { .. }
+        | PhysicalPlan::ShowOp(_) => false,
+
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Expand { input, .. }
+        | PhysicalPlan::VarLengthExpand { input, .. }
+        | PhysicalPlan::ShortestPath { input, .. }
+        | PhysicalPlan::BindPath { input, .. }
+        | PhysicalPlan::WithProject { input, .. }
+        | PhysicalPlan::ResetScope { input, .. }
+        | PhysicalPlan::Unwind { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Aggregate { input, .. }
+        | PhysicalPlan::Distinct { input }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::SkipLimit { input, .. } => plan_has_mutations(input),
+
+        PhysicalPlan::CartesianProduct { left, right } | PhysicalPlan::Union { left, right, .. } => {
+            plan_has_mutations(left) || plan_has_mutations(right)
+        }
+        PhysicalPlan::OptionalMatch { input, inner, .. } => {
+            plan_has_mutations(input) || plan_has_mutations(inner)
+        }
+        PhysicalPlan::CallSubquery {
+            input, subquery, ..
+        } => plan_has_mutations(input) || plan_has_mutations(subquery),
+    }
+}
+
+// --- Zero-Clone Streaming Aggregation Accumulators & Group Tables ---
+
+#[derive(Debug, Clone, Copy)]
+enum NumVal {
+    Int(i64),
+    Float(f64),
+}
+
+impl NumVal {
+    #[inline]
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(i) => i as f64,
+            Self::Float(f) => f,
+        }
+    }
+
+    #[inline]
+    fn cmp_num(&self, other: &Self) -> Ordering {
+        match (*self, *other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(&b),
+            (a, b) => a.as_f64().total_cmp(&b.as_f64()),
+        }
+    }
+
+    #[inline]
+    fn to_eval(self) -> EvalValue {
+        match self {
+            Self::Int(i) => EvalValue::from(i),
+            Self::Float(f) => EvalValue::from(f),
+        }
+    }
+}
+
+/// Specialized deduplication set for `COUNT(DISTINCT expr)` avoiding `Node`/`Edge` cloning.
+#[derive(Debug)]
+enum CountDistinctSet {
+    Empty,
+    Nodes(FastHashSet<NodeId>),
+    Edges(FastHashSet<EdgeId>),
+    General(FastHashSet<DistinctKey>),
+}
+
+impl CountDistinctSet {
+    #[inline]
+    fn insert_node(&mut self, id: NodeId) {
+        match self {
+            Self::Empty => {
+                let mut set = FastHashSet::default();
+                set.insert(id);
+                *self = Self::Nodes(set);
+            }
+            Self::Nodes(set) => {
+                set.insert(id);
+            }
+            Self::Edges(_) => {
+                self.promote_to_general();
+                if let Self::General(set) = self {
+                    set.insert(DistinctKey::Node(id));
+                }
+            }
+            Self::General(set) => {
+                set.insert(DistinctKey::Node(id));
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_edge(&mut self, id: EdgeId) {
+        match self {
+            Self::Empty => {
+                let mut set = FastHashSet::default();
+                set.insert(id);
+                *self = Self::Edges(set);
+            }
+            Self::Edges(set) => {
+                set.insert(id);
+            }
+            Self::Nodes(_) => {
+                self.promote_to_general();
+                if let Self::General(set) = self {
+                    set.insert(DistinctKey::Edge(id));
+                }
+            }
+            Self::General(set) => {
+                set.insert(DistinctKey::Edge(id));
+            }
+        }
+    }
+
+    fn insert_key(&mut self, key: DistinctKey) {
+        match key {
+            DistinctKey::Node(id) => self.insert_node(id),
+            DistinctKey::Edge(id) => self.insert_edge(id),
+            other => {
+                self.promote_to_general();
+                if let Self::General(set) = self {
+                    set.insert(other);
+                }
+            }
+        }
+    }
+
+    fn promote_to_general(&mut self) {
+        let prev = std::mem::replace(self, Self::Empty);
+        let general = match prev {
+            Self::Empty => FastHashSet::default(),
+            Self::Nodes(ns) => ns.into_iter().map(DistinctKey::Node).collect(),
+            Self::Edges(es) => es.into_iter().map(DistinctKey::Edge).collect(),
+            Self::General(g) => g,
+        };
+        *self = Self::General(general);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Nodes(s) => s.len(),
+            Self::Edges(s) => s.len(),
+            Self::General(s) => s.len(),
+        }
+    }
+}
 
 #[derive(Debug)]
 enum AggAccumulator {
     Count(usize),
-    CountDistinct(HashSet<DistinctKey>),
+    CountDistinct(CountDistinctSet),
     Sum {
         int_sum: i64,
         float_sum: f64,
@@ -2851,6 +3941,52 @@ enum AggAccumulator {
         items: Vec<EvalValue>,
         distinct: Option<HashSet<DistinctKey>>,
     },
+    StDev {
+        count: usize,
+        mean: f64,
+        m2: f64,
+        sample: bool,
+        distinct: Option<HashSet<DistinctKey>>,
+    },
+    PercentileDisc {
+        values: Vec<NumVal>,
+        percentile: Option<Option<f64>>,
+        distinct: Option<HashSet<DistinctKey>>,
+    },
+    PercentileCont {
+        values: Vec<f64>,
+        percentile: Option<Option<f64>>,
+        distinct: Option<HashSet<DistinctKey>>,
+    },
+}
+
+fn eval_percentile_param<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    expr: &PlanExpr,
+    fn_name: &str,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<Option<f64>> {
+    let val = eval_expr(store, row, expr, ctx)?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let p = match val {
+        EvalValue::Scalar(PropertyValue::Int(i)) => i as f64,
+        EvalValue::Scalar(PropertyValue::Float(f)) => f,
+        other => {
+            return Err(GraphError::TypeError(format!(
+                "{fn_name}() percentile expects Number, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    if !(0.0..=1.0).contains(&p) {
+        return Err(GraphError::Execution(format!(
+            "{fn_name}() percentile must be between 0.0 and 1.0, got {p}"
+        )));
+    }
+    Ok(Some(p))
 }
 
 impl AggAccumulator {
@@ -2859,7 +3995,9 @@ impl AggAccumulator {
             AggregateExpr::CountStar | AggregateExpr::Count { distinct: false, .. } => {
                 Self::Count(0)
             }
-            AggregateExpr::Count { distinct: true, .. } => Self::CountDistinct(HashSet::new()),
+            AggregateExpr::Count { distinct: true, .. } => {
+                Self::CountDistinct(CountDistinctSet::Empty)
+            }
             AggregateExpr::Sum { distinct, .. } => Self::Sum {
                 int_sum: 0,
                 float_sum: 0.0,
@@ -2889,6 +4027,46 @@ impl AggAccumulator {
                     None
                 },
             },
+            AggregateExpr::StDev { distinct, .. } => Self::StDev {
+                count: 0,
+                mean: 0.0,
+                m2: 0.0,
+                sample: true,
+                distinct: if *distinct {
+                    Some(HashSet::new())
+                } else {
+                    None
+                },
+            },
+            AggregateExpr::StDevP { distinct, .. } => Self::StDev {
+                count: 0,
+                mean: 0.0,
+                m2: 0.0,
+                sample: false,
+                distinct: if *distinct {
+                    Some(HashSet::new())
+                } else {
+                    None
+                },
+            },
+            AggregateExpr::PercentileDisc { distinct, .. } => Self::PercentileDisc {
+                values: Vec::new(),
+                percentile: None,
+                distinct: if *distinct {
+                    Some(HashSet::new())
+                } else {
+                    None
+                },
+            },
+            AggregateExpr::PercentileCont { distinct, .. } => Self::PercentileCont {
+                values: Vec::new(),
+                percentile: None,
+                distinct: if *distinct {
+                    Some(HashSet::new())
+                } else {
+                    None
+                },
+            },
         }
     }
 
@@ -2897,18 +4075,23 @@ impl AggAccumulator {
             AggregateExpr::CountStar | AggregateExpr::Count { .. } | AggregateExpr::Sum { .. } => {
                 EvalValue::from(0_i64)
             }
-            AggregateExpr::Avg { .. } | AggregateExpr::Min { .. } | AggregateExpr::Max { .. } => {
-                EvalValue::null()
-            }
+            AggregateExpr::StDev { .. } | AggregateExpr::StDevP { .. } => EvalValue::from(0.0_f64),
+            AggregateExpr::Avg { .. }
+            | AggregateExpr::Min { .. }
+            | AggregateExpr::Max { .. }
+            | AggregateExpr::PercentileDisc { .. }
+            | AggregateExpr::PercentileCont { .. } => EvalValue::null(),
             AggregateExpr::Collect { .. } => EvalValue::Scalar(PropertyValue::List(Vec::new())),
         }
     }
 
+    #[inline]
     fn update<S: GraphStore>(
         &mut self,
         store: &S,
         row: &ExecRow,
         spec: &AggregateExpr,
+        ctx: &mut ExecCtx<'_>,
     ) -> Result<()> {
         match (self, spec) {
             (Self::Count(c), AggregateExpr::CountStar) => {
@@ -2916,16 +4099,74 @@ impl AggAccumulator {
                 Ok(())
             }
             (Self::Count(c), AggregateExpr::Count { expr, .. }) => {
-                let v = eval_expr(store, row, expr)?;
+                // Zero-clone fast path for bound Node/Edge/Path/EdgeList/Eval variables!
+                if let PlanExpr::Variable(var) = expr {
+                    let binding = row.get(var).ok_or_else(|| {
+                        GraphError::Execution(format!("unbound variable `{var}`"))
+                    })?;
+                    match binding {
+                        BindingValue::Node(_)
+                        | BindingValue::Edge(_)
+                        | BindingValue::EdgeList(_)
+                        | BindingValue::Path { .. } => {
+                            *c += 1;
+                        }
+                        BindingValue::Eval(v) => {
+                            if !v.is_null() {
+                                *c += 1;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    if matches!(borrowed, BorrowedScalar::Ref(_)) {
+                        *c += 1;
+                    }
+                    return Ok(());
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
                 if !v.is_null() {
                     *c += 1;
                 }
                 Ok(())
             }
             (Self::CountDistinct(set), AggregateExpr::Count { expr, .. }) => {
-                let v = eval_expr(store, row, expr)?;
+                // Zero-clone fast path for `COUNT(DISTINCT n)` / `COUNT(DISTINCT r)`!
+                if let PlanExpr::Variable(var) = expr {
+                    let binding = row.get(var).ok_or_else(|| {
+                        GraphError::Execution(format!("unbound variable `{var}`"))
+                    })?;
+                    match binding {
+                        BindingValue::Node(nid) => set.insert_node(*nid),
+                        BindingValue::Edge(eid) => set.insert_edge(*eid),
+                        BindingValue::EdgeList(eids) => {
+                            let keys = eids
+                                .iter()
+                                .map(|eid| DistinctKey::Number(CanonicalNumber::Int(eid.as_u64() as i64)))
+                                .collect();
+                            set.insert_key(DistinctKey::List(keys));
+                        }
+                        BindingValue::Path { nodes, edges } => {
+                            set.insert_key(DistinctKey::Path(nodes.clone(), edges.clone()));
+                        }
+                        BindingValue::Eval(v) => {
+                            if !v.is_null() {
+                                set.insert_key(DistinctKey::from_eval(v));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    if let BorrowedScalar::Ref(pv) = borrowed {
+                        set.insert_key(DistinctKey::from_property(pv));
+                    }
+                    return Ok(());
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
                 if !v.is_null() {
-                    set.insert(DistinctKey::from_eval(&v));
+                    set.insert_key(DistinctKey::from_eval(&v));
                 }
                 Ok(())
             }
@@ -2938,7 +4179,41 @@ impl AggAccumulator {
                 },
                 AggregateExpr::Sum { expr, .. },
             ) => {
-                let v = eval_expr(store, row, expr)?;
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    let BorrowedScalar::Ref(pv) = borrowed else {
+                        return Ok(());
+                    };
+                    if let Some(set) = distinct {
+                        if !set.insert(DistinctKey::from_property(pv)) {
+                            return Ok(());
+                        }
+                    }
+                    return match pv {
+                        PropertyValue::Int(i) => {
+                            if *is_float {
+                                *float_sum += *i as f64;
+                            } else {
+                                *int_sum = int_sum.checked_add(*i).ok_or_else(|| {
+                                    GraphError::Execution("integer overflow in sum()".to_owned())
+                                })?;
+                            }
+                            Ok(())
+                        }
+                        PropertyValue::Float(f) => {
+                            if !*is_float {
+                                *float_sum = *int_sum as f64;
+                                *is_float = true;
+                            }
+                            *float_sum += *f;
+                            Ok(())
+                        }
+                        other => Err(GraphError::TypeError(format!(
+                            "sum() expects Number, got {}",
+                            other.type_name()
+                        ))),
+                    };
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
                 if v.is_null() {
                     return Ok(());
                 }
@@ -2980,7 +4255,30 @@ impl AggAccumulator {
                 },
                 AggregateExpr::Avg { expr, .. },
             ) => {
-                let v = eval_expr(store, row, expr)?;
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    let BorrowedScalar::Ref(pv) = borrowed else {
+                        return Ok(());
+                    };
+                    if let Some(set) = distinct {
+                        if !set.insert(DistinctKey::from_property(pv)) {
+                            return Ok(());
+                        }
+                    }
+                    let n = match pv {
+                        PropertyValue::Int(i) => *i as f64,
+                        PropertyValue::Float(f) => *f,
+                        other => {
+                            return Err(GraphError::TypeError(format!(
+                                "avg() expects Number, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    *sum += n;
+                    *count += 1;
+                    return Ok(());
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
                 if v.is_null() {
                     return Ok(());
                 }
@@ -3004,7 +4302,25 @@ impl AggAccumulator {
                 Ok(())
             }
             (Self::Min(cur), AggregateExpr::Min { expr }) => {
-                let v = eval_expr(store, row, expr)?;
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    let BorrowedScalar::Ref(pv) = borrowed else {
+                        return Ok(());
+                    };
+                    let replace = match cur {
+                        None => true,
+                        Some(EvalValue::Scalar(existing)) => {
+                            pv.cmp_order_by(existing) == Ordering::Less
+                        }
+                        Some(existing) => {
+                            EvalValue::Scalar(pv.clone()).cmp_order_by(existing) == Ordering::Less
+                        }
+                    };
+                    if replace {
+                        *cur = Some(EvalValue::Scalar(pv.clone()));
+                    }
+                    return Ok(());
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
                 if !v.is_null() {
                     let replace = match cur {
                         None => true,
@@ -3017,7 +4333,26 @@ impl AggAccumulator {
                 Ok(())
             }
             (Self::Max(cur), AggregateExpr::Max { expr }) => {
-                let v = eval_expr(store, row, expr)?;
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    let BorrowedScalar::Ref(pv) = borrowed else {
+                        return Ok(());
+                    };
+                    let replace = match cur {
+                        None => true,
+                        Some(EvalValue::Scalar(existing)) => {
+                            pv.cmp_order_by(existing) == Ordering::Greater
+                        }
+                        Some(existing) => {
+                            EvalValue::Scalar(pv.clone()).cmp_order_by(existing)
+                                == Ordering::Greater
+                        }
+                    };
+                    if replace {
+                        *cur = Some(EvalValue::Scalar(pv.clone()));
+                    }
+                    return Ok(());
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
                 if !v.is_null() {
                     let replace = match cur {
                         None => true,
@@ -3030,7 +4365,7 @@ impl AggAccumulator {
                 Ok(())
             }
             (Self::Collect { items, distinct }, AggregateExpr::Collect { expr, .. }) => {
-                let v = eval_expr(store, row, expr)?;
+                let v = eval_expr(store, row, expr, ctx)?;
                 if v.is_null() {
                     return Ok(());
                 }
@@ -3040,6 +4375,184 @@ impl AggAccumulator {
                     }
                 }
                 items.push(v);
+                Ok(())
+            }
+            (
+                Self::StDev {
+                    count,
+                    mean,
+                    m2,
+                    sample,
+                    distinct,
+                },
+                AggregateExpr::StDev { expr, .. } | AggregateExpr::StDevP { expr, .. },
+            ) => {
+                let fn_name = if *sample { "stDev" } else { "stDevP" };
+                let x = if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    let BorrowedScalar::Ref(pv) = borrowed else {
+                        return Ok(());
+                    };
+                    if let Some(set) = distinct {
+                        if !set.insert(DistinctKey::from_property(pv)) {
+                            return Ok(());
+                        }
+                    }
+                    match pv {
+                        PropertyValue::Int(i) => *i as f64,
+                        PropertyValue::Float(f) => *f,
+                        other => {
+                            return Err(GraphError::TypeError(format!(
+                                "{fn_name}() expects Number, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    }
+                } else {
+                    let v = eval_expr(store, row, expr, ctx)?;
+                    if v.is_null() {
+                        return Ok(());
+                    }
+                    if let Some(set) = distinct {
+                        if !set.insert(DistinctKey::from_eval(&v)) {
+                            return Ok(());
+                        }
+                    }
+                    match v {
+                        EvalValue::Scalar(PropertyValue::Int(i)) => i as f64,
+                        EvalValue::Scalar(PropertyValue::Float(f)) => f,
+                        other => {
+                            return Err(GraphError::TypeError(format!(
+                                "{fn_name}() expects Number, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    }
+                };
+                *count += 1;
+                let delta = x - *mean;
+                *mean += delta / (*count as f64);
+                let delta2 = x - *mean;
+                *m2 += delta * delta2;
+                Ok(())
+            }
+            (
+                Self::PercentileDisc {
+                    values,
+                    percentile,
+                    distinct,
+                },
+                AggregateExpr::PercentileDisc {
+                    expr,
+                    percentile: p_expr,
+                    ..
+                },
+            ) => {
+                if percentile.is_none() {
+                    *percentile =
+                        Some(eval_percentile_param(store, row, p_expr, "percentileDisc", ctx)?);
+                }
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    let BorrowedScalar::Ref(pv) = borrowed else {
+                        return Ok(());
+                    };
+                    if let Some(set) = distinct {
+                        if !set.insert(DistinctKey::from_property(pv)) {
+                            return Ok(());
+                        }
+                    }
+                    let num = match pv {
+                        PropertyValue::Int(i) => NumVal::Int(*i),
+                        PropertyValue::Float(f) => NumVal::Float(*f),
+                        other => {
+                            return Err(GraphError::TypeError(format!(
+                                "percentileDisc() expects Number, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    values.push(num);
+                    return Ok(());
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
+                if v.is_null() {
+                    return Ok(());
+                }
+                if let Some(set) = distinct {
+                    if !set.insert(DistinctKey::from_eval(&v)) {
+                        return Ok(());
+                    }
+                }
+                let num = match v {
+                    EvalValue::Scalar(PropertyValue::Int(i)) => NumVal::Int(i),
+                    EvalValue::Scalar(PropertyValue::Float(f)) => NumVal::Float(f),
+                    other => {
+                        return Err(GraphError::TypeError(format!(
+                            "percentileDisc() expects Number, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                values.push(num);
+                Ok(())
+            }
+            (
+                Self::PercentileCont {
+                    values,
+                    percentile,
+                    distinct,
+                },
+                AggregateExpr::PercentileCont {
+                    expr,
+                    percentile: p_expr,
+                    ..
+                },
+            ) => {
+                if percentile.is_none() {
+                    *percentile =
+                        Some(eval_percentile_param(store, row, p_expr, "percentileCont", ctx)?);
+                }
+                if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                    let BorrowedScalar::Ref(pv) = borrowed else {
+                        return Ok(());
+                    };
+                    if let Some(set) = distinct {
+                        if !set.insert(DistinctKey::from_property(pv)) {
+                            return Ok(());
+                        }
+                    }
+                    let num = match pv {
+                        PropertyValue::Int(i) => *i as f64,
+                        PropertyValue::Float(f) => *f,
+                        other => {
+                            return Err(GraphError::TypeError(format!(
+                                "percentileCont() expects Number, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    values.push(num);
+                    return Ok(());
+                }
+                let v = eval_expr(store, row, expr, ctx)?;
+                if v.is_null() {
+                    return Ok(());
+                }
+                if let Some(set) = distinct {
+                    if !set.insert(DistinctKey::from_eval(&v)) {
+                        return Ok(());
+                    }
+                }
+                let num = match v {
+                    EvalValue::Scalar(PropertyValue::Int(i)) => i as f64,
+                    EvalValue::Scalar(PropertyValue::Float(f)) => f,
+                    other => {
+                        return Err(GraphError::TypeError(format!(
+                            "percentileCont() expects Number, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                values.push(num);
                 Ok(())
             }
             _ => Err(GraphError::Execution(
@@ -3073,16 +4586,96 @@ impl AggAccumulator {
             }
             Self::Min(cur) | Self::Max(cur) => cur.unwrap_or_else(EvalValue::null),
             Self::Collect { items, .. } => EvalValue::from_list(items),
+            Self::StDev {
+                count, m2, sample, ..
+            } => {
+                if count <= 1 {
+                    EvalValue::from(0.0_f64)
+                } else {
+                    let denom = if sample {
+                        (count - 1) as f64
+                    } else {
+                        count as f64
+                    };
+                    EvalValue::from((m2 / denom).max(0.0).sqrt())
+                }
+            }
+            Self::PercentileDisc {
+                mut values,
+                percentile,
+                ..
+            } => {
+                let Some(Some(p)) = percentile else {
+                    return EvalValue::null();
+                };
+                if values.is_empty() {
+                    return EvalValue::null();
+                }
+                values.sort_by(NumVal::cmp_num);
+                let n = values.len();
+                let idx = if p == 0.0 {
+                    0
+                } else {
+                    ((p * n as f64).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(n - 1)
+                };
+                values[idx].to_eval()
+            }
+            Self::PercentileCont {
+                mut values,
+                percentile,
+                ..
+            } => {
+                let Some(Some(p)) = percentile else {
+                    return EvalValue::null();
+                };
+                if values.is_empty() {
+                    return EvalValue::null();
+                }
+                values.sort_by(f64::total_cmp);
+                let n = values.len();
+                if n == 1 {
+                    return EvalValue::from(values[0]);
+                }
+                let pos = p * (n - 1) as f64;
+                let lo = (pos.floor() as usize).min(n - 1);
+                let hi = (pos.ceil() as usize).min(n - 1);
+                let frac = pos - (lo as f64);
+                EvalValue::from(values[lo] + frac * (values[hi] - values[lo]))
+            }
         }
     }
+}
+
+/// Specialized group-key table eliminating `Vec<DistinctKey>` and `String`/`Node` allocations
+/// on the hot aggregation path, plus a 1-entry `(NodeId, group_idx)` temporal-locality cache
+/// exploiting consecutive neighbor streams from `Expand`.
+enum GroupKeyStore {
+    NoGroup {
+        accs: Vec<AggAccumulator>,
+    },
+    SingleKey {
+        int_map: FastHashMap<i64, usize>,
+        str_map: FastHashMap<String, usize>,
+        node_map: FastHashMap<NodeId, usize>,
+        other_map: FastHashMap<DistinctKey, usize>,
+        last_node_group: Option<(NodeId, usize)>,
+        values: Vec<BindingValue>,
+        accs: Vec<Vec<AggAccumulator>>,
+    },
+    MultiKey {
+        index: FastHashMap<Vec<DistinctKey>, usize>,
+        scratch_key: Vec<DistinctKey>,
+        values: Vec<Vec<BindingValue>>,
+        accs: Vec<Vec<AggAccumulator>>,
+    },
 }
 
 struct AggregateState<'a> {
     group_by: &'a [(String, PlanExpr)],
     aggregates: &'a [(String, AggregateExpr)],
-    group_index: HashMap<Vec<DistinctKey>, usize>,
-    group_values: Vec<Vec<EvalValue>>,
-    group_accs: Vec<Vec<AggAccumulator>>,
+    store: GroupKeyStore,
     saw_any_row: bool,
 }
 
@@ -3091,45 +4684,329 @@ impl<'a> AggregateState<'a> {
         group_by: &'a [(String, PlanExpr)],
         aggregates: &'a [(String, AggregateExpr)],
     ) -> Self {
+        let store = match group_by.len() {
+            0 => GroupKeyStore::NoGroup {
+                accs: aggregates
+                    .iter()
+                    .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                    .collect(),
+            },
+            1 => GroupKeyStore::SingleKey {
+                int_map: FastHashMap::default(),
+                str_map: FastHashMap::default(),
+                node_map: FastHashMap::default(),
+                other_map: FastHashMap::default(),
+                last_node_group: None,
+                values: Vec::new(),
+                accs: Vec::new(),
+            },
+            n => GroupKeyStore::MultiKey {
+                index: FastHashMap::default(),
+                scratch_key: Vec::with_capacity(n),
+                values: Vec::new(),
+                accs: Vec::new(),
+            },
+        };
         Self {
             group_by,
             aggregates,
-            group_index: HashMap::new(),
-            group_values: Vec::new(),
-            group_accs: Vec::new(),
+            store,
             saw_any_row: false,
         }
     }
 
-    fn accumulate<S: GraphStore>(&mut self, store: &S, row: &ExecRow) -> Result<()> {
+    #[inline]
+    fn accumulate<S: GraphStore>(
+        &mut self,
+        store: &S,
+        row: &ExecRow,
+        ctx: &mut ExecCtx<'_>,
+    ) -> Result<()> {
         self.saw_any_row = true;
-        let mut eval_keys = Vec::with_capacity(self.group_by.len());
-        let mut hash_keys = Vec::with_capacity(self.group_by.len());
-        for (_name, expr) in self.group_by {
-            let v = eval_expr(store, row, expr)?;
-            hash_keys.push(DistinctKey::from_eval(&v));
-            eval_keys.push(v);
-        }
 
-        let g_idx = if let Some(&idx) = self.group_index.get(&hash_keys) {
-            idx
-        } else {
-            let idx = self.group_values.len();
-            self.group_index.insert(hash_keys, idx);
-            self.group_values.push(eval_keys);
-            let accs = self
-                .aggregates
-                .iter()
-                .map(|(_, agg)| AggAccumulator::from_spec(agg))
-                .collect();
-            self.group_accs.push(accs);
-            idx
-        };
+        match &mut self.store {
+            GroupKeyStore::NoGroup { accs } => {
+                for (agg_idx, (_name, agg)) in self.aggregates.iter().enumerate() {
+                    accs[agg_idx].update(store, row, agg, ctx)?;
+                }
+                Ok(())
+            }
 
-        for (agg_idx, (_name, agg)) in self.aggregates.iter().enumerate() {
-            self.group_accs[g_idx][agg_idx].update(store, row, agg)?;
+            GroupKeyStore::SingleKey {
+                int_map,
+                str_map,
+                node_map,
+                other_map,
+                last_node_group,
+                values,
+                accs,
+            } => {
+                let key_expr = &self.group_by[0].1;
+                let g_idx = if let PlanExpr::Property { expr: target, key } = key_expr {
+                    if let PlanExpr::Variable(var) = target.as_ref() {
+                        if let Some(BindingValue::Node(nid)) = row.get(var) {
+                            let nid = *nid;
+                            if let Some((prev_nid, prev_idx)) = *last_node_group {
+                                if prev_nid == nid {
+                                    let row_accs = &mut accs[prev_idx];
+                                    for (agg_idx, (_name, agg)) in self.aggregates.iter().enumerate()
+                                    {
+                                        row_accs[agg_idx].update(store, row, agg, ctx)?;
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                            let node = store
+                                .get_node(nid)
+                                .ok_or(GraphError::NodeNotFound(nid))?;
+                            let pv = node.property(key).unwrap_or(&PropertyValue::Null);
+                            let idx = lookup_or_insert_single_scalar(
+                                pv,
+                                int_map,
+                                str_map,
+                                other_map,
+                                values,
+                                accs,
+                                self.aggregates,
+                            );
+                            *last_node_group = Some((nid, idx));
+                            idx
+                        } else if let Some(borrowed) =
+                            try_borrow_scalar(store, row, key_expr, ctx.params)?
+                        {
+                            match borrowed {
+                                BorrowedScalar::Null => lookup_or_insert_single_scalar(
+                                    &PropertyValue::Null,
+                                    int_map,
+                                    str_map,
+                                    other_map,
+                                    values,
+                                    accs,
+                                    self.aggregates,
+                                ),
+                                BorrowedScalar::Ref(pv) => lookup_or_insert_single_scalar(
+                                    pv,
+                                    int_map,
+                                    str_map,
+                                    other_map,
+                                    values,
+                                    accs,
+                                    self.aggregates,
+                                ),
+                            }
+                        } else {
+                            resolve_general_single_key(
+                                store,
+                                row,
+                                key_expr,
+                                ctx,
+                                int_map,
+                                str_map,
+                                node_map,
+                                other_map,
+                                values,
+                                accs,
+                                self.aggregates,
+                            )?
+                        }
+                    } else {
+                        resolve_general_single_key(
+                            store,
+                            row,
+                            key_expr,
+                            ctx,
+                            int_map,
+                            str_map,
+                            node_map,
+                            other_map,
+                            values,
+                            accs,
+                            self.aggregates,
+                        )?
+                    }
+                } else if let PlanExpr::Variable(var) = key_expr {
+                    let binding = row.get(var).ok_or_else(|| {
+                        GraphError::Execution(format!("unbound variable `{var}`"))
+                    })?;
+                    match binding {
+                        BindingValue::Node(nid) => {
+                            let nid = *nid;
+                            if let Some((prev_nid, prev_idx)) = *last_node_group {
+                                if prev_nid == nid {
+                                    let row_accs = &mut accs[prev_idx];
+                                    for (agg_idx, (_name, agg)) in self.aggregates.iter().enumerate()
+                                    {
+                                        row_accs[agg_idx].update(store, row, agg, ctx)?;
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                            let idx = if let Some(&idx) = node_map.get(&nid) {
+                                idx
+                            } else {
+                                let idx = values.len();
+                                node_map.insert(nid, idx);
+                                values.push(BindingValue::Node(nid));
+                                accs.push(
+                                    self.aggregates
+                                        .iter()
+                                        .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                                        .collect(),
+                                );
+                                idx
+                            };
+                            *last_node_group = Some((nid, idx));
+                            idx
+                        }
+                        BindingValue::Eval(EvalValue::Scalar(pv)) => {
+                            lookup_or_insert_single_scalar(
+                                pv,
+                                int_map,
+                                str_map,
+                                other_map,
+                                values,
+                                accs,
+                                self.aggregates,
+                            )
+                        }
+                        other => {
+                            let eval_v = materialize_binding(store, other)?;
+                            let dk = DistinctKey::from_eval(&eval_v);
+                            if let Some(&idx) = other_map.get(&dk) {
+                                idx
+                            } else {
+                                let idx = values.len();
+                                other_map.insert(dk, idx);
+                                values.push(other.clone());
+                                accs.push(
+                                    self.aggregates
+                                        .iter()
+                                        .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                                        .collect(),
+                                );
+                                idx
+                            }
+                        }
+                    }
+                } else if let Some(borrowed) =
+                    try_borrow_scalar(store, row, key_expr, ctx.params)?
+                {
+                    match borrowed {
+                        BorrowedScalar::Null => lookup_or_insert_single_scalar(
+                            &PropertyValue::Null,
+                            int_map,
+                            str_map,
+                            other_map,
+                            values,
+                            accs,
+                            self.aggregates,
+                        ),
+                        BorrowedScalar::Ref(pv) => lookup_or_insert_single_scalar(
+                            pv,
+                            int_map,
+                            str_map,
+                            other_map,
+                            values,
+                            accs,
+                            self.aggregates,
+                        ),
+                    }
+                } else {
+                    resolve_general_single_key(
+                        store,
+                        row,
+                        key_expr,
+                        ctx,
+                        int_map,
+                        str_map,
+                        node_map,
+                        other_map,
+                        values,
+                        accs,
+                        self.aggregates,
+                    )?
+                };
+
+                let row_accs = &mut accs[g_idx];
+                for (agg_idx, (_name, agg)) in self.aggregates.iter().enumerate() {
+                    row_accs[agg_idx].update(store, row, agg, ctx)?;
+                }
+                Ok(())
+            }
+
+            GroupKeyStore::MultiKey {
+                index,
+                scratch_key,
+                values,
+                accs,
+            } => {
+                scratch_key.clear();
+                for (_name, expr) in self.group_by {
+                    if let PlanExpr::Variable(var) = expr {
+                        if let Some(binding) = row.get(var) {
+                            match binding {
+                                BindingValue::Node(nid) => {
+                                    scratch_key.push(DistinctKey::Node(*nid));
+                                    continue;
+                                }
+                                BindingValue::Edge(eid) => {
+                                    scratch_key.push(DistinctKey::Edge(*eid));
+                                    continue;
+                                }
+                                BindingValue::Eval(v) => {
+                                    scratch_key.push(DistinctKey::from_eval(v));
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(borrowed) = try_borrow_scalar(store, row, expr, ctx.params)? {
+                        match borrowed {
+                            BorrowedScalar::Null => scratch_key.push(DistinctKey::Null),
+                            BorrowedScalar::Ref(pv) => {
+                                scratch_key.push(DistinctKey::from_property(pv));
+                            }
+                        }
+                    } else {
+                        let v = eval_expr(store, row, expr, ctx)?;
+                        scratch_key.push(DistinctKey::from_eval(&v));
+                    }
+                }
+
+                let g_idx = if let Some(&idx) = index.get(scratch_key.as_slice()) {
+                    idx
+                } else {
+                    let mut binding_keys = Vec::with_capacity(self.group_by.len());
+                    for (_name, expr) in self.group_by {
+                        if let PlanExpr::Variable(var) = expr {
+                            if let Some(binding) = row.get(var) {
+                                binding_keys.push(binding.clone());
+                                continue;
+                            }
+                        }
+                        let v = eval_expr(store, row, expr, ctx)?;
+                        binding_keys.push(BindingValue::from_eval(v));
+                    }
+                    let idx = values.len();
+                    index.insert(scratch_key.clone(), idx);
+                    values.push(binding_keys);
+                    accs.push(
+                        self.aggregates
+                            .iter()
+                            .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                            .collect(),
+                    );
+                    idx
+                };
+
+                let row_accs = &mut accs[g_idx];
+                for (agg_idx, (_name, agg)) in self.aggregates.iter().enumerate() {
+                    row_accs[agg_idx].update(store, row, agg, ctx)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn finish(self) -> Vec<ExecRow> {
@@ -3147,17 +5024,1120 @@ impl<'a> AggregateState<'a> {
             return Vec::new();
         }
 
-        let mut out = Vec::with_capacity(self.group_values.len());
-        for (keys, accs) in self.group_values.into_iter().zip(self.group_accs) {
-            let mut row = ExecRow::with_capacity(self.group_by.len() + self.aggregates.len());
-            for ((name, _), val) in self.group_by.iter().zip(keys) {
-                row.set(name, BindingValue::from_eval(val));
+        match self.store {
+            GroupKeyStore::NoGroup { accs } => {
+                let mut row = ExecRow::with_capacity(self.aggregates.len());
+                for ((name, _), acc) in self.aggregates.iter().zip(accs) {
+                    row.set(name, BindingValue::from_eval(acc.finish()));
+                }
+                vec![row]
             }
-            for ((name, _), acc) in self.aggregates.iter().zip(accs) {
-                row.set(name, BindingValue::from_eval(acc.finish()));
+            GroupKeyStore::SingleKey { values, accs, .. } => {
+                let grp_name = &self.group_by[0].0;
+                let mut out = Vec::with_capacity(values.len());
+                for (key_binding, row_accs) in values.into_iter().zip(accs) {
+                    let mut row = ExecRow::with_capacity(1 + self.aggregates.len());
+                    row.set(grp_name, key_binding);
+                    for ((name, _), acc) in self.aggregates.iter().zip(row_accs) {
+                        row.set(name, BindingValue::from_eval(acc.finish()));
+                    }
+                    out.push(row);
+                }
+                out
             }
-            out.push(row);
+            GroupKeyStore::MultiKey { values, accs, .. } => {
+                let mut out = Vec::with_capacity(values.len());
+                for (keys, row_accs) in values.into_iter().zip(accs) {
+                    let mut row =
+                        ExecRow::with_capacity(self.group_by.len() + self.aggregates.len());
+                    for ((name, _), binding) in self.group_by.iter().zip(keys) {
+                        row.set(name, binding);
+                    }
+                    for ((name, _), acc) in self.aggregates.iter().zip(row_accs) {
+                        row.set(name, BindingValue::from_eval(acc.finish()));
+                    }
+                    out.push(row);
+                }
+                out
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_general_single_key<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    key_expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
+    int_map: &mut FastHashMap<i64, usize>,
+    str_map: &mut FastHashMap<String, usize>,
+    node_map: &mut FastHashMap<NodeId, usize>,
+    other_map: &mut FastHashMap<DistinctKey, usize>,
+    values: &mut Vec<BindingValue>,
+    accs: &mut Vec<Vec<AggAccumulator>>,
+    aggregates: &[(String, AggregateExpr)],
+) -> Result<usize> {
+    let eval_v = eval_expr(store, row, key_expr, ctx)?;
+    match &eval_v {
+        EvalValue::Scalar(pv) => Ok(lookup_or_insert_single_scalar(
+            pv, int_map, str_map, other_map, values, accs, aggregates,
+        )),
+        EvalValue::Node(n) => {
+            let nid = n.id;
+            if let Some(&idx) = node_map.get(&nid) {
+                Ok(idx)
+            } else {
+                let idx = values.len();
+                node_map.insert(nid, idx);
+                values.push(BindingValue::Node(nid));
+                accs.push(
+                    aggregates
+                        .iter()
+                        .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                        .collect(),
+                );
+                Ok(idx)
+            }
+        }
+        _ => {
+            let dk = DistinctKey::from_eval(&eval_v);
+            if let Some(&idx) = other_map.get(&dk) {
+                Ok(idx)
+            } else {
+                let idx = values.len();
+                other_map.insert(dk, idx);
+                values.push(BindingValue::from_eval(eval_v));
+                accs.push(
+                    aggregates
+                        .iter()
+                        .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                        .collect(),
+                );
+                Ok(idx)
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn lookup_or_insert_single_scalar(
+    pv: &PropertyValue,
+    int_map: &mut FastHashMap<i64, usize>,
+    str_map: &mut FastHashMap<String, usize>,
+    other_map: &mut FastHashMap<DistinctKey, usize>,
+    values: &mut Vec<BindingValue>,
+    accs: &mut Vec<Vec<AggAccumulator>>,
+    aggregates: &[(String, AggregateExpr)],
+) -> usize {
+    match pv {
+        PropertyValue::Int(i) => {
+            if let Some(&idx) = int_map.get(i) {
+                return idx;
+            }
+            let idx = values.len();
+            int_map.insert(*i, idx);
+            values.push(BindingValue::Eval(EvalValue::from(*i)));
+            accs.push(
+                aggregates
+                    .iter()
+                    .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                    .collect(),
+            );
+            idx
+        }
+        PropertyValue::Float(f) => match canonical_float(*f) {
+            CanonicalNumber::Int(i) => {
+                if let Some(&idx) = int_map.get(&i) {
+                    return idx;
+                }
+                let idx = values.len();
+                int_map.insert(i, idx);
+                values.push(BindingValue::Eval(EvalValue::from(*f)));
+                accs.push(
+                    aggregates
+                        .iter()
+                        .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                        .collect(),
+                );
+                idx
+            }
+            CanonicalNumber::FloatBits(bits) => {
+                let dk = DistinctKey::Number(CanonicalNumber::FloatBits(bits));
+                if let Some(&idx) = other_map.get(&dk) {
+                    return idx;
+                }
+                let idx = values.len();
+                other_map.insert(dk, idx);
+                values.push(BindingValue::Eval(EvalValue::from(*f)));
+                accs.push(
+                    aggregates
+                        .iter()
+                        .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                        .collect(),
+                );
+                idx
+            }
+        },
+        PropertyValue::String(s) => {
+            if let Some(&idx) = str_map.get(s.as_str()) {
+                return idx;
+            }
+            let idx = values.len();
+            str_map.insert(s.clone(), idx);
+            values.push(BindingValue::Eval(EvalValue::from(s.clone())));
+            accs.push(
+                aggregates
+                    .iter()
+                    .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                    .collect(),
+            );
+            idx
+        }
+        other => {
+            let dk = DistinctKey::from_property(other);
+            if let Some(&idx) = other_map.get(&dk) {
+                return idx;
+            }
+            let idx = values.len();
+            other_map.insert(dk, idx);
+            values.push(BindingValue::Eval(EvalValue::Scalar(other.clone())));
+            accs.push(
+                aggregates
+                    .iter()
+                    .map(|(_, agg)| AggAccumulator::from_spec(agg))
+                    .collect(),
+            );
+            idx
+        }
+    }
+}
+
+// --- Execution Profiling (`PROFILE <query>`) ---
+
+#[derive(Debug, Clone)]
+struct ProfileNode {
+    label: String,
+    rows: usize,
+    elapsed_us: u64,
+    children: Vec<ProfileNode>,
+}
+
+impl ProfileNode {
+    fn new(label: String, rows: usize, elapsed_us: u64, children: Vec<ProfileNode>) -> Self {
+        Self {
+            label,
+            rows,
+            elapsed_us,
+            children,
+        }
+    }
+
+    fn zero_skeleton(plan: &PhysicalPlan) -> Self {
+        let label = plan.operator_summary();
+        let children = match plan {
+            PhysicalPlan::SingleRow
+            | PhysicalPlan::Argument
+            | PhysicalPlan::AllNodesScan { .. }
+            | PhysicalPlan::LabelScan { .. }
+            | PhysicalPlan::PropertyIndexSeek { .. }
+            | PhysicalPlan::CreateIndexOp { .. }
+            | PhysicalPlan::DropIndexOp { .. }
+            | PhysicalPlan::ShowOp(_) => Vec::new(),
+
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Expand { input, .. }
+            | PhysicalPlan::VarLengthExpand { input, .. }
+            | PhysicalPlan::ShortestPath { input, .. }
+            | PhysicalPlan::BindPath { input, .. }
+            | PhysicalPlan::WithProject { input, .. }
+            | PhysicalPlan::ResetScope { input, .. }
+            | PhysicalPlan::Unwind { input, .. }
+            | PhysicalPlan::CreateOp { input, .. }
+            | PhysicalPlan::SetOp { input, .. }
+            | PhysicalPlan::RemoveOp { input, .. }
+            | PhysicalPlan::DeleteOp { input, .. }
+            | PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Aggregate { input, .. }
+            | PhysicalPlan::Distinct { input }
+            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::SkipLimit { input, .. } => vec![Self::zero_skeleton(input)],
+
+            PhysicalPlan::CartesianProduct { left, right }
+            | PhysicalPlan::Union { left, right, .. } => {
+                vec![Self::zero_skeleton(left), Self::zero_skeleton(right)]
+            }
+            PhysicalPlan::OptionalMatch { input, inner, .. } => {
+                vec![Self::zero_skeleton(input), Self::zero_skeleton(inner)]
+            }
+            PhysicalPlan::MergeOp {
+                input, match_plan, ..
+            } => vec![Self::zero_skeleton(input), Self::zero_skeleton(match_plan)],
+            PhysicalPlan::ForeachOp { input, body, .. } => {
+                vec![Self::zero_skeleton(input), Self::zero_skeleton(body)]
+            }
+            PhysicalPlan::CallSubquery {
+                input, subquery, ..
+            } => vec![Self::zero_skeleton(input), Self::zero_skeleton(subquery)],
+        };
+        Self {
+            label,
+            rows: 0,
+            elapsed_us: 0,
+            children,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.rows = self.rows.saturating_add(other.rows);
+        self.elapsed_us = self.elapsed_us.saturating_add(other.elapsed_us);
+        for (a, b) in self.children.iter_mut().zip(other.children) {
+            a.merge(b);
+        }
+    }
+
+    fn format(&self) -> String {
+        let mut out = String::new();
+        self.write_formatted(&mut out, 0);
+        if out.ends_with('\n') {
+            out.pop();
         }
         out
+    }
+
+    fn write_formatted(&self, out: &mut String, depth: usize) {
+        let indent = "  ".repeat(depth);
+        out.push_str(&format!(
+            "{indent}{}  [rows={}, elapsed_us={}]\n",
+            self.label, self.rows, self.elapsed_us
+        ));
+        for child in &self.children {
+            child.write_formatted(out, depth + 1);
+        }
+    }
+}
+
+impl Executor {
+    fn eval_readonly_plan_profiled<S: GraphStore>(
+        &self,
+        store: &S,
+        plan: &PhysicalPlan,
+        arg: Option<&ExecRow>,
+        ctx: &mut ExecCtx<'_>,
+    ) -> Result<(Vec<ExecRow>, ProfileNode)> {
+        let label = plan.operator_summary();
+        match plan {
+            PhysicalPlan::SingleRow
+            | PhysicalPlan::Argument
+            | PhysicalPlan::AllNodesScan { .. }
+            | PhysicalPlan::LabelScan { .. }
+            | PhysicalPlan::PropertyIndexSeek { .. } => {
+                let start = Instant::now();
+                let rows = self.materialize_streamable(store, plan, arg, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, rows.len(), elapsed_us, Vec::new());
+                Ok((rows, prof))
+            }
+            PhysicalPlan::Filter {
+                input,
+                predicate,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_readonly_plan_profiled(store, input, arg, ctx)?;
+                let start = Instant::now();
+                let mut out = Vec::new();
+                if *early_limit != Some(0) {
+                    out.reserve(input_rows.len());
+                    for row in input_rows {
+                        if eval_expr(store, &row, predicate, ctx)?.as_bool() == Some(true) {
+                            out.push(row);
+                            if early_limit.is_some_and(|lim| out.len() >= lim) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+            PhysicalPlan::Expand {
+                input,
+                from_var,
+                to_var,
+                edge_var,
+                direction,
+                rel_types,
+                to_labels,
+                target_bound,
+                edge_properties,
+                post_filter,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_readonly_plan_profiled(store, input, arg, ctx)?;
+                let start = Instant::now();
+                let out = self.exec_expand(
+                    store,
+                    input_rows,
+                    from_var,
+                    to_var,
+                    edge_var.as_deref(),
+                    *direction,
+                    rel_types,
+                    to_labels,
+                    *target_bound,
+                    edge_properties,
+                    post_filter.as_ref(),
+                    *early_limit,
+                    ctx,
+                )?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+            PhysicalPlan::VarLengthExpand {
+                input,
+                from_var,
+                to_var,
+                edge_list_var,
+                direction,
+                rel_types,
+                min_hops,
+                max_hops,
+                to_labels,
+                target_bound,
+                edge_properties,
+                post_filter,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_readonly_plan_profiled(store, input, arg, ctx)?;
+                let start = Instant::now();
+                let out = self.exec_var_length_expand(
+                    store,
+                    input_rows,
+                    from_var,
+                    to_var,
+                    edge_list_var.as_deref(),
+                    *direction,
+                    rel_types,
+                    *min_hops,
+                    *max_hops,
+                    to_labels,
+                    *target_bound,
+                    edge_properties,
+                    post_filter.as_ref(),
+                    *early_limit,
+                    ctx,
+                )?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+            PhysicalPlan::ShortestPath {
+                input,
+                mode,
+                from_var,
+                to_var,
+                path_var,
+                edge_list_var,
+                direction,
+                rel_types,
+                min_hops,
+                max_hops,
+                edge_properties,
+                post_filter,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_readonly_plan_profiled(store, input, arg, ctx)?;
+                let start = Instant::now();
+                let out = self.exec_shortest_path(
+                    store,
+                    input_rows,
+                    *mode,
+                    from_var,
+                    to_var,
+                    path_var.as_deref(),
+                    edge_list_var.as_deref(),
+                    *direction,
+                    rel_types,
+                    *min_hops,
+                    *max_hops,
+                    edge_properties,
+                    post_filter.as_ref(),
+                    *early_limit,
+                    ctx,
+                )?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+            PhysicalPlan::BindPath {
+                input,
+                path_var,
+                start_var,
+                segments,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_readonly_plan_profiled(store, input, arg, ctx)?;
+                let start = Instant::now();
+                let out = self.exec_bind_path(store, input_rows, path_var, start_var, segments)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+            PhysicalPlan::Unwind {
+                input,
+                expr,
+                alias,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_readonly_plan_profiled(store, input, arg, ctx)?;
+                let start = Instant::now();
+                let out = exec_unwind(store, input_rows, expr, alias, *early_limit, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+            PhysicalPlan::CartesianProduct { left, right } => {
+                let (left_rows, left_prof) =
+                    self.eval_readonly_plan_profiled(store, left, arg, ctx)?;
+                let (right_rows, right_prof) = if left_rows.is_empty() {
+                    (Vec::new(), ProfileNode::zero_skeleton(right))
+                } else {
+                    self.eval_readonly_plan_profiled(store, right, arg, ctx)?
+                };
+                let start = Instant::now();
+                let out = if left_rows.is_empty() || right_rows.is_empty() {
+                    Vec::new()
+                } else {
+                    join_cartesian(left_rows, right_rows)
+                };
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof =
+                    ProfileNode::new(label, out.len(), elapsed_us, vec![left_prof, right_prof]);
+                Ok((out, prof))
+            }
+            _ => Err(GraphError::Execution(
+                "unsupported operator inside read-only subplan".to_owned(),
+            )),
+        }
+    }
+
+    fn eval_plan_profiled<S: GraphStore>(
+        &self,
+        store: &mut S,
+        plan: &PhysicalPlan,
+        arg: Option<&ExecRow>,
+        ctx: &mut ExecCtx<'_>,
+        stats: &mut ExecutionStats,
+    ) -> Result<(Vec<ExecRow>, ProfileNode)> {
+        let label = plan.operator_summary();
+        match plan {
+            PhysicalPlan::SingleRow
+            | PhysicalPlan::Argument
+            | PhysicalPlan::AllNodesScan { .. }
+            | PhysicalPlan::LabelScan { .. }
+            | PhysicalPlan::PropertyIndexSeek { .. } => {
+                let start = Instant::now();
+                let rows = self.materialize_streamable(store, plan, arg, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, rows.len(), elapsed_us, Vec::new());
+                Ok((rows, prof))
+            }
+
+            PhysicalPlan::Filter {
+                input,
+                predicate,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let mut out = Vec::new();
+                if *early_limit != Some(0) {
+                    out.reserve(input_rows.len());
+                    for row in input_rows {
+                        if eval_expr(store, &row, predicate, ctx)?.as_bool() == Some(true) {
+                            out.push(row);
+                            if early_limit.is_some_and(|lim| out.len() >= lim) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::Expand {
+                input,
+                from_var,
+                to_var,
+                edge_var,
+                direction,
+                rel_types,
+                to_labels,
+                target_bound,
+                edge_properties,
+                post_filter,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_expand(
+                    store,
+                    input_rows,
+                    from_var,
+                    to_var,
+                    edge_var.as_deref(),
+                    *direction,
+                    rel_types,
+                    to_labels,
+                    *target_bound,
+                    edge_properties,
+                    post_filter.as_ref(),
+                    *early_limit,
+                    ctx,
+                )?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::VarLengthExpand {
+                input,
+                from_var,
+                to_var,
+                edge_list_var,
+                direction,
+                rel_types,
+                min_hops,
+                max_hops,
+                to_labels,
+                target_bound,
+                edge_properties,
+                post_filter,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_var_length_expand(
+                    store,
+                    input_rows,
+                    from_var,
+                    to_var,
+                    edge_list_var.as_deref(),
+                    *direction,
+                    rel_types,
+                    *min_hops,
+                    *max_hops,
+                    to_labels,
+                    *target_bound,
+                    edge_properties,
+                    post_filter.as_ref(),
+                    *early_limit,
+                    ctx,
+                )?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::ShortestPath {
+                input,
+                mode,
+                from_var,
+                to_var,
+                path_var,
+                edge_list_var,
+                direction,
+                rel_types,
+                min_hops,
+                max_hops,
+                edge_properties,
+                post_filter,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_shortest_path(
+                    store,
+                    input_rows,
+                    *mode,
+                    from_var,
+                    to_var,
+                    path_var.as_deref(),
+                    edge_list_var.as_deref(),
+                    *direction,
+                    rel_types,
+                    *min_hops,
+                    *max_hops,
+                    edge_properties,
+                    post_filter.as_ref(),
+                    *early_limit,
+                    ctx,
+                )?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::BindPath {
+                input,
+                path_var,
+                start_var,
+                segments,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_bind_path(store, input_rows, path_var, start_var, segments)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::CartesianProduct { left, right } => {
+                let (left_rows, left_prof) =
+                    self.eval_plan_profiled(store, left, arg, ctx, stats)?;
+                let (right_rows, right_prof) = if left_rows.is_empty() {
+                    (Vec::new(), ProfileNode::zero_skeleton(right))
+                } else {
+                    self.eval_plan_profiled(store, right, arg, ctx, stats)?
+                };
+                let start = Instant::now();
+                let out = if left_rows.is_empty() || right_rows.is_empty() {
+                    Vec::new()
+                } else {
+                    join_cartesian(left_rows, right_rows)
+                };
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof =
+                    ProfileNode::new(label, out.len(), elapsed_us, vec![left_prof, right_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::OptionalMatch {
+                input,
+                inner,
+                new_vars,
+            } => {
+                let (outer_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let mut inner_prof = ProfileNode::zero_skeleton(inner);
+                let start = Instant::now();
+                let mut out = Vec::with_capacity(outer_rows.len());
+                for row in outer_rows {
+                    let (matched, p) =
+                        self.eval_readonly_plan_profiled(store, inner, Some(&row), ctx)?;
+                    inner_prof.merge(p);
+                    if matched.is_empty() {
+                        let mut padded = row;
+                        for v in new_vars {
+                            padded.set(v, BindingValue::Eval(EvalValue::null()));
+                        }
+                        out.push(padded);
+                    } else {
+                        out.extend(matched);
+                    }
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof =
+                    ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof, inner_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::WithProject {
+                input,
+                items,
+                keep_input_bindings,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out =
+                    self.exec_with_project(store, input_rows, items, *keep_input_bindings, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::ResetScope { input, keep_vars } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let mut out = Vec::with_capacity(input_rows.len());
+                for row in input_rows {
+                    let mut scoped = ExecRow::with_capacity(keep_vars.len());
+                    for v in keep_vars {
+                        if let Some(b) = row.get(v) {
+                            scoped.set(v, b.clone());
+                        }
+                    }
+                    out.push(scoped);
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::Unwind {
+                input,
+                expr,
+                alias,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = exec_unwind(store, input_rows, expr, alias, *early_limit, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::MergeOp {
+                input,
+                pattern,
+                match_plan,
+                on_create,
+                on_match,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let mut mp_prof = ProfileNode::zero_skeleton(match_plan);
+                let start = Instant::now();
+                let mut out = Vec::with_capacity(input_rows.len());
+                for mut row in input_rows {
+                    let (matched, p) =
+                        self.eval_readonly_plan_profiled(store, match_plan, Some(&row), ctx)?;
+                    mp_prof.merge(p);
+                    if !matched.is_empty() {
+                        let updated = if on_match.is_empty() {
+                            matched
+                        } else {
+                            self.exec_set(store, matched, on_match, ctx, stats)?
+                        };
+                        out.extend(updated);
+                    } else {
+                        create_pattern_in_store(store, &mut row, pattern, true, ctx, stats)?;
+                        let mut created_rows = vec![row];
+                        if !on_create.is_empty() {
+                            created_rows =
+                                self.exec_set(store, created_rows, on_create, ctx, stats)?;
+                        }
+                        out.extend(created_rows);
+                    }
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof, mp_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::CreateOp { input, patterns } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_create(store, input_rows, patterns, ctx, stats)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::SetOp { input, items } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_set(store, input_rows, items, ctx, stats)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::RemoveOp { input, items } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_remove(store, input_rows, items, stats)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::DeleteOp {
+                input,
+                detach,
+                exprs,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_delete(store, input_rows, *detach, exprs, ctx, stats)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::CreateIndexOp {
+                label: idx_label,
+                property,
+                if_not_exists,
+            } => {
+                let start = Instant::now();
+                if store.has_property_index(idx_label, property) {
+                    if !if_not_exists {
+                        return Err(GraphError::Execution(format!(
+                            "property index already exists on (:{idx_label} {{{property}}})"
+                        )));
+                    }
+                } else {
+                    store.create_property_index(idx_label, property)?;
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, 0, elapsed_us, Vec::new());
+                Ok((Vec::new(), prof))
+            }
+
+            PhysicalPlan::DropIndexOp {
+                label: idx_label,
+                property,
+                if_exists,
+            } => {
+                let start = Instant::now();
+                let existed = store.drop_property_index(idx_label, property)?;
+                if !existed && !if_exists {
+                    return Err(GraphError::Execution(format!(
+                        "property index does not exist on (:{idx_label} {{{property}}})"
+                    )));
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, 0, elapsed_us, Vec::new());
+                Ok((Vec::new(), prof))
+            }
+
+            PhysicalPlan::ForeachOp {
+                input,
+                variable,
+                list,
+                body,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let mut body_prof = ProfileNode::zero_skeleton(body);
+                let start = Instant::now();
+                for row in &input_rows {
+                    let val = eval_expr(store, row, list, ctx)?;
+                    if val.is_null() {
+                        continue;
+                    }
+                    let Some(items) = val.to_list_items() else {
+                        return Err(GraphError::TypeError(format!(
+                            "FOREACH expects a List, got {}",
+                            val.type_name()
+                        )));
+                    };
+                    for elem in items {
+                        let mut scoped = row.clone_bindings_only();
+                        scoped.set(variable, BindingValue::from_eval(elem));
+                        let (_, p) =
+                            self.eval_plan_profiled(store, body, Some(&scoped), ctx, stats)?;
+                        body_prof.merge(p);
+                    }
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof =
+                    ProfileNode::new(label, input_rows.len(), elapsed_us, vec![in_prof, body_prof]);
+                Ok((input_rows, prof))
+            }
+
+            PhysicalPlan::CallSubquery {
+                input,
+                subquery,
+                output_columns,
+                correlated,
+            } => {
+                let (outer_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let mut sub_prof = ProfileNode::zero_skeleton(subquery);
+                let start = Instant::now();
+                let mut out = Vec::new();
+                if !outer_rows.is_empty() {
+                    if !*correlated && !plan_has_mutations(subquery) {
+                        let (sub_rows, p) =
+                            self.eval_plan_profiled(store, subquery, None, ctx, stats)?;
+                        sub_prof.merge(p);
+                        if output_columns.is_empty() {
+                            out = outer_rows;
+                        } else {
+                            out.reserve(outer_rows.len().saturating_mul(sub_rows.len()));
+                            for outer_row in &outer_rows {
+                                for sub_row in &sub_rows {
+                                    let mut merged = outer_row.clone();
+                                    for (col, val) in output_columns.iter().zip(&sub_row.projected)
+                                    {
+                                        merged.set(col, BindingValue::from_eval(val.clone()));
+                                    }
+                                    out.push(merged);
+                                }
+                            }
+                        }
+                    } else {
+                        out.reserve(outer_rows.len());
+                        for outer_row in outer_rows {
+                            let sub_arg = if *correlated { Some(&outer_row) } else { None };
+                            let (sub_rows, p) =
+                                self.eval_plan_profiled(store, subquery, sub_arg, ctx, stats)?;
+                            sub_prof.merge(p);
+                            if output_columns.is_empty() {
+                                out.push(outer_row);
+                            } else {
+                                for sub_row in sub_rows {
+                                    let mut merged = outer_row.clone();
+                                    for (col, val) in output_columns.iter().zip(sub_row.projected) {
+                                        merged.set(col, BindingValue::from_eval(val));
+                                    }
+                                    out.push(merged);
+                                }
+                            }
+                        }
+                    }
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof, sub_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::ShowOp(kind) => {
+                let start = Instant::now();
+                let rows = exec_show(store, *kind);
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, rows.len(), elapsed_us, Vec::new());
+                Ok((rows, prof))
+            }
+
+            PhysicalPlan::Aggregate {
+                input,
+                group_by,
+                aggregates,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_aggregate(store, input_rows, group_by, aggregates, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::Project { input, items } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_project(store, input_rows, items, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::Distinct { input } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let mut seen: HashSet<Vec<DistinctKey>> = HashSet::with_capacity(input_rows.len());
+                let mut out = Vec::with_capacity(input_rows.len());
+                for row in input_rows {
+                    let key: Vec<DistinctKey> =
+                        row.projected.iter().map(DistinctKey::from_eval).collect();
+                    if seen.insert(key) {
+                        out.push(row);
+                    }
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::Sort { input, items } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = self.exec_sort(store, input_rows, items, ctx)?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::SkipLimit { input, skip, limit } => {
+                let skip_n = match skip {
+                    Some(expr) => Some(eval_non_negative_usize(store, expr, "SKIP", ctx)?),
+                    None => None,
+                };
+                let limit_n = match limit {
+                    Some(expr) => Some(eval_non_negative_usize(store, expr, "LIMIT", ctx)?),
+                    None => None,
+                };
+                let (mut rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                if let Some(s) = skip_n {
+                    if s >= rows.len() {
+                        rows.clear();
+                    } else if s > 0 {
+                        rows.drain(..s);
+                    }
+                }
+                if let Some(l) = limit_n {
+                    rows.truncate(l);
+                }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, rows.len(), elapsed_us, vec![in_prof]);
+                Ok((rows, prof))
+            }
+
+            PhysicalPlan::Union { left, right, all } => {
+                let left_cols = physical_output_columns(left);
+                let right_cols = physical_output_columns(right);
+                if left_cols != right_cols {
+                    return Err(GraphError::Execution(format!(
+                        "all sub queries in a UNION must have the same return columns (left={left_cols:?}, right={right_cols:?})"
+                    )));
+                }
+                let (mut left_rows, left_prof) =
+                    self.eval_plan_profiled(store, left, arg, ctx, stats)?;
+                let (right_rows, right_prof) =
+                    self.eval_plan_profiled(store, right, arg, ctx, stats)?;
+                let start = Instant::now();
+                left_rows.extend(right_rows);
+                let out = if *all {
+                    left_rows
+                } else {
+                    let mut seen: HashSet<Vec<DistinctKey>> =
+                        HashSet::with_capacity(left_rows.len());
+                    let mut deduped = Vec::with_capacity(left_rows.len());
+                    for row in left_rows {
+                        let key: Vec<DistinctKey> =
+                            row.projected.iter().map(DistinctKey::from_eval).collect();
+                        if seen.insert(key) {
+                            deduped.push(row);
+                        }
+                    }
+                    deduped
+                };
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof =
+                    ProfileNode::new(label, out.len(), elapsed_us, vec![left_prof, right_prof]);
+                Ok((out, prof))
+            }
+        }
     }
 }

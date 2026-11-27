@@ -10,11 +10,23 @@ pub use graph_core;
 pub use graph_cypher;
 pub use graph_engine;
 pub use graph_storage;
-pub use session::{format_execution_summary, CommandOutcome, QueryExecution, ReplSession};
+pub use session::{
+    format_execution_summary, CommandOutcome, ExecMode, QueryExecution, ReplSession,
+};
 pub use splitter::{analyze_buffer, split_statements, BufferState};
 
 use graph_core::Result;
 use std::io::{self, BufRead, IsTerminal, Write};
+
+fn exec_mode_for(args: &CliArgs) -> ExecMode {
+    if args.explain {
+        ExecMode::Explain
+    } else if args.profile {
+        ExecMode::Profile
+    } else {
+        ExecMode::Execute
+    }
+}
 
 /// Executes `graph-cli` using standard I/O streams (`stdin`, `stdout`, `stderr`).
 pub fn run_cli(args: CliArgs) -> Result<()> {
@@ -23,8 +35,9 @@ pub fn run_cli(args: CliArgs) -> Result<()> {
     let mut stderr = io::stderr().lock();
 
     if let Some(script) = args.exec.as_deref() {
-        let outcome = session.exec_script(script, args.explain, &mut stdout);
-        if outcome.is_err() && !args.explain {
+        let mode = exec_mode_for(&args);
+        let outcome = session.exec_script_with_mode(script, mode, &mut stdout);
+        if outcome.is_err() && mode != ExecMode::Explain {
             let _ = session.flush();
         }
         return outcome;
@@ -52,8 +65,9 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
     let mut session = ReplSession::open(args.storage_config())?;
 
     if let Some(script) = args.exec.as_deref() {
-        let outcome = session.exec_script(script, args.explain, out);
-        if outcome.is_err() && !args.explain {
+        let mode = exec_mode_for(&args);
+        let outcome = session.exec_script_with_mode(script, mode, out);
+        if outcome.is_err() && mode != ExecMode::Explain {
             let _ = session.flush();
         }
         return outcome;

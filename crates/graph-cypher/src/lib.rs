@@ -5,9 +5,9 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{
-    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, NodePattern, OrderByItem, Pattern,
-    Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem, SortDirection, UnaryOp,
-    UnionBranch, WithClause,
+    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, MapProjectionItem, NodePattern,
+    OrderByItem, Pattern, Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem,
+    ShortestPathMode, ShowKind, SortDirection, UnaryOp, UnionBranch, WithClause,
 };
 pub use graph_core;
 pub use lexer::{tokenize, Lexer, Span, Token, TokenKind};

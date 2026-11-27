@@ -4,15 +4,15 @@
 use crate::executor::{ExecutionConfig, Executor};
 use crate::plan::{
     LengthSpec, LogicalPlan, NodeSpec, PatternSpec, PhysicalPlan, PlanBinaryOp, PlanExpr,
-    PlanListPredicateKind, PlanUnaryOp, Planner, RelSpec, RemoveSpec, ReturnSpec, SetSpec,
-    SortSpec,
+    PlanListPredicateKind, PlanMapProjectionItem, PlanReduceExpr, PlanUnaryOp, Planner, RelSpec,
+    RemoveSpec, ReturnSpec, SetSpec, ShortestPathMode, SortSpec,
 };
-use crate::result::{EvalValue, ExecutionStats, QueryResult};
+use crate::result::{EvalValue, ExecutionStats, QueryParams, QueryResult};
 use graph_core::{GraphError, GraphStore, Result};
 use graph_cypher::ast::{
-    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, NodePattern, OrderByItem, Pattern,
-    Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem, SortDirection, UnaryOp,
-    WithClause,
+    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, MapProjectionItem, NodePattern,
+    OrderByItem, Pattern, Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem,
+    SortDirection, UnaryOp, WithClause,
 };
 use graph_cypher::parse_query;
 
@@ -58,10 +58,22 @@ impl QueryEngine {
     /// Parses and compiles a Cypher query into an optimized `PhysicalPlan` using live store
     /// cardinality metadata and secondary index information.
     ///
-    /// Works identically whether or not the query string begins with an `EXPLAIN` prefix.
+    /// Works identically whether or not the query string begins with an `EXPLAIN` or `PROFILE` prefix.
     pub fn explain<S: GraphStore>(&self, store: &S, cypher: &str) -> Result<PhysicalPlan> {
         let logical = self.parse_to_logical(cypher)?;
         self.planner.plan(store, &logical)
+    }
+
+    /// Parses and compiles a parameterized Cypher query into an optimized `PhysicalPlan`,
+    /// folding known `$param` values into `PropertyIndexSeek` and `LIMIT` pushdown where applicable.
+    pub fn explain_with_params<S: GraphStore>(
+        &self,
+        store: &S,
+        cypher: &str,
+        params: &QueryParams,
+    ) -> Result<PhysicalPlan> {
+        let logical = self.parse_to_logical(cypher)?;
+        self.planner.plan_with_params(store, &logical, params)
     }
 
     /// Executes an already-compiled `PhysicalPlan` against `store`.
@@ -73,24 +85,72 @@ impl QueryEngine {
         self.executor.execute(store, plan)
     }
 
+    /// Executes an already-compiled `PhysicalPlan` against `store` with query parameters.
+    pub fn execute_plan_with_params<S: GraphStore>(
+        &self,
+        store: &mut S,
+        plan: &PhysicalPlan,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        self.executor.execute_with_params(store, plan, params)
+    }
+
     /// Parses, plans, and executes a Cypher query against `store`.
     ///
     /// When the query is prefixed with `EXPLAIN`, mutations are NOT executed; instead a single
     /// `"plan"` column containing [`PhysicalPlan::explain`] is returned.
+    /// When prefixed with `PROFILE`, the query is executed normally and [`QueryResult::profile`]
+    /// is populated with per-operator actual row counts and timings.
     pub fn execute<S: GraphStore>(&self, store: &mut S, cypher: &str) -> Result<QueryResult> {
+        let empty = QueryParams::new();
+        self.execute_with_params(store, cypher, &empty)
+    }
+
+    /// Parses, plans, and executes a parameterized Cypher query against `store`.
+    pub fn execute_with_params<S: GraphStore>(
+        &self,
+        store: &mut S,
+        cypher: &str,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
         let ast = parse_query(cypher)?;
         let logical = query_to_logical(&ast)?;
-        let plan = self.planner.plan(store, &logical)?;
+        let plan = self.planner.plan_with_params(store, &logical, params)?;
 
         if ast.explain {
             return Ok(QueryResult {
                 columns: vec!["plan".to_owned()],
                 rows: vec![vec![EvalValue::from(plan.explain())]],
                 stats: ExecutionStats::default(),
+                profile: None,
             });
         }
 
-        self.executor.execute(store, &plan)
+        if ast.profile {
+            return self.executor.profile_with_params(store, &plan, params);
+        }
+
+        self.executor.execute_with_params(store, &plan, params)
+    }
+
+    /// Parses, plans, and executes a Cypher query with per-operator profiling enabled,
+    /// regardless of whether the query string begins with `PROFILE`.
+    pub fn profile<S: GraphStore>(&self, store: &mut S, cypher: &str) -> Result<QueryResult> {
+        let empty = QueryParams::new();
+        self.profile_with_params(store, cypher, &empty)
+    }
+
+    /// Parses, plans, and executes a parameterized Cypher query with per-operator profiling enabled.
+    pub fn profile_with_params<S: GraphStore>(
+        &self,
+        store: &mut S,
+        cypher: &str,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        let ast = parse_query(cypher)?;
+        let logical = query_to_logical(&ast)?;
+        let plan = self.planner.plan_with_params(store, &logical, params)?;
+        self.executor.profile_with_params(store, &plan, params)
     }
 }
 
@@ -113,14 +173,39 @@ pub fn query_to_logical(query: &Query) -> Result<LogicalPlan> {
 }
 
 fn single_query_to_logical(clauses: &[Clause]) -> Result<LogicalPlan> {
+    clauses_to_logical_over(LogicalPlan::SingleRow, clauses, false)
+}
+
+fn clauses_to_logical_over(
+    base: LogicalPlan,
+    clauses: &[Clause],
+    foreach_only_mutations: bool,
+) -> Result<LogicalPlan> {
     if clauses.is_empty() {
         return Err(GraphError::Planning("query contains no clauses".to_owned()));
     }
 
-    let mut plan = LogicalPlan::SingleRow;
+    let mut plan = base;
     let total = clauses.len();
 
     for (idx, clause) in clauses.iter().enumerate() {
+        if foreach_only_mutations
+            && !matches!(
+                clause,
+                Clause::Create(_)
+                    | Clause::Merge { .. }
+                    | Clause::Set(_)
+                    | Clause::Remove(_)
+                    | Clause::Delete { .. }
+                    | Clause::Foreach { .. }
+            )
+        {
+            return Err(GraphError::Planning(
+                "FOREACH body may only contain updating clauses (CREATE, MERGE, SET, REMOVE, DELETE, FOREACH)"
+                    .to_owned(),
+            ));
+        }
+
         match clause {
             Clause::CreateIndex {
                 label,
@@ -153,6 +238,14 @@ fn single_query_to_logical(clauses: &[Clause]) -> Result<LogicalPlan> {
                     property: property.clone(),
                     if_exists: *if_exists,
                 });
+            }
+            Clause::Show(kind) => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "SHOW cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::Show(*kind));
             }
             Clause::Match {
                 optional,
@@ -203,10 +296,11 @@ fn single_query_to_logical(clauses: &[Clause]) -> Result<LogicalPlan> {
                 on_match,
             } => {
                 let converted_pattern = convert_pattern(pattern)?;
-                if converted_pattern.shortest_path {
-                    return Err(GraphError::Planning(
-                        "shortestPath() is not allowed in MERGE clauses".to_owned(),
-                    ));
+                if let Some(mode) = converted_pattern.shortest_path {
+                    return Err(GraphError::Planning(format!(
+                        "{} is not allowed in MERGE clauses",
+                        shortest_path_fn_label(mode)
+                    )));
                 }
                 let converted_on_create = on_create
                     .iter()
@@ -228,10 +322,13 @@ fn single_query_to_logical(clauses: &[Clause]) -> Result<LogicalPlan> {
                     .iter()
                     .map(convert_pattern)
                     .collect::<Result<Vec<_>>>()?;
-                if converted_patterns.iter().any(|p| p.shortest_path) {
-                    return Err(GraphError::Planning(
-                        "shortestPath() is not allowed in CREATE clauses".to_owned(),
-                    ));
+                for pat in &converted_patterns {
+                    if let Some(mode) = pat.shortest_path {
+                        return Err(GraphError::Planning(format!(
+                            "{} is not allowed in CREATE clauses",
+                            shortest_path_fn_label(mode)
+                        )));
+                    }
                 }
                 plan = LogicalPlan::Create {
                     input: Box::new(plan),
@@ -268,6 +365,28 @@ fn single_query_to_logical(clauses: &[Clause]) -> Result<LogicalPlan> {
                     exprs: converted,
                 };
             }
+            Clause::Foreach {
+                variable,
+                list,
+                mutations,
+            } => {
+                let list_expr = convert_expr(list)?;
+                reject_agg_and_wildcard(&list_expr, "FOREACH clauses")?;
+                let body = clauses_to_logical_over(LogicalPlan::Argument, mutations, true)?;
+                plan = LogicalPlan::Foreach {
+                    input: Box::new(plan),
+                    variable: variable.clone(),
+                    list: list_expr,
+                    body: Box::new(body),
+                };
+            }
+            Clause::CallSubquery(subquery) => {
+                let sub_plan = query_to_logical(subquery)?;
+                plan = LogicalPlan::CallSubquery {
+                    input: Box::new(plan),
+                    subquery: Box::new(sub_plan),
+                };
+            }
             Clause::Return(ret) => {
                 if idx + 1 != total {
                     return Err(GraphError::Planning(
@@ -280,6 +399,13 @@ fn single_query_to_logical(clauses: &[Clause]) -> Result<LogicalPlan> {
     }
 
     Ok(plan)
+}
+
+const fn shortest_path_fn_label(mode: ShortestPathMode) -> &'static str {
+    match mode {
+        ShortestPathMode::Single => "shortestPath()",
+        ShortestPathMode::All => "allShortestPaths()",
+    }
 }
 
 fn reject_agg_and_wildcard(expr: &PlanExpr, context: &str) -> Result<()> {
@@ -533,6 +659,7 @@ fn convert_order_by_item(item: &OrderByItem) -> Result<SortSpec> {
 fn convert_expr(expr: &Expr) -> Result<PlanExpr> {
     match expr {
         Expr::Literal(v) => Ok(PlanExpr::Literal(v.clone())),
+        Expr::Parameter(name) => Ok(PlanExpr::Parameter(name.clone())),
         Expr::Variable(name) => Ok(PlanExpr::Variable(name.clone())),
         Expr::Wildcard => Ok(PlanExpr::Wildcard),
         Expr::Property { expr: inner, key } => Ok(PlanExpr::Property {
@@ -582,6 +709,7 @@ fn convert_expr(expr: &Expr) -> Result<PlanExpr> {
                 BinaryOp::Mul => PlanBinaryOp::Mul,
                 BinaryOp::Div => PlanBinaryOp::Div,
                 BinaryOp::Mod => PlanBinaryOp::Mod,
+                BinaryOp::Pow => PlanBinaryOp::Pow,
             },
             right: Box::new(convert_expr(right)?),
         }),
@@ -674,6 +802,42 @@ fn convert_expr(expr: &Expr) -> Result<PlanExpr> {
             list: Box::new(convert_expr(list)?),
             predicate: Box::new(convert_expr(predicate)?),
         }),
+        Expr::Reduce {
+            accumulator,
+            init,
+            variable,
+            list,
+            expr: step,
+        } => Ok(PlanExpr::Reduce(Box::new(PlanReduceExpr {
+            accumulator: accumulator.clone(),
+            init: convert_expr(init)?,
+            variable: variable.clone(),
+            list: convert_expr(list)?,
+            expr: convert_expr(step)?,
+        }))),
+        Expr::MapProjection { expr: base, items } => {
+            let mut converted = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    MapProjectionItem::Property(key) => {
+                        converted.push(PlanMapProjectionItem::Property(key.clone()));
+                    }
+                    MapProjectionItem::Entry { key, value } => {
+                        converted.push(PlanMapProjectionItem::Entry {
+                            key: key.clone(),
+                            value: convert_expr(value)?,
+                        });
+                    }
+                    MapProjectionItem::AllProperties => {
+                        converted.push(PlanMapProjectionItem::AllProperties);
+                    }
+                }
+            }
+            Ok(PlanExpr::MapProjection {
+                expr: Box::new(convert_expr(base)?),
+                items: converted,
+            })
+        }
         Expr::ExistsPattern(pat) => Ok(PlanExpr::ExistsPattern(Box::new(convert_pattern(pat)?))),
         Expr::ExistsExpr(inner) => Ok(PlanExpr::ExistsExpr(Box::new(convert_expr(inner)?))),
         Expr::FunctionCall {

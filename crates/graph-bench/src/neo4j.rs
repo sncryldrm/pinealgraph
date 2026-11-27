@@ -2,6 +2,7 @@
 //! `UNWIND` batch inserts, traversal/filter queries, and graceful fallback when
 //! Docker or Neo4j is unreachable.
 
+use crate::scenarios::{ALL_SHORTEST_PATHS_QUERY, REDUCE_MAP_PROJECTION_QUERY};
 use crate::stats::{LatencyCollector, MetricSummary};
 use crate::workload::{SyntheticGraph, WorkloadConfig};
 use serde::{Deserialize, Serialize};
@@ -461,7 +462,37 @@ impl Neo4jClient {
         }
         out.insert("query_shortest_path".to_owned(), sp_col.finish());
 
-        // 4b-5. MERGE Upsert (ON CREATE + ON MATCH), warming with throwaway UIDs and cleaning up synthetic UIDs
+        // 4b-5. Phase 5: allShortestPaths BFS 1..4 (parameterized; run before mutating MERGE)
+        let asp_pairs = small_graph.all_shortest_path_pairs(config.query_samples);
+        if let Some(&(src, dst)) = asp_pairs.first() {
+            for _ in 0..query_warm {
+                self.execute(ALL_SHORTEST_PATHS_QUERY, json!({ "src": src, "dst": dst }))?;
+            }
+        }
+        let mut asp_col = LatencyCollector::with_capacity(asp_pairs.len());
+        for &(src, dst) in &asp_pairs {
+            let start = Instant::now();
+            self.execute(ALL_SHORTEST_PATHS_QUERY, json!({ "src": src, "dst": dst }))?;
+            asp_col.record_duration(start.elapsed(), 1);
+        }
+        out.insert("query_all_shortest_paths".to_owned(), asp_col.finish());
+
+        // 4b-6. Phase 5: REDUCE + Map Projection (parameterized; run before mutating MERGE)
+        if let Some(&anchor) = small_graph.anchor_uids.first() {
+            for _ in 0..query_warm {
+                self.execute(REDUCE_MAP_PROJECTION_QUERY, json!({ "uid": anchor }))?;
+            }
+        }
+        let mut rmp_col = LatencyCollector::with_capacity(config.query_samples);
+        for i in 0..config.query_samples {
+            let uid = small_graph.anchor_uids[i % small_graph.anchor_uids.len()];
+            let start = Instant::now();
+            self.execute(REDUCE_MAP_PROJECTION_QUERY, json!({ "uid": uid }))?;
+            rmp_col.record_duration(start.elapsed(), 1);
+        }
+        out.insert("query_reduce_map_projection".to_owned(), rmp_col.finish());
+
+        // 4b-7. MERGE Upsert (ON CREATE + ON MATCH), warming with throwaway UIDs and cleaning up synthetic UIDs
         let merge_stmt = "MERGE (p:Person {uid: $uid}) ON CREATE SET p.age = 30, p.city = 'Ankara', p.score = 80.0 ON MATCH SET p.score = 85.0 RETURN p.uid";
         let warmup_base = (small_graph.nodes.len() as i64) + 900_000;
         let mut warmup_created: Vec<i64> = Vec::new();

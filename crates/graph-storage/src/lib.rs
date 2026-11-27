@@ -8,6 +8,6 @@ pub mod store;
 pub mod wal;
 
 pub use config::{StorageConfig, SyncMode};
-pub use graph_core;
+pub use graph_core::{self, CompactionStats};
 pub use store::InMemoryGraphStore;
 pub use wal::{WalRecord, WAL_FRAME_HEADER_LEN, WAL_HEADER_LEN, WAL_MAGIC, WAL_VERSION};

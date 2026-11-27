@@ -4,11 +4,13 @@ use graph_core::{Direction, PropertyValue};
 use serde::{Deserialize, Serialize};
 
 /// A parsed Cypher query consisting of one or more sequential clauses,
-/// optionally prefixed with `EXPLAIN` and/or chained with `UNION [ALL]`.
+/// optionally prefixed with `EXPLAIN` or `PROFILE` and/or chained with `UNION [ALL]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Query {
     /// Whether the query was prefixed with `EXPLAIN`.
     pub explain: bool,
+    /// Whether the query was prefixed with `PROFILE`.
+    pub profile: bool,
     /// Ordered list of clauses making up the query (or first `UNION` branch).
     pub clauses: Vec<Clause>,
     /// Optional chained `UNION` or `UNION ALL` branch.
@@ -87,16 +89,49 @@ pub enum Clause {
         /// Whether `IF EXISTS` was supplied.
         if_exists: bool,
     },
+    /// `FOREACH (<variable> IN <list> | <updating_clauses...>)`
+    Foreach {
+        /// Loop variable bound to each element of `list`.
+        variable: String,
+        /// List expression to iterate over.
+        list: Expr,
+        /// One or more updating clauses (`CREATE`, `MERGE`, `SET`, `REMOVE`, `[DETACH] DELETE`, or nested `FOREACH`).
+        mutations: Vec<Clause>,
+    },
+    /// `CALL { <subquery> }`
+    CallSubquery(Box<Query>),
+    /// `SHOW INDEXES`, `SHOW LABELS`, or `SHOW RELATIONSHIP TYPES`
+    Show(ShowKind),
 }
 
-/// A graph path pattern with an optional path variable, optional `shortestPath(...)` modifier,
-/// a starting node, and zero or more hops.
+/// Introspection target for a `SHOW` metadata clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShowKind {
+    /// `SHOW INDEXES`
+    Indexes,
+    /// `SHOW LABELS`
+    Labels,
+    /// `SHOW RELATIONSHIP TYPES`
+    RelationshipTypes,
+}
+
+/// Shortest-path search mode wrapping a graph [`Pattern`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShortestPathMode {
+    /// `shortestPath(...)`: returns a single shortest path between endpoints.
+    Single,
+    /// `allShortestPaths(...)`: returns all shortest paths of minimal length between endpoints.
+    All,
+}
+
+/// A graph path pattern with an optional path variable, optional `shortestPath(...)` /
+/// `allShortestPaths(...)` modifier, a starting node, and zero or more hops.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pattern {
     /// Optional path variable binding (e.g. `p` in `p = (a)-[:KNOWS*1..3]->(b)`).
     pub path_var: Option<String>,
-    /// `true` when wrapped in `shortestPath(...)`.
-    pub shortest_path: bool,
+    /// Optional shortest-path wrapper (`shortestPath(...)` or `allShortestPaths(...)`).
+    pub shortest_path: Option<ShortestPathMode>,
     /// Starting node pattern.
     pub start: NodePattern,
     /// Sequence of `(relationship, next_node)` hops extending from `start`.
@@ -301,6 +336,24 @@ pub enum BinaryOp {
     Div,
     /// Modulo `%`.
     Mod,
+    /// Exponentiation `^`.
+    Pow,
+}
+
+/// A single entry inside a map projection (`expr { .prop, key: val, .* }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MapProjectionItem {
+    /// Property shorthand (`.prop`), projecting `expr.prop` under key `"prop"`.
+    Property(String),
+    /// Explicit computed key-value entry (`key: expr`).
+    Entry {
+        /// Output map key name.
+        key: String,
+        /// Value expression for this key.
+        value: Expr,
+    },
+    /// Wildcard (`.*`), including all properties from the base entity or map.
+    AllProperties,
 }
 
 /// Quantifier kind for a Cypher list predicate expression (`ALL`, `ANY`, `NONE`, `SINGLE`).
@@ -321,6 +374,8 @@ pub enum ListPredicateKind {
 pub enum Expr {
     /// Constant scalar literal (`null`, bool, int, float, string).
     Literal(PropertyValue),
+    /// Query parameter reference (`$name`, `$min_age`, `` $`quoted param` ``).
+    Parameter(String),
     /// Bound variable reference.
     Variable(String),
     /// Projection wildcard `*` (valid inside `RETURN *` and `WITH *`).
@@ -412,6 +467,26 @@ pub enum Expr {
         list: Box<Expr>,
         /// Boolean predicate evaluated per element.
         predicate: Box<Expr>,
+    },
+    /// List reduction (`REDUCE(acc = init, x IN list | expr)`).
+    Reduce {
+        /// Accumulator variable name.
+        accumulator: String,
+        /// Initial value expression for the accumulator.
+        init: Box<Expr>,
+        /// Loop variable bound to each element of `list`.
+        variable: String,
+        /// Source list expression.
+        list: Box<Expr>,
+        /// Step expression evaluated per element to produce the next accumulator value.
+        expr: Box<Expr>,
+    },
+    /// Map projection (`expr { .prop, key: val, .* }`).
+    MapProjection {
+        /// Base entity or map expression being projected.
+        expr: Box<Expr>,
+        /// Projection items evaluated against `expr`.
+        items: Vec<MapProjectionItem>,
     },
     /// Pattern existence predicate (`EXISTS((a)-[:KNOWS]->(b))`).
     ExistsPattern(Box<Pattern>),

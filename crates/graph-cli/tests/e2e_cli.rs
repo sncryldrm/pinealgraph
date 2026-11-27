@@ -546,6 +546,7 @@ fn in_process_run_cli_with_io_and_multiline_without_semicolon() {
         fsync: FsyncArg::On,
         exec: None,
         explain: false,
+        profile: false,
     };
 
     // Multi-line MATCH/WHERE/RETURN without trailing semicolon, terminated by `:stats`
@@ -597,5 +598,311 @@ fn session_handle_line_tracks_continuation_and_quit_outcome() {
     assert_eq!(
         session.handle_line(":quit", &mut out, &mut err),
         CommandOutcome::Exit
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Phase 5: Persisted Secondary Indexes Across Restart + SHOW INDEXES
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persisted_index_across_restart_and_show_indexes() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("persisted_indexes.wal");
+    let wal = path_str(&wal_path);
+
+    // Process 1: Create nodes + CREATE INDEX FOR (p:Person) ON (p.uid) via `--db --exec`
+    let setup = "\
+        CREATE (a:Person {uid: 1, name: 'Alice'}), \
+               (b:Person {uid: 2, name: 'Bob'}), \
+               (c:Person {uid: 3, name: 'Carol'}); \
+        CREATE INDEX FOR (p:Person) ON (p.uid)\
+    ";
+    let out1 = run_bin(&["--db", wal, "--fsync", "on", "--exec", setup]);
+    assert!(
+        out1.status.success(),
+        "setup failed: {}",
+        stderr_str(&out1)
+    );
+
+    // Process 2 (fresh OS process): SHOW INDEXES must list :Person(uid)
+    let show_out = run_bin(&["--db", wal, "--exec", "SHOW INDEXES"]);
+    assert!(
+        show_out.status.success(),
+        "SHOW INDEXES failed: {}",
+        stderr_str(&show_out)
+    );
+    let show_stdout = stdout_str(&show_out);
+    assert!(
+        show_stdout.contains("\"Person\"") && show_stdout.contains("\"uid\""),
+        "expected persisted index in SHOW INDEXES, stdout:\n{show_stdout}"
+    );
+
+    // Process 3 (fresh OS process): --explain immediately picks PropertyIndexSeek after restart
+    let explain_out = run_bin(&[
+        "--db",
+        wal,
+        "--explain",
+        "--exec",
+        "MATCH (p:Person {uid: 1}) RETURN p",
+    ]);
+    assert!(
+        explain_out.status.success(),
+        "--explain after restart failed: {}",
+        stderr_str(&explain_out)
+    );
+    let explain_stdout = stdout_str(&explain_out);
+    assert!(
+        explain_stdout.contains("PropertyIndexSeek"),
+        "expected PropertyIndexSeek immediately after restart, stdout:\n{explain_stdout}"
+    );
+
+    // Process 4 (fresh OS process): query using the recovered index returns exact matching row
+    let query_out = run_bin(&[
+        "--db",
+        wal,
+        "--exec",
+        "MATCH (p:Person {uid: 1}) RETURN p.name AS name",
+    ]);
+    assert!(
+        query_out.status.success(),
+        "indexed lookup after restart failed: {}",
+        stderr_str(&query_out)
+    );
+    let query_stdout = stdout_str(&query_out);
+    assert!(query_stdout.contains("\"Alice\""), "stdout:\n{query_stdout}");
+    assert!(query_stdout.contains("(1 row)"), "stdout:\n{query_stdout}");
+
+    // Process 5: `:index Person name` in REPL also persists via WAL tag 16 across restart
+    let repl_idx_out = run_bin_piped(&["--db", wal, "--fsync", "on"], ":index Person name\n:quit\n");
+    assert!(
+        repl_idx_out.status.success(),
+        "REPL :index failed: {}",
+        stderr_str(&repl_idx_out)
+    );
+    assert!(
+        stdout_str(&repl_idx_out).contains("Created property index on :Person(name)"),
+        "stdout:\n{}",
+        stdout_str(&repl_idx_out)
+    );
+
+    // Process 6 (fresh OS process): verify `:index` survived restart and drives PropertyIndexSeek
+    let repl_explain = run_bin(&[
+        "--db",
+        wal,
+        "--explain",
+        "--exec",
+        "MATCH (p:Person {name: 'Bob'}) RETURN p",
+    ]);
+    assert!(
+        repl_explain.status.success(),
+        "--explain after :index restart failed: {}",
+        stderr_str(&repl_explain)
+    );
+    assert!(
+        stdout_str(&repl_explain).contains("PropertyIndexSeek"),
+        "expected PropertyIndexSeek for :index after restart, stdout:\n{}",
+        stdout_str(&repl_explain)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase 5: WAL Compaction (`:compact`) + Fresh-Process Recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wal_compaction_via_repl_and_fresh_process_recovery() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("compact_recovery.wal");
+    let wal = path_str(&wal_path);
+
+    // Process 1: Insert 200 nodes + persisted index, then delete 160 nodes (leaving 40 live nodes)
+    let setup = "\
+        UNWIND range(1, 200) AS i \
+        CREATE (p:Person {uid: i, payload: 'wal-compaction-payload-0123456789abcdef0123456789abcdef'}); \
+        CREATE INDEX FOR (p:Person) ON (p.uid); \
+        MATCH (p:Person) WHERE p.uid <= 160 DETACH DELETE p\
+    ";
+    let setup_out = run_bin(&["--db", wal, "--fsync", "off", "--exec", setup]);
+    assert!(
+        setup_out.status.success(),
+        "setup before compaction failed: {}",
+        stderr_str(&setup_out)
+    );
+
+    let size_before = ok(std::fs::metadata(&wal_path)).len();
+    assert!(
+        size_before > 0,
+        "expected non-empty WAL file before compaction"
+    );
+
+    // Process 2: Run `:compact` in piped REPL and verify summary + significant file shrinkage
+    let compact_out = run_bin_piped(&["--db", wal, "--fsync", "on"], ":compact\n:quit\n");
+    assert!(
+        compact_out.status.success(),
+        "REPL :compact failed: {}",
+        stderr_str(&compact_out)
+    );
+    let compact_stderr = stderr_str(&compact_out);
+    assert!(
+        compact_stderr.is_empty(),
+        "expected empty stderr during :compact, got:\n{compact_stderr}"
+    );
+    let compact_stdout = stdout_str(&compact_out);
+    assert!(
+        compact_stdout.contains("WAL compacted:"),
+        "expected compaction summary, stdout:\n{compact_stdout}"
+    );
+    assert!(
+        compact_stdout.contains("(live: 40 nodes, 0 edges, 1 indexes)"),
+        "expected live entity & index counts, stdout:\n{compact_stdout}"
+    );
+
+    let size_after = ok(std::fs::metadata(&wal_path)).len();
+    assert!(
+        size_after > 0 && size_after * 2 < size_before,
+        "expected WAL size to shrink significantly: before={size_before} B, after={size_after} B"
+    );
+
+    // Process 3 (fresh OS process): verify exact surviving 40 nodes + persisted index + PropertyIndexSeek
+    let verify_query = "\
+        MATCH (p:Person) RETURN count(p) AS cnt, min(p.uid) AS lo, max(p.uid) AS hi; \
+        SHOW INDEXES\
+    ";
+    let verify_out = run_bin(&["--db", wal, "--exec", verify_query]);
+    assert!(
+        verify_out.status.success(),
+        "post-compaction verification failed: {}",
+        stderr_str(&verify_out)
+    );
+    let verify_stdout = stdout_str(&verify_out);
+    assert!(
+        verify_stdout.contains("| 40  | 161 | 200 |"),
+        "expected exact 40 surviving nodes (uid 161..=200), stdout:\n{verify_stdout}"
+    );
+    assert!(
+        verify_stdout.contains("\"Person\"") && verify_stdout.contains("\"uid\""),
+        "expected persisted index after compaction, stdout:\n{verify_stdout}"
+    );
+
+    let explain_out = run_bin(&[
+        "--db",
+        wal,
+        "--explain",
+        "--exec",
+        "MATCH (p:Person {uid: 180}) RETURN p.uid",
+    ]);
+    assert!(
+        explain_out.status.success(),
+        "post-compaction --explain failed: {}",
+        stderr_str(&explain_out)
+    );
+    assert!(
+        stdout_str(&explain_out).contains("PropertyIndexSeek"),
+        "expected PropertyIndexSeek after compaction restart, stdout:\n{}",
+        stdout_str(&explain_out)
+    );
+
+    // Also verify `:compact` in ephemeral in-memory mode prints a clean note without error
+    let ephemeral_out = run_bin_piped(&[], ":compact\n:quit\n");
+    assert!(ephemeral_out.status.success());
+    assert!(stderr_str(&ephemeral_out).is_empty());
+    assert!(
+        stdout_str(&ephemeral_out).contains("In-memory store"),
+        "expected ephemeral note for in-memory :compact, stdout:\n{}",
+        stdout_str(&ephemeral_out)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Phase 5: `PROFILE`, `:profile`, and `--profile` Operator Profiling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn profile_flag_repl_meta_and_inline_profile_statement() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("profile_cli.wal");
+    let wal = path_str(&wal_path);
+
+    // 1. `--profile --exec` prints BOTH result table + stats AND `[rows=N, elapsed_us=T]` profile tree
+    let script = "\
+        CREATE (a:Person {name: 'Alice', age: 30}), \
+               (b:Person {name: 'Bob', age: 25}), \
+               (a)-[:KNOWS {since: 2020}]->(b); \
+        MATCH (a:Person)-[:KNOWS]->(b:Person) \
+        RETURN a.name AS src, b.name AS dst\
+    ";
+    let cli_profile = run_bin(&["--db", wal, "--exec", script, "--profile"]);
+    assert!(
+        cli_profile.status.success(),
+        "--profile --exec failed: {}",
+        stderr_str(&cli_profile)
+    );
+    let cli_stdout = stdout_str(&cli_profile);
+    assert!(cli_stdout.contains("nodes_created=2"), "stdout:\n{cli_stdout}");
+    assert!(cli_stdout.contains("\"Alice\""), "stdout:\n{cli_stdout}");
+    assert!(cli_stdout.contains("\"Bob\""), "stdout:\n{cli_stdout}");
+    assert!(cli_stdout.contains("Time:"), "stdout:\n{cli_stdout}");
+    assert!(cli_stdout.contains("Profile:"), "stdout:\n{cli_stdout}");
+    assert!(cli_stdout.contains("[rows="), "stdout:\n{cli_stdout}");
+    assert!(cli_stdout.contains("elapsed_us="), "stdout:\n{cli_stdout}");
+
+    // 2. Inline `PROFILE MATCH ...` and `:profile <CYPHER>` in piped REPL (+ `:help` coverage)
+    let repl_input = "\
+        :help\n\
+        PROFILE MATCH (p:Person) RETURN p.name AS name ORDER BY p.name ASC\n\
+        :profile MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name AS src, b.name AS dst\n\
+        :profile\n\
+        :quit\n\
+    ";
+    let repl_out = run_bin_piped(&["--db", wal], repl_input);
+    assert!(
+        repl_out.status.success(),
+        "REPL profile session failed: {}",
+        stderr_str(&repl_out)
+    );
+    let repl_stdout = stdout_str(&repl_out);
+    let repl_stderr = stderr_str(&repl_out);
+
+    // `:help` lists new Phase 5 commands & Cypher clauses
+    assert!(repl_stdout.contains(":compact"), "stdout:\n{repl_stdout}");
+    assert!(
+        repl_stdout.contains(":profile <CYPHER>"),
+        "stdout:\n{repl_stdout}"
+    );
+    assert!(repl_stdout.contains("SHOW INDEXES"), "stdout:\n{repl_stdout}");
+    assert!(repl_stdout.contains("FOREACH"), "stdout:\n{repl_stdout}");
+    assert!(repl_stdout.contains("CALL"), "stdout:\n{repl_stdout}");
+
+    // Both inline `PROFILE` and `:profile` emitted result tables AND operator profile trees
+    assert!(repl_stdout.contains("| \"Alice\" |"), "stdout:\n{repl_stdout}");
+    assert!(repl_stdout.contains("| \"Bob\"   |"), "stdout:\n{repl_stdout}");
+    assert!(
+        repl_stdout.matches("Profile:").count() >= 2,
+        "expected Profile output for both inline PROFILE and :profile, stdout:\n{repl_stdout}"
+    );
+    assert!(
+        repl_stdout.matches("[rows=").count() >= 2,
+        "expected [rows=...] entries for both inline PROFILE and :profile, stdout:\n{repl_stdout}"
+    );
+    assert!(repl_stdout.contains("elapsed_us="), "stdout:\n{repl_stdout}");
+
+    // Missing argument to `:profile` reports usage cleanly on stderr without exiting REPL
+    assert!(
+        repl_stderr.contains("usage: :profile <CYPHER>"),
+        "stderr:\n{repl_stderr}"
+    );
+
+    // 3. CLI flag validation: `--profile` without `--exec` and `--explain` + `--profile` both fail
+    assert!(!run_bin(&["--profile"]).status.success());
+    assert!(
+        !run_bin(&[
+            "--exec",
+            "MATCH (n) RETURN n",
+            "--explain",
+            "--profile",
+        ])
+        .status
+        .success()
     );
 }

@@ -5,7 +5,7 @@ use crate::splitter::{
     analyze_buffer, has_non_comment_content, is_incomplete_match_prefix, split_statements,
     strip_trailing_backslash,
 };
-use graph_core::{GraphError, GraphStore, Result};
+use graph_core::{CompactionStats, GraphError, GraphStore, Result};
 use graph_engine::{ExecutionStats, QueryEngine, QueryResult};
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
 use rustyline::error::ReadlineError;
@@ -20,6 +20,18 @@ pub enum CommandOutcome {
     Continue,
     /// Terminate the REPL cleanly (`:quit` or `:exit`).
     Exit,
+}
+
+/// Execution mode for non-interactive `--exec` scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecMode {
+    /// Execute Cypher statements normally (inline `PROFILE` statements still display their profile).
+    #[default]
+    Execute,
+    /// Print physical query plans without executing mutations (`--explain`).
+    Explain,
+    /// Execute Cypher statements with per-operator profiling enabled (`--profile`).
+    Profile,
 }
 
 /// Output of a single executed Cypher query paired with its wall-clock duration.
@@ -48,6 +60,19 @@ pub fn format_execution_summary(stats: &ExecutionStats, elapsed: Duration) -> St
             elapsed_ms = elapsed_ms
         )
     }
+}
+
+fn write_query_execution<W: Write>(out: &mut W, exec: &QueryExecution) -> std::io::Result<()> {
+    writeln!(out, "{}", exec.result.format_table())?;
+    writeln!(
+        out,
+        "{}",
+        format_execution_summary(&exec.result.stats, exec.elapsed)
+    )?;
+    if let Some(profile) = exec.result.profile_plan() {
+        writeln!(out, "Profile:\n{profile}")?;
+    }
+    Ok(())
 }
 
 /// Stateful Cypher session owning an [`InMemoryGraphStore`], [`QueryEngine`], and multi-line
@@ -135,13 +160,28 @@ impl ReplSession {
         Ok(plan.explain())
     }
 
-    /// Creates an in-memory secondary property equality index on `(label, property)`.
+    /// Executes a single Cypher query with per-operator profiling enabled and returns its
+    /// [`QueryExecution`] (result with `profile` populated + elapsed time).
+    pub fn profile_cypher(&mut self, cypher: &str) -> Result<QueryExecution> {
+        let start = Instant::now();
+        let result = self.engine.profile(&mut self.store, cypher)?;
+        let elapsed = start.elapsed();
+        Ok(QueryExecution { result, elapsed })
+    }
+
+    /// Creates a secondary property equality index on `(label, property)` through
+    /// [`GraphStore::create_property_index`], persisting WAL tag `16` when WAL persistence is active.
     pub fn create_property_index(
         &mut self,
-        label: impl Into<String>,
-        property: impl Into<String>,
-    ) {
-        self.store.create_property_index(label, property);
+        label: impl AsRef<str>,
+        property: impl AsRef<str>,
+    ) -> Result<()> {
+        GraphStore::create_property_index(&mut self.store, label.as_ref(), property.as_ref())
+    }
+
+    /// Compacts persistent WAL state into a minimal snapshot of live entities and persisted indexes.
+    pub fn compact_wal(&mut self) -> Result<CompactionStats> {
+        self.store.compact_wal()
     }
 
     /// Flushes and syncs any buffered WAL records to disk.
@@ -164,9 +204,10 @@ impl ReplSession {
         };
 
         format!(
-            "Nodes:       {}\nEdges:       {}\nPersistence: {}\nSync mode:   {}",
+            "Nodes:       {}\nEdges:       {}\nIndexes:     {}\nPersistence: {}\nSync mode:   {}",
             self.store.node_count(),
             self.store.edge_count(),
+            self.store.list_property_indexes().len(),
             persistence,
             sync_mode
         )
@@ -177,22 +218,30 @@ impl ReplSession {
         concat!(
             "Meta-commands:\n",
             "  :help                     Show supported Cypher syntax and meta-commands\n",
-            "  :stats                    Show node/edge counts, persistence path, and sync mode\n",
+            "  :stats                    Show node/edge/index counts, persistence path, and sync mode\n",
             "  :explain <CYPHER>         Print the optimized physical query plan\n",
-            "  :index <Label> <property> Create an in-memory secondary property index\n",
+            "  :profile <CYPHER>         Execute a query and print per-operator row/timing profile\n",
+            "  :index <Label> <property> Create and persist a secondary property index\n",
+            "  :compact                  Compact persistent WAL into a minimal live snapshot\n",
             "  :flush                    Flush buffered WAL records to disk\n",
             "  :quit | :exit             Flush WAL (if persistent) and exit\n",
             "\n",
             "Supported Cypher subset:\n",
-            "  CREATE  (a:Person {name: 'Alice'})-[:KNOWS {since: 2020}]->(b:Person {name: 'Bob'})\n",
-            "  MATCH   (a:Person)-[r:KNOWS*1..3]->(b:Person)  (directed ->, <-, undirected -)\n",
-            "  WHERE   =, <>, <, <=, >, >=, AND, OR, XOR, NOT, IS [NOT] NULL, IN,\n",
-            "          CONTAINS, STARTS WITH, ENDS WITH, n:Label\n",
-            "  SET     n.prop = expr, n.prop = null (remove), n:NewLabel\n",
-            "  DELETE  r | n  (errors if node has edges), DETACH DELETE n\n",
-            "  RETURN  [DISTINCT] expr [AS alias], COUNT(*), COUNT([DISTINCT] expr),\n",
-            "          ORDER BY expr [ASC|DESC], SKIP n, LIMIT n\n",
-            "  Funcs   id(x), labels(n), type(r), size(x), toLower(s), toUpper(s)\n",
+            "  EXPLAIN / PROFILE         Inspect physical plan or profile actual rows & timings\n",
+            "  CREATE / MERGE            Create or upsert nodes/edges (with ON CREATE/MATCH SET)\n",
+            "  MATCH / OPTIONAL MATCH    Directed ->, <-, undirected -, var-length *m..n,\n",
+            "                            shortestPath(...), allShortestPaths(...)\n",
+            "  WHERE                     =, <>, <, <=, >, >=, =~, AND, OR, XOR, NOT, IS [NOT] NULL,\n",
+            "                            IN, CONTAINS, STARTS WITH, ENDS WITH, EXISTS(...), n:Label\n",
+            "  WITH / UNWIND / UNION     Query pipelining, list expansion, UNION [ALL]\n",
+            "  SET / REMOVE / DELETE     Update/remove properties & labels, [DETACH] DELETE\n",
+            "  FOREACH / CALL { ... }    List mutation loops and correlated subqueries\n",
+            "  INDEX / SHOW              CREATE/DROP INDEX FOR (n:Label) ON (n.prop),\n",
+            "                            SHOW INDEXES | LABELS | RELATIONSHIP TYPES\n",
+            "  RETURN                    [DISTINCT] expr [AS alias], ORDER BY, SKIP, LIMIT,\n",
+            "                            CASE, map projections, list comprehensions, reduce(...)\n",
+            "  Aggs & Funcs              count, sum, avg, min, max, collect, id, labels, type,\n",
+            "                            properties, keys, size, length, nodes, relationships, ...\n",
             "\n",
             "Multi-line input: end multi-line queries with ';' (or an empty line)."
         )
@@ -204,6 +253,22 @@ impl ReplSession {
         &mut self,
         script: &str,
         explain_only: bool,
+        out: &mut W,
+    ) -> Result<()> {
+        let mode = if explain_only {
+            ExecMode::Explain
+        } else {
+            ExecMode::Execute
+        };
+        self.exec_script_with_mode(script, mode, out)
+    }
+
+    /// Executes, explains, or profiles one or more semicolon-separated Cypher statements
+    /// non-interactively according to `mode`, writing formatted output to `out`.
+    pub fn exec_script_with_mode<W: Write>(
+        &mut self,
+        script: &str,
+        mode: ExecMode,
         out: &mut W,
     ) -> Result<()> {
         let statements = split_statements(script);
@@ -219,21 +284,23 @@ impl ReplSession {
             if idx > 0 {
                 writeln!(out)?;
             }
-            if explain_only {
-                let plan = self.explain_cypher(stmt)?;
-                writeln!(out, "{plan}")?;
-            } else {
-                let exec = self.execute_cypher(stmt)?;
-                writeln!(out, "{}", exec.result.format_table())?;
-                writeln!(
-                    out,
-                    "{}",
-                    format_execution_summary(&exec.result.stats, exec.elapsed)
-                )?;
+            match mode {
+                ExecMode::Explain => {
+                    let plan = self.explain_cypher(stmt)?;
+                    writeln!(out, "{plan}")?;
+                }
+                ExecMode::Execute => {
+                    let exec = self.execute_cypher(stmt)?;
+                    write_query_execution(out, &exec)?;
+                }
+                ExecMode::Profile => {
+                    let exec = self.profile_cypher(stmt)?;
+                    write_query_execution(out, &exec)?;
+                }
             }
         }
 
-        if !explain_only {
+        if mode != ExecMode::Explain {
             self.flush()?;
         }
         Ok(())
@@ -434,12 +501,7 @@ impl ReplSession {
         for stmt in statements {
             match self.execute_cypher(&stmt) {
                 Ok(exec) => {
-                    let _ = writeln!(out, "{}", exec.result.format_table());
-                    let _ = writeln!(
-                        out,
-                        "{}",
-                        format_execution_summary(&exec.result.stats, exec.elapsed)
-                    );
+                    let _ = write_query_execution(out, &exec);
                 }
                 Err(query_err) => {
                     let _ = writeln!(err, "Error: {query_err}");
@@ -483,6 +545,21 @@ impl ReplSession {
                 }
                 CommandOutcome::Continue
             }
+            ":profile" => {
+                if rest.is_empty() {
+                    let _ = writeln!(err, "Error: usage: :profile <CYPHER>");
+                    return CommandOutcome::Continue;
+                }
+                match self.profile_cypher(rest) {
+                    Ok(exec) => {
+                        let _ = write_query_execution(out, &exec);
+                    }
+                    Err(prof_err) => {
+                        let _ = writeln!(err, "Error: {prof_err}");
+                    }
+                }
+                CommandOutcome::Continue
+            }
             ":index" => {
                 let clean_rest = rest.trim_end_matches(';').trim();
                 let args: Vec<&str> = clean_rest.split_whitespace().collect();
@@ -492,8 +569,43 @@ impl ReplSession {
                 }
                 let label = args[0];
                 let property = args[1];
-                self.create_property_index(label, property);
-                let _ = writeln!(out, "Created property index on :{label}({property})");
+                match self.create_property_index(label, property) {
+                    Ok(()) => {
+                        let _ = writeln!(out, "Created property index on :{label}({property})");
+                    }
+                    Err(index_err) => {
+                        let _ = writeln!(err, "Error: {index_err}");
+                    }
+                }
+                CommandOutcome::Continue
+            }
+            ":compact" => {
+                match self.compact_wal() {
+                    Ok(stats) => {
+                        if self.store.config().wal_path().is_some() {
+                            let _ = writeln!(
+                                out,
+                                "WAL compacted: {} B -> {} B (live: {} nodes, {} edges, {} indexes)",
+                                stats.bytes_before,
+                                stats.bytes_after,
+                                stats.live_nodes,
+                                stats.live_edges,
+                                stats.persisted_indexes
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "In-memory store (ephemeral; no WAL to compact — live: {} nodes, {} edges, {} indexes).",
+                                stats.live_nodes,
+                                stats.live_edges,
+                                stats.persisted_indexes
+                            );
+                        }
+                    }
+                    Err(compact_err) => {
+                        let _ = writeln!(err, "Error: {compact_err}");
+                    }
+                }
                 CommandOutcome::Continue
             }
             ":flush" => {

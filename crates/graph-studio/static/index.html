@@ -59,6 +59,12 @@
           </svg>
           <span>Flush WAL</span>
         </button>
+        <button class="btn btn-ghost btn-sm" id="btn-compact" title="Compact persistent WAL file on disk" hidden>
+          <svg viewBox="0 0 16 16" fill="none" class="icon-sm" aria-hidden="true">
+            <path d="M3 4h10M4.5 8h7M6 12h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>Compact WAL</span>
+        </button>
         <button class="btn btn-primary-soft btn-sm" id="btn-seed" title="Load Tech &amp; Movies Knowledge Graph">
           <svg viewBox="0 0 16 16" fill="none" class="icon-sm" aria-hidden="true">
             <path d="M8 2.5v11M2.5 8h11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
@@ -70,6 +76,9 @@
             <path d="M3.5 4.5h9M6 4.5V3.2c0-.4.3-.7.7-.7h2.6c.4 0 .7.3.7.7v1.3m-5 0v8c0 .6.4 1 1 1h4c.6 0 1-.4 1-1v-8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <span id="btn-clear-label">Clear</span>
+        </button>
+        <button class="btn btn-secondary btn-sm" id="btn-ref" type="button" title="Searchable Cypher Reference (62 keywords, 11 aggregations, 51 functions)">
+          <span>? Ref</span>
         </button>
         <button class="btn btn-icon" id="btn-theme" title="Toggle Dark / Light theme" aria-label="Toggle theme">
           <svg id="icon-sun" viewBox="0 0 20 20" fill="none" class="icon-md" aria-hidden="true">
@@ -140,6 +149,11 @@
               <select id="history-select" class="history-select" aria-label="Query history">
                 <option value="">Query History…</option>
               </select>
+              <button class="btn btn-secondary btn-xs params-toggle" id="btn-toggle-params" type="button" aria-expanded="false" title="Toggle JSON query parameters ($param)">
+                <span class="params-code">{ $ }</span>
+                <span>Params</span>
+                <span class="params-count-dot" id="params-status-dot" hidden>0</span>
+              </button>
             </div>
             <div class="telemetry-badge" id="telemetry-badge">Ready</div>
           </div>
@@ -154,9 +168,26 @@
             >MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 80</textarea>
           </div>
 
+          <div class="params-drawer" id="params-drawer" hidden>
+            <div class="params-drawer-header">
+              <span class="params-drawer-title">Query Parameters (<code>$param</code> JSON object)</span>
+              <div class="params-drawer-meta">
+                <span class="params-validation ok" id="params-validation">Valid JSON · 0 params</span>
+                <button class="btn btn-ghost btn-xs" id="btn-params-clear" type="button">Reset</button>
+              </div>
+            </div>
+            <textarea
+              id="params-input"
+              class="params-textarea"
+              rows="2"
+              spellcheck="false"
+              placeholder='{"name": "Ada Lovelace"}'
+            >{}</textarea>
+          </div>
+
           <div class="editor-footer">
             <div class="editor-hints">
-              <kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> Run &nbsp;·&nbsp; <kbd>Shift</kbd>+<kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> Explain
+              <kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> Run &nbsp;·&nbsp; <kbd>Shift</kbd>+<kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> Explain &nbsp;·&nbsp; <kbd>Alt</kbd>+<kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> Profile
             </div>
             <div class="editor-buttons">
               <button class="btn btn-secondary btn-sm" id="btn-explain" type="button">
@@ -164,6 +195,13 @@
                   <path d="M3 4h10M5 8h8M7 12h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
                 </svg>
                 <span>Explain</span>
+              </button>
+              <button class="btn btn-profile btn-sm" id="btn-profile" type="button" title="Execute query with per-operator row counts &amp; microsecond timings">
+                <svg viewBox="0 0 16 16" fill="none" class="icon-sm" aria-hidden="true">
+                  <circle cx="8" cy="8.5" r="5" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M8 8.5L10.8 6M6.5 2h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span>Profile</span>
               </button>
               <button class="btn btn-primary btn-sm" id="btn-run" type="button">
                 <svg viewBox="0 0 16 16" fill="none" class="icon-sm" aria-hidden="true">
@@ -210,7 +248,7 @@
               <svg viewBox="0 0 16 16" fill="none" class="icon-sm" aria-hidden="true">
                 <path d="M3 3.5h5M3 8h10M6 12.5h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
               </svg>
-              <span>EXPLAIN Plan</span>
+              <span>EXPLAIN / PROFILE Plan</span>
             </button>
 
             <button class="tab-btn" data-tab="json" role="tab" aria-selected="false">
@@ -244,6 +282,11 @@
                   <button class="ctrl-btn" id="btn-fit" title="Fit Graph to Screen">Fit</button>
                   <button class="ctrl-btn" id="btn-physics" title="Pause / Resume Force Physics">Pause</button>
                   <button class="ctrl-btn" id="btn-relayout" title="Re-energize Force Layout">Re-layout</button>
+                  <span class="ctrl-sep" aria-hidden="true"></span>
+                  <button class="ctrl-btn ctrl-btn-accent" id="btn-open-create-node" title="Create a new node">+ Node</button>
+                  <button class="ctrl-btn ctrl-btn-accent" id="btn-open-create-edge" title="Connect two existing nodes">+ Edge</button>
+                  <span class="ctrl-sep" aria-hidden="true"></span>
+                  <button class="ctrl-btn" id="btn-export-png" title="Export graph canvas as PNG">PNG</button>
                 </div>
 
                 <!-- Empty State -->
@@ -273,19 +316,22 @@
             <div class="tab-panel" id="panel-table">
               <div class="table-toolbar" id="table-toolbar" hidden>
                 <span id="table-summary"></span>
-                <span class="table-hint">Click any column header to sort</span>
+                <div class="table-toolbar-right">
+                  <span class="table-hint">Click any column header to sort</span>
+                  <button class="btn btn-secondary btn-xs" id="btn-export-csv" type="button" title="Download results as RFC-4180 CSV">CSV</button>
+                </div>
               </div>
               <div class="table-scroll" id="table-container">
                 <div class="panel-placeholder">Run a Cypher query to inspect tabular results.</div>
               </div>
             </div>
 
-            <!-- Tab 3: EXPLAIN Plan View -->
+            <!-- Tab 3: EXPLAIN / PROFILE Plan View -->
             <div class="tab-panel" id="panel-explain">
               <div class="explain-wrap">
                 <div class="explain-callout" id="explain-callout" hidden></div>
                 <div class="explain-tree" id="explain-tree">
-                  <div class="panel-placeholder">Click <strong>Explain</strong> or run a query to inspect its physical execution plan.</div>
+                  <div class="panel-placeholder">Click <strong>Explain</strong> or <strong>Profile</strong> (or run a query) to inspect its physical execution plan and live operator telemetry.</div>
                 </div>
               </div>
             </div>
@@ -308,6 +354,91 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Create Node / Edge Modal -->
+  <div class="modal-backdrop" id="modal-create" hidden role="dialog" aria-modal="true" aria-labelledby="modal-create-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <div class="modal-heading">
+          <h3 id="modal-create-title">Create Graph Entity</h3>
+          <div class="seg-group">
+            <button class="seg-btn active" id="create-tab-node" type="button">+ Node</button>
+            <button class="seg-btn" id="create-tab-edge" type="button">+ Edge</button>
+          </div>
+        </div>
+        <button class="btn-close" id="btn-modal-create-close" type="button" aria-label="Close modal">&times;</button>
+      </div>
+
+      <form class="modal-body" id="form-create-node">
+        <label class="field-group">
+          <span class="field-label">Labels (comma-separated)</span>
+          <input type="text" id="create-node-labels" class="field-input" value="Person" placeholder="Person, Architect" autocomplete="off" required />
+        </label>
+        <label class="field-group">
+          <span class="field-label">Properties (JSON object)</span>
+          <textarea id="create-node-props" class="field-textarea" rows="4" spellcheck="false" placeholder='{"name": "Ada", "score": 95.0}'>{"name": ""}</textarea>
+        </label>
+        <div class="modal-error" id="create-node-error" hidden></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary btn-sm" type="button" data-close-modal="modal-create">Cancel</button>
+          <button class="btn btn-primary btn-sm" type="submit">Create Node</button>
+        </div>
+      </form>
+
+      <form class="modal-body" id="form-create-edge" hidden>
+        <div class="field-row">
+          <label class="field-group">
+            <span class="field-label">Source Node ID</span>
+            <input type="text" inputmode="numeric" id="create-edge-src" list="node-id-datalist" class="field-input" placeholder="0" autocomplete="off" required />
+            <span class="field-preview" id="create-edge-src-preview">Pick or enter an existing node ID</span>
+          </label>
+          <label class="field-group">
+            <span class="field-label">Target Node ID</span>
+            <input type="text" inputmode="numeric" id="create-edge-dst" list="node-id-datalist" class="field-input" placeholder="1" autocomplete="off" required />
+            <span class="field-preview" id="create-edge-dst-preview">Pick or enter an existing node ID</span>
+          </label>
+        </div>
+        <datalist id="node-id-datalist"></datalist>
+        <label class="field-group">
+          <span class="field-label">Relationship Type</span>
+          <input type="text" id="create-edge-type" class="field-input" value="KNOWS" placeholder="KNOWS" autocomplete="off" required />
+        </label>
+        <label class="field-group">
+          <span class="field-label">Properties (JSON object)</span>
+          <textarea id="create-edge-props" class="field-textarea" rows="3" spellcheck="false" placeholder='{"since": 2026}'>{}</textarea>
+        </label>
+        <div class="modal-error" id="create-edge-error" hidden></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary btn-sm" type="button" data-close-modal="modal-create">Cancel</button>
+          <button class="btn btn-primary btn-sm" type="submit">Create Edge</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Searchable Cypher Reference Modal -->
+  <div class="modal-backdrop" id="modal-ref" hidden role="dialog" aria-modal="true" aria-labelledby="modal-ref-title">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-header">
+        <div class="modal-heading">
+          <h3 id="modal-ref-title">Cypher Language Reference</h3>
+          <span class="version-pill">62 Keywords · 11 Aggregations · 51 Functions</span>
+        </div>
+        <button class="btn-close" id="btn-modal-ref-close" type="button" aria-label="Close reference">&times;</button>
+      </div>
+      <div class="ref-controls">
+        <input type="search" id="ref-search" class="field-input ref-search-input" placeholder="Filter by name, category, syntax, or description…" autocomplete="off" />
+        <div class="seg-group" id="ref-filter-bar">
+          <button class="seg-btn active" data-ref-cat="all" type="button">All (124)</button>
+          <button class="seg-btn" data-ref-cat="keyword" type="button">Keywords (62)</button>
+          <button class="seg-btn" data-ref-cat="aggregation" type="button">Aggregations (11)</button>
+          <button class="seg-btn" data-ref-cat="function" type="button">Functions (51)</button>
+        </div>
+      </div>
+      <div class="ref-summary" id="ref-summary">Showing 124 entries</div>
+      <div class="ref-list" id="ref-list"></div>
     </div>
   </div>
 

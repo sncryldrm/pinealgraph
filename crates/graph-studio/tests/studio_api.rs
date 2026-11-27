@@ -533,3 +533,498 @@ fn executes_all_studio_ui_advanced_cypher_presets_end_to_end() {
 
     server.shutdown();
 }
+
+#[test]
+fn parameterized_query_and_explain_support_and_validation() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+
+    // 1. Parameterized query with string, numeric, boolean, list, and null params
+    let resp = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "MATCH (p:Person {name: $name}) WHERE p.score >= $min_score AND p.active = $active AND p.name IN $allowed RETURN p.name AS name, $empty AS empty_val",
+            "params": {
+                "name": "Ada Lovelace",
+                "min_score": 90.0,
+                "active": true,
+                "allowed": ["Ada Lovelace", "Alan Turing"],
+                "empty": null
+            }
+        })),
+        "POST /api/query with params",
+    );
+    assert_eq!(resp.status(), 200);
+    let body = read_json_response(resp, "parse parameterized query");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["rows"][0][0]["value"], "Ada Lovelace");
+    assert!(body["rows"][0][1]["value"].is_null());
+
+    // 2. Parameterized EXPLAIN uses PropertyIndexSeek when index exists
+    let create_idx = ok(
+        ureq::post(&format!("{base}/api/indexes")).send_json(json!({
+            "label": "Person",
+            "property": "name"
+        })),
+        "create (Person, name) index",
+    );
+    assert_eq!(create_idx.status(), 200);
+
+    let explain_resp = ok(
+        ureq::post(&format!("{base}/api/explain")).send_json(json!({
+            "cypher": "MATCH (p:Person {name: $name}) RETURN p",
+            "params": { "name": "Ada Lovelace" }
+        })),
+        "POST /api/explain with params",
+    );
+    assert_eq!(explain_resp.status(), 200);
+    let explain_json = read_json_response(explain_resp, "parse parameterized explain");
+    assert_eq!(explain_json["ok"], true);
+    let plan = explain_json["plan"].as_str().unwrap_or("");
+    assert!(
+        plan.contains("PropertyIndexSeek"),
+        "expected PropertyIndexSeek with $name param, got:\n{plan}"
+    );
+
+    // 3. Missing parameter -> 400 Bad Request
+    let missing = ureq::post(&format!("{base}/api/query")).send_json(json!({
+        "cypher": "MATCH (p:Person {name: $missing_param}) RETURN p",
+        "params": {}
+    }));
+    match missing {
+        Err(ureq::Error::Status(400, r)) => {
+            let err_json = read_json_response(r, "parse missing param error");
+            assert_eq!(err_json["ok"], false);
+            assert!(
+                err_json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("missing_param"),
+                "expected missing_param diagnostic, got: {err_json}"
+            );
+        }
+        other => panic!("expected 400 for missing query parameter, got: {other:?}"),
+    }
+
+    // 4. Non-object params -> 400 Bad Request on /api/query, /api/explain, and /api/profile
+    for endpoint in ["/api/query", "/api/explain", "/api/profile"] {
+        for bad_params in [json!([1, 2, 3]), json!("not-an-object"), json!(42), json!(null)] {
+            let res = ureq::post(&format!("{base}{endpoint}")).send_json(json!({
+                "cypher": "MATCH (p:Person) RETURN p LIMIT 1",
+                "params": bad_params
+            }));
+            match res {
+                Err(ureq::Error::Status(400, r)) => {
+                    let err_json = read_json_response(r, "parse non-object params error");
+                    assert_eq!(err_json["ok"], false);
+                    assert!(
+                        err_json["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("JSON object"),
+                        "expected JSON object error on {endpoint}, got: {err_json}"
+                    );
+                }
+                other => panic!(
+                    "expected 400 for non-object params on {endpoint}, got: {other:?}"
+                ),
+            }
+        }
+    }
+
+    server.shutdown();
+}
+
+#[test]
+fn profile_endpoint_and_profile_prefix_return_operator_telemetry() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+
+    // 1. POST /api/profile with $params returns real rows + [rows=..., elapsed_us=...] profile tree
+    let prof_resp = ok(
+        ureq::post(&format!("{base}/api/profile")).send_json(json!({
+            "cypher": "MATCH (p:Person {name: $name})-[r]-(x) RETURN p, r, x",
+            "params": { "name": "Ada Lovelace" }
+        })),
+        "POST /api/profile",
+    );
+    assert_eq!(prof_resp.status(), 200);
+    let prof = read_json_response(prof_resp, "parse /api/profile");
+    assert_eq!(prof["ok"], true);
+    assert_eq!(prof["columns"], json!(["p", "r", "x"]));
+    assert!(!prof["rows"].as_array().map(Vec::is_empty).unwrap_or(true));
+    assert!(prof["graph"]["nodes"].as_array().map(Vec::len).unwrap_or(0) >= 2);
+    assert!(prof["elapsed_us"].is_u64());
+    assert!(prof["table"].is_string());
+    let profile_tree = prof["profile"].as_str().unwrap_or("");
+    assert!(
+        profile_tree.contains("[rows=") && profile_tree.contains("elapsed_us="),
+        "expected operator profile telemetry, got:\n{profile_tree}"
+    );
+
+    // 2. POST /api/query with `PROFILE ...` prefix includes `profile` field alongside rows
+    let q_prof_resp = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "PROFILE MATCH (p:Person)-[:BASED_IN]->(c:City) WITH c.name AS city, count(p) AS people, avg(p.score) AS avg_score RETURN city, people, avg_score ORDER BY people DESC"
+        })),
+        "POST /api/query with PROFILE prefix",
+    );
+    assert_eq!(q_prof_resp.status(), 200);
+    let q_prof = read_json_response(q_prof_resp, "parse PROFILE query response");
+    assert_eq!(q_prof["ok"], true);
+    assert!(!q_prof["rows"].as_array().map(Vec::is_empty).unwrap_or(true));
+    let q_profile_tree = q_prof["profile"].as_str().unwrap_or("");
+    assert!(
+        q_profile_tree.contains("[rows=") && q_profile_tree.contains("Aggregate"),
+        "expected Aggregate operator profile telemetry, got:\n{q_profile_tree}"
+    );
+
+    // 3. Regular POST /api/query omits `profile` field
+    let regular_resp = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "MATCH (c:City) RETURN c.name LIMIT 3"
+        })),
+        "POST /api/query regular",
+    );
+    let regular = read_json_response(regular_resp, "parse regular query");
+    assert!(regular.get("profile").is_none());
+
+    server.shutdown();
+}
+
+#[test]
+fn compact_wal_endpoint_shrinks_file_and_reports_overview_wal_bytes() {
+    let tmp = ok(tempdir(), "create WAL tempdir");
+    let wal_path = tmp.path().join("compact_studio.wal");
+    let app = ok(
+        StudioApp::open(
+            StorageConfig::persistent(&wal_path, SyncMode::Buffered),
+            tmp.path().join("missing.json"),
+            false,
+        ),
+        "open persistent StudioApp",
+    );
+    let server = ok(
+        StudioServer::bind("127.0.0.1:0", app)
+            .and_then(StudioServer::spawn_in_background),
+        "spawn persistent StudioServer",
+    );
+    let base = server.base_url();
+
+    // Create persisted secondary index + 120 nodes, then delete 100 to generate WAL churn
+    let idx_resp = ok(
+        ureq::post(&format!("{base}/api/indexes")).send_json(json!({
+            "label": "Item",
+            "property": "seq"
+        })),
+        "create persisted index",
+    );
+    assert_eq!(idx_resp.status(), 200);
+
+    let insert_resp = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "UNWIND range(1, 120) AS i CREATE (n:Item {seq: i, payload: 'wal-compaction-churn-record'})"
+        })),
+        "insert 120 nodes",
+    );
+    assert_eq!(insert_resp.status(), 200);
+
+    let del_resp = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "MATCH (n:Item) WHERE n.seq <= 100 DETACH DELETE n"
+        })),
+        "delete 100 nodes",
+    );
+    assert_eq!(del_resp.status(), 200);
+
+    let flush_resp = ok(
+        ureq::post(&format!("{base}/api/flush")).call(),
+        "flush WAL before compact",
+    );
+    assert_eq!(flush_resp.status(), 200);
+
+    // /api/overview reports live wal_bytes on disk
+    let ov_before = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "overview before compact",
+        ),
+        "parse overview before compact",
+    );
+    let wal_bytes_before = ov_before["wal_bytes"].as_u64().unwrap_or(0);
+    assert!(
+        wal_bytes_before > 1000,
+        "expected substantial WAL before compaction, got {wal_bytes_before}"
+    );
+    assert_eq!(ov_before["node_count"], 20);
+
+    // POST /api/compact shrinks WAL file cleanly
+    let compact_resp = ok(
+        ureq::post(&format!("{base}/api/compact")).call(),
+        "POST /api/compact",
+    );
+    assert_eq!(compact_resp.status(), 200);
+    let compact = read_json_response(compact_resp, "parse /api/compact");
+    assert_eq!(compact["ok"], true);
+    let bytes_before = compact["stats"]["bytes_before"].as_u64().unwrap_or(0);
+    let bytes_after = compact["stats"]["bytes_after"].as_u64().unwrap_or(0);
+    assert!(
+        bytes_after > 0 && bytes_after < bytes_before,
+        "expected WAL size to shrink: before={bytes_before}, after={bytes_after}"
+    );
+    assert_eq!(compact["stats"]["live_nodes"], 20);
+    assert_eq!(compact["stats"]["live_edges"], 0);
+    assert_eq!(compact["stats"]["persisted_indexes"], 1);
+
+    let ov_after = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "overview after compact",
+        ),
+        "parse overview after compact",
+    );
+    assert_eq!(ov_after["wal_bytes"], bytes_after);
+
+    server.shutdown();
+
+    // Fresh reopen verifies exact 20 surviving nodes & persisted secondary index
+    let reopened = ok(
+        InMemoryGraphStore::open(StorageConfig::persistent(&wal_path, SyncMode::Fsync)),
+        "reopen compacted WAL",
+    );
+    assert_eq!(graph_core::GraphStore::node_count(&reopened), 20);
+    assert!(graph_core::GraphStore::has_property_index(
+        &reopened, "Item", "seq"
+    ));
+}
+
+#[test]
+fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    // Verify SPA v2 UI assets remain 100% offline and include Phase 5 features
+    let html = ok(
+        ok(ureq::get(&format!("{base}/")).call(), "GET /").into_string(),
+        "read v2 html",
+    );
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+    for id in [
+        "btn-profile",
+        "btn-compact",
+        "btn-ref",
+        "btn-toggle-params",
+        "params-drawer",
+        "btn-open-create-node",
+        "btn-open-create-edge",
+        "btn-export-png",
+        "btn-export-csv",
+        "modal-create",
+        "modal-ref",
+    ] {
+        assert!(html.contains(id), "missing expected v2 UI element id `{id}`");
+    }
+
+    let js = ok(
+        ok(ureq::get(&format!("{base}/app.js")).call(), "GET /app.js").into_string(),
+        "read v2 js",
+    );
+    for token in [
+        "query_all_shortest_paths",
+        "query_reduce_map_projection",
+        "wal_compaction_10k",
+        "CYPHER_REFERENCE",
+        "mergeGraph",
+        "exportPngDataUrl",
+        "exportTableCsv",
+    ] {
+        assert!(js.contains(token), "missing expected v2 JS symbol `{token}`");
+    }
+
+    // Seed demo graph
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+
+    // Execute every new Phase 5 preset end-to-end
+    let phase5_presets: [(&str, &str, Option<Value>); 7] = [
+        (
+            "PROFILE Aggregation",
+            "PROFILE MATCH (p:Person)-[:BASED_IN]->(c:City) WITH c.name AS city, count(p) AS people, avg(p.score) AS avg_score RETURN city, people, avg_score ORDER BY people DESC",
+            None,
+        ),
+        (
+            "All Shortest Paths",
+            "MATCH (a:Person {name: 'Ada Lovelace'}), (b:Person {name: 'Christopher Nolan'}), p = allShortestPaths((a)-[:KNOWS*1..5]-(b)) RETURN length(p) AS hops, [n IN nodes(p) | n.name] AS path",
+            None,
+        ),
+        (
+            "Map Projection",
+            "MATCH (p:Person)-[:BUILT]->(t:Technology) RETURN p { .name, .role, built: collect(t.name) } AS profile LIMIT 10",
+            None,
+        ),
+        (
+            "REDUCE & Power (^)",
+            "UNWIND [1, 2, 3, 4, 5] AS n WITH collect(n ^ 2) AS squares RETURN squares, reduce(acc = 0.0, x IN squares | acc + x) AS sum_of_squares",
+            None,
+        ),
+        (
+            "Correlated CALL",
+            "MATCH (p:Person) CALL { WITH p MATCH (p)-[:KNOWS]-(f:Person) RETURN count(f) AS degree } RETURN p.name, degree ORDER BY degree DESC LIMIT 8",
+            None,
+        ),
+        ("SHOW Introspection", "SHOW LABELS", None),
+        (
+            "Parameterized ($name)",
+            "MATCH (p:Person {name: $name})-[r]-(x) RETURN p, r, x",
+            Some(json!({ "name": "Ada Lovelace" })),
+        ),
+    ];
+
+    for (name, cypher, params) in phase5_presets {
+        let payload = match params {
+            Some(p) => json!({ "cypher": cypher, "params": p }),
+            None => json!({ "cypher": cypher }),
+        };
+        let resp = ok(
+            ureq::post(&format!("{base}/api/query")).send_json(payload),
+            name,
+        );
+        assert_eq!(resp.status(), 200, "Phase 5 preset {name} failed HTTP");
+        let body = read_json_response(resp, name);
+        assert_eq!(body["ok"], true, "Phase 5 preset {name} ok=false: {body}");
+        assert!(
+            !body["rows"].as_array().map(Vec::is_empty).unwrap_or(true),
+            "Phase 5 preset {name} returned 0 rows"
+        );
+        if name == "PROFILE Aggregation" {
+            assert!(
+                body["profile"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[rows="),
+                "PROFILE Aggregation preset should return profile tree"
+            );
+        }
+        if name == "REDUCE & Power (^)" {
+            assert_eq!(body["rows"][0][1]["value"], json!(55.0));
+        }
+    }
+
+    // Exercise interactive visual editor & canvas double-click expand Cypher flows
+    let expand = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH (n)-[r]-(m) WHERE id(n) = $id RETURN n, r, m LIMIT 50",
+                "params": { "id": 0 }
+            })),
+            "double-click expand node #0",
+        ),
+        "parse expand",
+    );
+    assert_eq!(expand["ok"], true);
+    assert!(expand["graph"]["edges"].as_array().map(Vec::len).unwrap_or(0) >= 1);
+
+    // Visual + Node -> + Edge -> Inspector Set/AddLabel/Remove -> Delete Edge -> Delete Node
+    let created_node = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CREATE (n:`Researcher` {`name`: $p0, `score`: $p1}) RETURN n",
+                "params": { "p0": "Barbara Liskov", "p1": 99.5 }
+            })),
+            "visual create node",
+        ),
+        "parse created node",
+    );
+    assert_eq!(created_node["ok"], true);
+    let new_nid = created_node["graph"]["nodes"][0]["id"].as_u64().unwrap_or(999_999);
+
+    let add_lbl = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH (n) WHERE id(n) = $id SET n:`TuringAward` RETURN n",
+                "params": { "id": new_nid }
+            })),
+            "inspector add label",
+        ),
+        "parse add label",
+    );
+    assert_eq!(add_lbl["ok"], true);
+    assert_eq!(
+        add_lbl["graph"]["nodes"][0]["labels"],
+        json!(["Researcher", "TuringAward"])
+    );
+
+    let created_edge = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH (a), (b) WHERE id(a) = $src AND id(b) = $dst CREATE (a)-[r:`MENTORED` {`year`: $p0}]->(b) RETURN a, r, b",
+                "params": { "src": new_nid, "dst": 0, "p0": 2020 }
+            })),
+            "visual create edge",
+        ),
+        "parse created edge",
+    );
+    assert_eq!(created_edge["ok"], true);
+    assert_eq!(created_edge["stats"]["edges_created"], 1);
+    let new_eid = created_edge["graph"]["edges"][0]["id"].as_u64().unwrap_or(999_999);
+
+    let set_edge_prop = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH ()-[r]->() WHERE id(r) = $id SET r.`note` = $val RETURN r",
+                "params": { "id": new_eid, "val": "Systems" }
+            })),
+            "inspector edit edge property",
+        ),
+        "parse edge set prop",
+    );
+    assert_eq!(set_edge_prop["ok"], true);
+    assert_eq!(
+        set_edge_prop["graph"]["edges"][0]["properties"]["note"],
+        "Systems"
+    );
+
+    let del_edge = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH ()-[r]->() WHERE id(r) = $id DELETE r",
+                "params": { "id": new_eid }
+            })),
+            "inspector delete edge",
+        ),
+        "parse delete edge",
+    );
+    assert_eq!(del_edge["ok"], true);
+    assert_eq!(del_edge["stats"]["edges_deleted"], 1);
+
+    let del_node = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH (n) WHERE id(n) = $id DETACH DELETE n",
+                "params": { "id": new_nid }
+            })),
+            "inspector detach delete node",
+        ),
+        "parse delete node",
+    );
+    assert_eq!(del_node["ok"], true);
+    assert_eq!(del_node["stats"]["nodes_deleted"], 1);
+
+    server.shutdown();
+}

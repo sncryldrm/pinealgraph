@@ -55,8 +55,12 @@ pub struct CliArgs {
     pub exec: Option<String>,
 
     /// Print the physical query plan instead of executing (requires `--exec`).
-    #[arg(long, requires = "exec")]
+    #[arg(long, requires = "exec", conflicts_with = "profile")]
     pub explain: bool,
+
+    /// Execute `--exec` queries with per-operator profiling enabled (requires `--exec`).
+    #[arg(long, requires = "exec", conflicts_with = "explain")]
+    pub profile: bool,
 }
 
 impl CliArgs {
@@ -87,6 +91,7 @@ mod tests {
         assert_eq!(args.fsync, FsyncArg::On);
         assert_eq!(args.exec, None);
         assert!(!args.explain);
+        assert!(!args.profile);
         assert_eq!(args.storage_config(), StorageConfig::in_memory());
     }
 
@@ -106,6 +111,7 @@ mod tests {
         assert_eq!(args.fsync, FsyncArg::Off);
         assert_eq!(args.exec.as_deref(), Some("MATCH (n) RETURN n"));
         assert!(args.explain);
+        assert!(!args.profile);
         assert_eq!(
             args.storage_config(),
             StorageConfig::persistent("/tmp/test.wal", SyncMode::Buffered)
@@ -113,8 +119,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_exec_with_profile_flag() {
+        let args = parse_ok(&[
+            "graph-cli",
+            "--exec",
+            "MATCH (n) RETURN n",
+            "--profile",
+        ]);
+        assert_eq!(args.exec.as_deref(), Some("MATCH (n) RETURN n"));
+        assert!(!args.explain);
+        assert!(args.profile);
+    }
+
+    #[test]
     fn rejects_explain_without_exec() {
         let res = CliArgs::try_parse_from(["graph-cli", "--explain"]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn rejects_profile_without_exec() {
+        let res = CliArgs::try_parse_from(["graph-cli", "--profile"]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn rejects_explain_and_profile_together() {
+        let res = CliArgs::try_parse_from([
+            "graph-cli",
+            "--exec",
+            "MATCH (n) RETURN n",
+            "--explain",
+            "--profile",
+        ]);
         assert!(res.is_err());
     }
 

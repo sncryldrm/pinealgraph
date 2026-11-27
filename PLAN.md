@@ -94,3 +94,26 @@ Faz 1 dalları birleştirilip `cargo test --workspace` geçtikten sonra yürüt�
 - [x] **@verifier (Bağımsız Son Denetim)**:
   - `cargo test --workspace` ve `cargo clippy --workspace --all-targets -- -D warnings` sıfır hata/uyarı (112 passed, 0 failed, 0 ignored)
   - Sıfır yasaklı desen (`unwrap`/`expect`/`unsafe`/`Rc`/`RefCell`/`Arc<RwLock>`/`Arc<Mutex>`) ve tüm yeni özellik/skill/benchmark kapısı onayı
+
+---
+
+## Faz 5: Streaming Agregasyon, WAL Compaction, İleri Cypher & Graph Studio UI v2
+- [x] **Wave 5.0 (Koordinatör Bariyeri)**:
+  - `graph-core` içine `CompactionStats` ve `GraphStore::compact_wal()` sözleşmesinin eklenmesi
+- [x] **@storage-v2 (`crates/graph-storage`) — Kalıcı İndeksler & Atomik WAL Compaction**:
+  - WAL tag `16 = CreatePropertyIndex`, `17 = DropPropertyIndex`, `18 = AdvanceNextIds` ile ikincil indekslerin restart sonrası otomatik korunması
+  - Crash-safe atomik `compact_wal()` (geçici WAL + `sync_data` + atomik `rename` + tombstoned ID koruması) ve kapsamlı kurtarma testleri
+- [x] **@cypher-v2 (`crates/graph-cypher`) — Parametreler, `PROFILE`, `FOREACH`, `CALL`, `SHOW`, Map Projection, `REDUCE`**:
+  - `$param`, `PROFILE`, `FOREACH`, `CALL { ... }`, `SHOW INDEXES`/`LABELS`/`RELATIONSHIP TYPES`, `allShortestPaths(...)`, Map Projection (`p { .a, b: expr }`), `REDUCE(acc = init, x IN xs | expr)`, üs operatörü `^`
+  - Kapsamlı lexer & parser testleri
+- [x] **@engine-v2 (`crates/graph-engine`) — Streaming Agregasyon, `UNWIND` Limit Pushdown & İleri Yürütücü**:
+  - Sıfır-satır-klonlu streaming push `Aggregate` (`WITH + Aggregation` 5x–10x hızlanma hedefi), `Unwind` `early_limit` pushdown (`~3x` hızlanma hedefi) ve derlenmiş regex önbelleği
+  - `execute_with_params`, gerçek satır/süre ölçen `PROFILE`, `FOREACH`, `CALL { ... }`, `SHOW *`, `allShortestPaths`, Map Projection, `REDUCE`, `^` ve ek matematik/istatistik fonksiyonları (`stDev`, `percentileDisc`, `percentileCont`, `to*OrNull`, `isEmpty`, `e`/`pi`/`log`/`log10`/`exp`/`sin`/`cos`/`tan`)
+- [x] **@studio-v2 (`crates/graph-studio`) & CLI (`crates/graph-cli`)**:
+  - `POST /api/profile`, `POST /api/compact`, `$params` JSON çekmecesi, çift tıklamayla komşu genişletme, Inspector içinden görsel düğüm/kenar ekleme-düzenleme-silme, PNG/CSV/JSON dışa aktarma, aranabilir Cypher Referans modalı, iyileştirilmiş eğri kenar etiketi okunurluğu, yeni hazır sorgular
+  - `graph-cli` `:compact` meta komutu ve kalıcı indeks + compaction e2e testleri
+- [x] **@bench-v2 (`crates/graph-bench`, `benchmarks/`) — Canlı Neo4j 5 CE Optimizasyon Doğrulaması**:
+  - Yeni senaryolar (`WAL Compaction`, `allShortestPaths`, `REDUCE`, `Map Projection`) + canlı `Neo4j 5.26.33` kıyaslamasında `WITH + Aggregation` ve `UNWIND + CASE` hızlanmalarının ölçülmesi
+- [x] **Görsel Tarayıcı Doğrulaması, Skill Güncelleme & `@verifier-v2` Son Denetimi**:
+  - Canlı tarayıcıda Studio UI v2 doğrulaması (6/6 PASS, 0 konsol hatası) + sunucunun `http://127.0.0.1:7475` üzerinde hazır bırakılması
+  - 4 `.agent/skills/*/SKILL.md` dosyası, `docs/ARCHITECTURE.md` ve `PLAN.md` güncellemesi + bağımsız `@verifier-v2` onayı (147 passed, 0 failed, 0 clippy warnings)

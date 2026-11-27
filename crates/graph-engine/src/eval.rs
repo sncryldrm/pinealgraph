@@ -1,16 +1,37 @@
 //! Runtime row representation, zero-allocation expression evaluation, canonical `DistinctKey`,
 //! and all Cypher built-in scalar, entity, path, list, string, and math functions.
 
-use crate::executor::Executor;
+use crate::executor::{ExecutionConfig, Executor};
 use crate::plan::{
-    is_aggregate_function_name, PlanBinaryOp, PlanExpr, PlanListPredicateKind, PlanUnaryOp, Planner,
+    is_aggregate_function_name, PlanBinaryOp, PlanExpr, PlanListPredicateKind,
+    PlanMapProjectionItem, PlanUnaryOp, Planner,
 };
-use crate::result::EvalValue;
+use crate::result::{EvalValue, QueryParams};
 use graph_core::{EdgeId, GraphError, GraphStore, NodeId, PropertyValue, Result};
 use regex::Regex;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Per-execution runtime context holding query parameters, executor config, and a lock-free
+/// compiled regex cache (eliminating repeated `Regex::new` compilation across scanned rows).
+#[derive(Debug)]
+pub(crate) struct ExecCtx<'a> {
+    pub(crate) params: &'a QueryParams,
+    pub(crate) regex_cache: HashMap<String, Regex>,
+    pub(crate) config: ExecutionConfig,
+}
+
+impl<'a> ExecCtx<'a> {
+    #[inline]
+    pub(crate) fn new(params: &'a QueryParams, config: ExecutionConfig) -> Self {
+        Self {
+            params,
+            regex_cache: HashMap::new(),
+            config,
+        }
+    }
+}
 
 /// Stack-inline edge-isomorphism tracker avoiding heap allocations for up to 4 hops.
 #[derive(Debug, Clone)]
@@ -39,7 +60,12 @@ impl UsedEdges {
 
     #[inline]
     pub(crate) fn contains(&self, id: EdgeId) -> bool {
-        self.inline[..usize::from(self.inline_len)].contains(&id) || self.overflow.contains(&id)
+        let il = usize::from(self.inline_len);
+        if il == 0 {
+            return false;
+        }
+        self.inline[..il].contains(&id)
+            || (!self.overflow.is_empty() && self.overflow.contains(&id))
     }
 
     #[inline]
@@ -198,7 +224,7 @@ pub(crate) enum DistinctKey {
 }
 
 impl DistinctKey {
-    fn from_property(v: &PropertyValue) -> Self {
+    pub(crate) fn from_property(v: &PropertyValue) -> Self {
         match v {
             PropertyValue::Null => Self::Null,
             PropertyValue::Bool(b) => Self::Bool(*b),
@@ -227,7 +253,7 @@ impl DistinctKey {
     }
 }
 
-fn canonical_float(v: f64) -> CanonicalNumber {
+pub(crate) fn canonical_float(v: f64) -> CanonicalNumber {
     if v.is_nan() {
         return CanonicalNumber::FloatBits(f64::NAN.to_bits());
     }
@@ -297,8 +323,9 @@ pub(crate) fn eval_expr_scalar<S: GraphStore>(
     store: &S,
     row: &ExecRow,
     expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<PropertyValue> {
-    eval_to_property_value(eval_expr(store, row, expr)?)
+    eval_to_property_value(eval_expr(store, row, expr, ctx)?)
 }
 
 /// Evaluates a `SKIP` or `LIMIT` expression into a non-negative `usize`.
@@ -306,9 +333,10 @@ pub(crate) fn eval_non_negative_usize<S: GraphStore>(
     store: &S,
     expr: &PlanExpr,
     clause_name: &str,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<usize> {
     let empty = ExecRow::default();
-    let val = eval_expr(store, &empty, expr)?;
+    let val = eval_expr(store, &empty, expr, ctx)?;
     match val {
         EvalValue::Scalar(PropertyValue::Int(n)) => {
             if n < 0 {
@@ -325,18 +353,20 @@ pub(crate) fn eval_non_negative_usize<S: GraphStore>(
     }
 }
 
-enum BorrowedScalar<'a> {
+pub(crate) enum BorrowedScalar<'a> {
     Null,
     Ref(&'a PropertyValue),
 }
 
-/// Allocation-free borrow of `Literal` or `var.prop` directly from `store` or `PlanExpr`,
-/// eliminating heap clones in hot comparison predicates (e.g. `a.city = 'Istanbul'`).
+/// Allocation-free borrow of `Literal`, `$param`, scalar `Variable`, or `var.prop` directly
+/// from `store`, `row`, `params`, or `PlanExpr`, eliminating heap clones in hot predicates
+/// and streaming aggregations.
 #[inline]
-fn try_borrow_scalar<'a, S: GraphStore>(
+pub(crate) fn try_borrow_scalar<'a, S: GraphStore>(
     store: &'a S,
     row: &'a ExecRow,
     expr: &'a PlanExpr,
+    params: &'a QueryParams,
 ) -> Result<Option<BorrowedScalar<'a>>> {
     match expr {
         PlanExpr::Literal(v) => {
@@ -344,6 +374,31 @@ fn try_borrow_scalar<'a, S: GraphStore>(
                 Ok(Some(BorrowedScalar::Null))
             } else {
                 Ok(Some(BorrowedScalar::Ref(v)))
+            }
+        }
+        PlanExpr::Parameter(name) => {
+            let v = params.get(name).ok_or_else(|| {
+                GraphError::Execution(format!("missing query parameter: ${name}"))
+            })?;
+            if v.is_null() {
+                Ok(Some(BorrowedScalar::Null))
+            } else {
+                Ok(Some(BorrowedScalar::Ref(v)))
+            }
+        }
+        PlanExpr::Variable(var) => {
+            let Some(binding) = row.get(var) else {
+                return Ok(None);
+            };
+            match binding {
+                BindingValue::Eval(EvalValue::Scalar(p)) => {
+                    if p.is_null() {
+                        Ok(Some(BorrowedScalar::Null))
+                    } else {
+                        Ok(Some(BorrowedScalar::Ref(p)))
+                    }
+                }
+                _ => Ok(None),
             }
         }
         PlanExpr::Property { expr: target, key } => {
@@ -396,14 +451,167 @@ fn try_borrow_scalar<'a, S: GraphStore>(
     }
 }
 
-/// Evaluates a `PlanExpr` in the context of `store` and `row` following Cypher three-valued semantics.
+/// Allocation-free boolean predicate evaluator avoiding 88-byte `EvalValue` return moves
+/// on hot `Filter` and fused `Expand.post_filter` paths while preserving exact Cypher 3VL.
+#[inline]
+pub(crate) fn eval_predicate<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<bool> {
+    match expr {
+        PlanExpr::Binary { left, op, right } => match op {
+            PlanBinaryOp::And => {
+                if is_guaranteed_bool_or_null(left) && is_guaranteed_bool_or_null(right) {
+                    if !eval_predicate(store, row, left, ctx)? {
+                        return Ok(false);
+                    }
+                    return eval_predicate(store, row, right, ctx);
+                }
+                Ok(eval_expr(store, row, expr, ctx)?.as_bool() == Some(true))
+            }
+            PlanBinaryOp::Eq
+            | PlanBinaryOp::Neq
+            | PlanBinaryOp::Lt
+            | PlanBinaryOp::Lte
+            | PlanBinaryOp::Gt
+            | PlanBinaryOp::Gte
+            | PlanBinaryOp::Contains
+            | PlanBinaryOp::StartsWith
+            | PlanBinaryOp::EndsWith
+            | PlanBinaryOp::RegexMatch => {
+                let params = ctx.params;
+                if let (Some(lb), Some(rb)) = (
+                    try_borrow_scalar(store, row, left, params)?,
+                    try_borrow_scalar(store, row, right, params)?,
+                ) {
+                    return eval_borrowed_predicate(lb, *op, rb, ctx);
+                }
+                Ok(eval_expr(store, row, expr, ctx)?.as_bool() == Some(true))
+            }
+            _ => Ok(eval_expr(store, row, expr, ctx)?.as_bool() == Some(true)),
+        },
+        PlanExpr::IsNull {
+            expr: inner,
+            negated,
+        } => {
+            if let Some(borrowed) = try_borrow_scalar(store, row, inner, ctx.params)? {
+                let is_null = matches!(borrowed, BorrowedScalar::Null);
+                return Ok(if *negated { !is_null } else { is_null });
+            }
+            let val = eval_expr(store, row, inner, ctx)?;
+            let is_null = val.is_null();
+            Ok(if *negated { !is_null } else { is_null })
+        }
+        PlanExpr::HasLabel {
+            expr: target,
+            label,
+        } => {
+            if let PlanExpr::Variable(var) = target.as_ref() {
+                if let Some(BindingValue::Node(nid)) = row.get(var) {
+                    let node = store
+                        .get_node(*nid)
+                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    return Ok(node.has_label(label));
+                }
+            }
+            Ok(eval_expr(store, row, expr, ctx)?.as_bool() == Some(true))
+        }
+        _ => Ok(eval_expr(store, row, expr, ctx)?.as_bool() == Some(true)),
+    }
+}
+
+#[inline]
+fn is_guaranteed_bool_or_null(expr: &PlanExpr) -> bool {
+    match expr {
+        PlanExpr::Binary {
+            op:
+                PlanBinaryOp::Eq
+                | PlanBinaryOp::Neq
+                | PlanBinaryOp::Lt
+                | PlanBinaryOp::Lte
+                | PlanBinaryOp::Gt
+                | PlanBinaryOp::Gte
+                | PlanBinaryOp::Contains
+                | PlanBinaryOp::StartsWith
+                | PlanBinaryOp::EndsWith
+                | PlanBinaryOp::RegexMatch,
+            ..
+        }
+        | PlanExpr::IsNull { .. }
+        | PlanExpr::HasLabel { .. } => true,
+        PlanExpr::Binary {
+            left,
+            op: PlanBinaryOp::And,
+            right,
+        } => is_guaranteed_bool_or_null(left) && is_guaranteed_bool_or_null(right),
+        _ => false,
+    }
+}
+
+#[inline]
+fn eval_borrowed_predicate(
+    lhs: BorrowedScalar<'_>,
+    op: PlanBinaryOp,
+    rhs: BorrowedScalar<'_>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<bool> {
+    let (BorrowedScalar::Ref(a), BorrowedScalar::Ref(b)) = (lhs, rhs) else {
+        return Ok(false);
+    };
+    match op {
+        PlanBinaryOp::Eq => Ok(a.eq_cypher(b) == Some(true)),
+        PlanBinaryOp::Neq => Ok(a.eq_cypher(b) == Some(false)),
+        PlanBinaryOp::Lt | PlanBinaryOp::Lte | PlanBinaryOp::Gt | PlanBinaryOp::Gte => {
+            let Some(ord) = a.partial_cmp_cypher(b) else {
+                return Ok(false);
+            };
+            Ok(match op {
+                PlanBinaryOp::Lt => ord == Ordering::Less,
+                PlanBinaryOp::Lte => matches!(ord, Ordering::Less | Ordering::Equal),
+                PlanBinaryOp::Gt => ord == Ordering::Greater,
+                PlanBinaryOp::Gte => matches!(ord, Ordering::Greater | Ordering::Equal),
+                _ => false,
+            })
+        }
+        PlanBinaryOp::Contains | PlanBinaryOp::StartsWith | PlanBinaryOp::EndsWith => {
+            let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) else {
+                return Ok(false);
+            };
+            Ok(match op {
+                PlanBinaryOp::Contains => sa.contains(sb),
+                PlanBinaryOp::StartsWith => sa.starts_with(sb),
+                PlanBinaryOp::EndsWith => sa.ends_with(sb),
+                _ => false,
+            })
+        }
+        PlanBinaryOp::RegexMatch => {
+            let (Some(sa), Some(pattern)) = (a.as_str(), b.as_str()) else {
+                return Ok(false);
+            };
+            eval_regex_strs_bool(sa, pattern, ctx)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Evaluates a `PlanExpr` in the context of `store`, `row`, and `ctx` following Cypher three-valued semantics.
 pub(crate) fn eval_expr<S: GraphStore>(
     store: &S,
     row: &ExecRow,
     expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     match expr {
         PlanExpr::Literal(v) => Ok(EvalValue::Scalar(v.clone())),
+
+        PlanExpr::Parameter(name) => ctx
+            .params
+            .get(name)
+            .cloned()
+            .map(EvalValue::Scalar)
+            .ok_or_else(|| GraphError::Execution(format!("missing query parameter: ${name}"))),
 
         PlanExpr::Variable(name) => {
             let binding = row
@@ -460,7 +668,7 @@ pub(crate) fn eval_expr<S: GraphStore>(
                 }
             }
 
-            let val = eval_expr(store, row, target)?;
+            let val = eval_expr(store, row, target, ctx)?;
             match val {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Node(n) => Ok(n
@@ -482,7 +690,7 @@ pub(crate) fn eval_expr<S: GraphStore>(
         PlanExpr::List(items) => {
             let mut vals = Vec::with_capacity(items.len());
             for item in items {
-                vals.push(eval_expr(store, row, item)?);
+                vals.push(eval_expr(store, row, item, ctx)?);
             }
             Ok(EvalValue::from_list(vals))
         }
@@ -490,28 +698,28 @@ pub(crate) fn eval_expr<S: GraphStore>(
         PlanExpr::Map(entries) => {
             let mut map = BTreeMap::new();
             for (k, v_expr) in entries {
-                let v = eval_expr(store, row, v_expr)?;
+                let v = eval_expr(store, row, v_expr, ctx)?;
                 map.insert(k.clone(), v);
             }
             Ok(EvalValue::Map(map))
         }
 
         PlanExpr::Unary { op, expr: inner } => {
-            let val = eval_expr(store, row, inner)?;
+            let val = eval_expr(store, row, inner, ctx)?;
             eval_unary(*op, val)
         }
 
-        PlanExpr::Binary { left, op, right } => eval_binary(store, row, left, *op, right),
+        PlanExpr::Binary { left, op, right } => eval_binary(store, row, left, *op, right, ctx),
 
         PlanExpr::IsNull {
             expr: inner,
             negated,
         } => {
-            if let Some(borrowed) = try_borrow_scalar(store, row, inner)? {
+            if let Some(borrowed) = try_borrow_scalar(store, row, inner, ctx.params)? {
                 let is_null = matches!(borrowed, BorrowedScalar::Null);
                 return Ok(EvalValue::from(if *negated { !is_null } else { is_null }));
             }
-            let val = eval_expr(store, row, inner)?;
+            let val = eval_expr(store, row, inner, ctx)?;
             let is_null = val.is_null();
             Ok(EvalValue::from(if *negated { !is_null } else { is_null }))
         }
@@ -542,7 +750,7 @@ pub(crate) fn eval_expr<S: GraphStore>(
                     };
                 }
             }
-            match eval_expr(store, row, target)? {
+            match eval_expr(store, row, target, ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Node(n) => Ok(EvalValue::from(n.has_label(label))),
                 other => Err(GraphError::TypeError(format!(
@@ -552,13 +760,20 @@ pub(crate) fn eval_expr<S: GraphStore>(
             }
         }
 
-        PlanExpr::Index { expr: target, index } => eval_index(store, row, target, index),
+        PlanExpr::Index { expr: target, index } => eval_index(store, row, target, index, ctx),
 
         PlanExpr::Slice {
             expr: target,
             start,
             end,
-        } => eval_slice(store, row, target, start.as_deref(), end.as_deref()),
+        } => eval_slice(
+            store,
+            row,
+            target,
+            start.as_deref(),
+            end.as_deref(),
+            ctx,
+        ),
 
         PlanExpr::Case {
             operand,
@@ -570,6 +785,7 @@ pub(crate) fn eval_expr<S: GraphStore>(
             operand.as_deref(),
             when_clauses,
             else_expr.as_deref(),
+            ctx,
         ),
 
         PlanExpr::ListComprehension {
@@ -584,6 +800,7 @@ pub(crate) fn eval_expr<S: GraphStore>(
             list,
             filter.as_deref(),
             map.as_deref(),
+            ctx,
         ),
 
         PlanExpr::ListPredicate {
@@ -591,19 +808,34 @@ pub(crate) fn eval_expr<S: GraphStore>(
             variable,
             list,
             predicate,
-        } => eval_list_predicate(store, row, *kind, variable, list, predicate),
+        } => eval_list_predicate(store, row, *kind, variable, list, predicate, ctx),
 
-        PlanExpr::ExistsPattern(pat) => eval_exists_pattern(store, row, pat),
+        PlanExpr::Reduce(red) => eval_reduce(
+            store,
+            row,
+            &red.accumulator,
+            &red.init,
+            &red.variable,
+            &red.list,
+            &red.expr,
+            ctx,
+        ),
+
+        PlanExpr::MapProjection { expr: base, items } => {
+            eval_map_projection(store, row, base, items, ctx)
+        }
+
+        PlanExpr::ExistsPattern(pat) => eval_exists_pattern(store, row, pat, ctx),
 
         PlanExpr::ExistsExpr(inner) => {
-            if let Some(borrowed) = try_borrow_scalar(store, row, inner)? {
+            if let Some(borrowed) = try_borrow_scalar(store, row, inner, ctx.params)? {
                 return Ok(EvalValue::from(!matches!(borrowed, BorrowedScalar::Null)));
             }
-            let val = eval_expr(store, row, inner)?;
+            let val = eval_expr(store, row, inner, ctx)?;
             Ok(EvalValue::from(!val.is_null()))
         }
 
-        PlanExpr::FunctionCall { name, args, .. } => eval_function(store, row, name, args),
+        PlanExpr::FunctionCall { name, args, .. } => eval_function(store, row, name, args, ctx),
 
         PlanExpr::CountStar => Err(GraphError::Execution(
             "COUNT(*) cannot be evaluated outside an Aggregate operator".to_owned(),
@@ -616,9 +848,10 @@ fn eval_index<S: GraphStore>(
     row: &ExecRow,
     target_expr: &PlanExpr,
     index_expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
-    let target = eval_expr(store, row, target_expr)?;
-    let index = eval_expr(store, row, index_expr)?;
+    let target = eval_expr(store, row, target_expr, ctx)?;
+    let index = eval_expr(store, row, index_expr, ctx)?;
     if target.is_null() || index.is_null() {
         return Ok(EvalValue::null());
     }
@@ -697,8 +930,9 @@ fn eval_slice<S: GraphStore>(
     target_expr: &PlanExpr,
     start_expr: Option<&PlanExpr>,
     end_expr: Option<&PlanExpr>,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
-    let target = eval_expr(store, row, target_expr)?;
+    let target = eval_expr(store, row, target_expr, ctx)?;
     if target.is_null() {
         return Ok(EvalValue::null());
     }
@@ -713,7 +947,7 @@ fn eval_slice<S: GraphStore>(
     let start_pos: usize = match start_expr {
         None => 0,
         Some(se) => {
-            let v = eval_expr(store, row, se)?;
+            let v = eval_expr(store, row, se, ctx)?;
             if v.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -731,7 +965,7 @@ fn eval_slice<S: GraphStore>(
     let end_pos: usize = match end_expr {
         None => items.len(),
         Some(ee) => {
-            let v = eval_expr(store, row, ee)?;
+            let v = eval_expr(store, row, ee, ctx)?;
             if v.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -758,30 +992,31 @@ fn eval_case<S: GraphStore>(
     operand: Option<&PlanExpr>,
     when_clauses: &[(PlanExpr, PlanExpr)],
     else_expr: Option<&PlanExpr>,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     if let Some(op_expr) = operand {
         // Simple CASE: CASE operand WHEN val THEN res ...
-        let op_val = eval_expr(store, row, op_expr)?;
+        let op_val = eval_expr(store, row, op_expr, ctx)?;
         if !op_val.is_null() {
             for (when_e, then_e) in when_clauses {
-                let w_val = eval_expr(store, row, when_e)?;
+                let w_val = eval_expr(store, row, when_e, ctx)?;
                 if op_val.eq_cypher(&w_val) == Some(true) {
-                    return eval_expr(store, row, then_e);
+                    return eval_expr(store, row, then_e, ctx);
                 }
             }
         }
     } else {
         // Searched CASE: CASE WHEN cond THEN res ...
         for (when_e, then_e) in when_clauses {
-            let w_val = eval_expr(store, row, when_e)?;
+            let w_val = eval_expr(store, row, when_e, ctx)?;
             if expect_bool_or_null(&w_val, "CASE WHEN")? == Some(true) {
-                return eval_expr(store, row, then_e);
+                return eval_expr(store, row, then_e, ctx);
             }
         }
     }
 
     match else_expr {
-        Some(el) => eval_expr(store, row, el),
+        Some(el) => eval_expr(store, row, el, ctx),
         None => Ok(EvalValue::null()),
     }
 }
@@ -793,8 +1028,9 @@ fn eval_list_comprehension<S: GraphStore>(
     list_expr: &PlanExpr,
     filter: Option<&PlanExpr>,
     map: Option<&PlanExpr>,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
-    let list_val = eval_expr(store, row, list_expr)?;
+    let list_val = eval_expr(store, row, list_expr, ctx)?;
     if list_val.is_null() {
         return Ok(EvalValue::null());
     }
@@ -815,13 +1051,13 @@ fn eval_list_comprehension<S: GraphStore>(
     for elem in items {
         inner_row.bindings[var_slot].1 = BindingValue::from_eval(elem.clone());
         if let Some(f) = filter {
-            let pass = eval_expr(store, &inner_row, f)?;
+            let pass = eval_expr(store, &inner_row, f, ctx)?;
             if expect_bool_or_null(&pass, "list comprehension WHERE")? != Some(true) {
                 continue;
             }
         }
         if let Some(m) = map {
-            out.push(eval_expr(store, &inner_row, m)?);
+            out.push(eval_expr(store, &inner_row, m, ctx)?);
         } else {
             out.push(elem);
         }
@@ -830,6 +1066,7 @@ fn eval_list_comprehension<S: GraphStore>(
     Ok(EvalValue::from_list(out))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_list_predicate<S: GraphStore>(
     store: &S,
     row: &ExecRow,
@@ -837,8 +1074,9 @@ fn eval_list_predicate<S: GraphStore>(
     variable: &str,
     list_expr: &PlanExpr,
     predicate: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
-    let list_val = eval_expr(store, row, list_expr)?;
+    let list_val = eval_expr(store, row, list_expr, ctx)?;
     if list_val.is_null() {
         return Ok(EvalValue::null());
     }
@@ -860,7 +1098,7 @@ fn eval_list_predicate<S: GraphStore>(
 
     for elem in items {
         inner_row.bindings[var_slot].1 = BindingValue::from_eval(elem);
-        let val = eval_expr(store, &inner_row, predicate)?;
+        let val = eval_expr(store, &inner_row, predicate, ctx)?;
         let cond = expect_bool_or_null(&val, &kind.to_string())?;
         match kind {
             PlanListPredicateKind::All => match cond {
@@ -923,10 +1161,211 @@ fn eval_list_predicate<S: GraphStore>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_reduce<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    accumulator: &str,
+    init_expr: &PlanExpr,
+    variable: &str,
+    list_expr: &PlanExpr,
+    step_expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<EvalValue> {
+    let list_val = eval_expr(store, row, list_expr, ctx)?;
+    if list_val.is_null() {
+        return Ok(EvalValue::null());
+    }
+    let Some(items) = list_val.to_list_items() else {
+        return Err(GraphError::TypeError(format!(
+            "REDUCE() expects a List, got {}",
+            list_val.type_name()
+        )));
+    };
+
+    let init_val = eval_expr(store, row, init_expr, ctx)?;
+    if items.is_empty() {
+        return Ok(init_val);
+    }
+
+    let mut inner_row = row.clone_bindings_only();
+    let acc_slot = inner_row.bindings.len();
+    inner_row
+        .bindings
+        .push((accumulator.to_owned(), BindingValue::from_eval(init_val)));
+    let var_slot = inner_row.bindings.len();
+    inner_row
+        .bindings
+        .push((variable.to_owned(), BindingValue::Eval(EvalValue::null())));
+
+    for elem in items {
+        inner_row.bindings[var_slot].1 = BindingValue::from_eval(elem);
+        let next = eval_expr(store, &inner_row, step_expr, ctx)?;
+        inner_row.bindings[acc_slot].1 = BindingValue::from_eval(next);
+    }
+
+    materialize_binding(store, &inner_row.bindings[acc_slot].1)
+}
+
+fn eval_map_projection<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    base_expr: &PlanExpr,
+    items: &[PlanMapProjectionItem],
+    ctx: &mut ExecCtx<'_>,
+) -> Result<EvalValue> {
+    // Zero-clone fast path when projecting directly off a bound node or relationship variable.
+    if let PlanExpr::Variable(var) = base_expr {
+        if let Some(binding) = row.get(var) {
+            match binding {
+                BindingValue::Node(nid) => {
+                    let node = store
+                        .get_node(*nid)
+                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    let mut out = BTreeMap::new();
+                    for item in items {
+                        match item {
+                            PlanMapProjectionItem::AllProperties => {
+                                for (k, v) in &node.properties {
+                                    out.insert(k.clone(), EvalValue::Scalar(v.clone()));
+                                }
+                            }
+                            PlanMapProjectionItem::Property(key) => {
+                                let v = node
+                                    .property(key)
+                                    .cloned()
+                                    .map_or_else(EvalValue::null, EvalValue::Scalar);
+                                out.insert(key.clone(), v);
+                            }
+                            PlanMapProjectionItem::Entry { key, value } => {
+                                let v = eval_expr(store, row, value, ctx)?;
+                                out.insert(key.clone(), v);
+                            }
+                        }
+                    }
+                    return Ok(EvalValue::Map(out));
+                }
+                BindingValue::Edge(eid) => {
+                    let edge = store
+                        .get_edge(*eid)
+                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    let mut out = BTreeMap::new();
+                    for item in items {
+                        match item {
+                            PlanMapProjectionItem::AllProperties => {
+                                for (k, v) in &edge.properties {
+                                    out.insert(k.clone(), EvalValue::Scalar(v.clone()));
+                                }
+                            }
+                            PlanMapProjectionItem::Property(key) => {
+                                let v = edge
+                                    .property(key)
+                                    .cloned()
+                                    .map_or_else(EvalValue::null, EvalValue::Scalar);
+                                out.insert(key.clone(), v);
+                            }
+                            PlanMapProjectionItem::Entry { key, value } => {
+                                let v = eval_expr(store, row, value, ctx)?;
+                                out.insert(key.clone(), v);
+                            }
+                        }
+                    }
+                    return Ok(EvalValue::Map(out));
+                }
+                BindingValue::Eval(EvalValue::Scalar(PropertyValue::Null)) => {
+                    return Ok(EvalValue::null());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let base = eval_expr(store, row, base_expr, ctx)?;
+    if base.is_null() {
+        return Ok(EvalValue::null());
+    }
+    match base {
+        EvalValue::Node(node) => {
+            let mut out = BTreeMap::new();
+            for item in items {
+                match item {
+                    PlanMapProjectionItem::AllProperties => {
+                        for (k, v) in &node.properties {
+                            out.insert(k.clone(), EvalValue::Scalar(v.clone()));
+                        }
+                    }
+                    PlanMapProjectionItem::Property(key) => {
+                        let v = node
+                            .property(key)
+                            .cloned()
+                            .map_or_else(EvalValue::null, EvalValue::Scalar);
+                        out.insert(key.clone(), v);
+                    }
+                    PlanMapProjectionItem::Entry { key, value } => {
+                        let v = eval_expr(store, row, value, ctx)?;
+                        out.insert(key.clone(), v);
+                    }
+                }
+            }
+            Ok(EvalValue::Map(out))
+        }
+        EvalValue::Edge(edge) => {
+            let mut out = BTreeMap::new();
+            for item in items {
+                match item {
+                    PlanMapProjectionItem::AllProperties => {
+                        for (k, v) in &edge.properties {
+                            out.insert(k.clone(), EvalValue::Scalar(v.clone()));
+                        }
+                    }
+                    PlanMapProjectionItem::Property(key) => {
+                        let v = edge
+                            .property(key)
+                            .cloned()
+                            .map_or_else(EvalValue::null, EvalValue::Scalar);
+                        out.insert(key.clone(), v);
+                    }
+                    PlanMapProjectionItem::Entry { key, value } => {
+                        let v = eval_expr(store, row, value, ctx)?;
+                        out.insert(key.clone(), v);
+                    }
+                }
+            }
+            Ok(EvalValue::Map(out))
+        }
+        EvalValue::Map(map) => {
+            let mut out = BTreeMap::new();
+            for item in items {
+                match item {
+                    PlanMapProjectionItem::AllProperties => {
+                        for (k, v) in &map {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    PlanMapProjectionItem::Property(key) => {
+                        let v = map.get(key).cloned().unwrap_or_else(EvalValue::null);
+                        out.insert(key.clone(), v);
+                    }
+                    PlanMapProjectionItem::Entry { key, value } => {
+                        let v = eval_expr(store, row, value, ctx)?;
+                        out.insert(key.clone(), v);
+                    }
+                }
+            }
+            Ok(EvalValue::Map(out))
+        }
+        other => Err(GraphError::TypeError(format!(
+            "map projection expects Node, Relationship, or Map, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 fn eval_exists_pattern<S: GraphStore>(
     store: &S,
     row: &ExecRow,
     pat: &crate::plan::PatternSpec,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     let mut bound_vars = BTreeSet::new();
     for (k, _) in &row.bindings {
@@ -934,8 +1373,8 @@ fn eval_exists_pattern<S: GraphStore>(
             bound_vars.insert(k.clone());
         }
     }
-    let probe_plan = Planner::new().plan_exists_probe(store, pat, &bound_vars)?;
-    let found = Executor::new().probe_exists(store, &probe_plan, row)?;
+    let probe_plan = Planner::new().plan_exists_probe(store, pat, &bound_vars, ctx.params)?;
+    let found = Executor::with_config(ctx.config).probe_exists(store, &probe_plan, row, ctx)?;
     Ok(EvalValue::from(found))
 }
 
@@ -990,15 +1429,16 @@ fn eval_binary<S: GraphStore>(
     left_expr: &PlanExpr,
     op: PlanBinaryOp,
     right_expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     // Three-valued short-circuit boolean logic.
     match op {
         PlanBinaryOp::And => {
-            let l = expect_bool_or_null(&eval_expr(store, row, left_expr)?, "AND")?;
+            let l = expect_bool_or_null(&eval_expr(store, row, left_expr, ctx)?, "AND")?;
             if l == Some(false) {
                 return Ok(EvalValue::from(false));
             }
-            let r = expect_bool_or_null(&eval_expr(store, row, right_expr)?, "AND")?;
+            let r = expect_bool_or_null(&eval_expr(store, row, right_expr, ctx)?, "AND")?;
             return Ok(match (l, r) {
                 (Some(true), Some(true)) => EvalValue::from(true),
                 (Some(false), _) | (_, Some(false)) => EvalValue::from(false),
@@ -1006,11 +1446,11 @@ fn eval_binary<S: GraphStore>(
             });
         }
         PlanBinaryOp::Or => {
-            let l = expect_bool_or_null(&eval_expr(store, row, left_expr)?, "OR")?;
+            let l = expect_bool_or_null(&eval_expr(store, row, left_expr, ctx)?, "OR")?;
             if l == Some(true) {
                 return Ok(EvalValue::from(true));
             }
-            let r = expect_bool_or_null(&eval_expr(store, row, right_expr)?, "OR")?;
+            let r = expect_bool_or_null(&eval_expr(store, row, right_expr, ctx)?, "OR")?;
             return Ok(match (l, r) {
                 (Some(true), _) | (_, Some(true)) => EvalValue::from(true),
                 (Some(false), Some(false)) => EvalValue::from(false),
@@ -1018,8 +1458,8 @@ fn eval_binary<S: GraphStore>(
             });
         }
         PlanBinaryOp::Xor => {
-            let l = expect_bool_or_null(&eval_expr(store, row, left_expr)?, "XOR")?;
-            let r = expect_bool_or_null(&eval_expr(store, row, right_expr)?, "XOR")?;
+            let l = expect_bool_or_null(&eval_expr(store, row, left_expr, ctx)?, "XOR")?;
+            let r = expect_bool_or_null(&eval_expr(store, row, right_expr, ctx)?, "XOR")?;
             return Ok(match (l, r) {
                 (Some(a), Some(b)) => EvalValue::from(a ^ b),
                 _ => EvalValue::null(),
@@ -1028,7 +1468,7 @@ fn eval_binary<S: GraphStore>(
         _ => {}
     }
 
-    // Zero-allocation fast path for scalar comparisons & string predicates on `var.prop` / literals.
+    // Zero-allocation fast path for scalar comparisons & string predicates on `var.prop` / literals / `$param`.
     if matches!(
         op,
         PlanBinaryOp::Eq
@@ -1042,16 +1482,17 @@ fn eval_binary<S: GraphStore>(
             | PlanBinaryOp::EndsWith
             | PlanBinaryOp::RegexMatch
     ) {
+        let params = ctx.params;
         if let (Some(lb), Some(rb)) = (
-            try_borrow_scalar(store, row, left_expr)?,
-            try_borrow_scalar(store, row, right_expr)?,
+            try_borrow_scalar(store, row, left_expr, params)?,
+            try_borrow_scalar(store, row, right_expr, params)?,
         ) {
-            return eval_borrowed_comparison(lb, op, rb);
+            return eval_borrowed_comparison(lb, op, rb, ctx);
         }
     }
 
-    let lhs = eval_expr(store, row, left_expr)?;
-    let rhs = eval_expr(store, row, right_expr)?;
+    let lhs = eval_expr(store, row, left_expr, ctx)?;
+    let rhs = eval_expr(store, row, right_expr, ctx)?;
 
     match op {
         PlanBinaryOp::Eq => Ok(match lhs.eq_cypher(&rhs) {
@@ -1081,7 +1522,7 @@ fn eval_binary<S: GraphStore>(
             };
             Ok(EvalValue::from(matched))
         }
-        PlanBinaryOp::RegexMatch => eval_regex_match(&lhs, &rhs),
+        PlanBinaryOp::RegexMatch => eval_regex_match(&lhs, &rhs, ctx),
         PlanBinaryOp::In => eval_in(&lhs, &rhs),
         PlanBinaryOp::Contains | PlanBinaryOp::StartsWith | PlanBinaryOp::EndsWith => {
             if lhs.is_null() || rhs.is_null() {
@@ -1103,6 +1544,7 @@ fn eval_binary<S: GraphStore>(
         PlanBinaryOp::Mul => eval_arithmetic_mul(&lhs, &rhs),
         PlanBinaryOp::Div => eval_arithmetic_div(&lhs, &rhs),
         PlanBinaryOp::Mod => eval_arithmetic_mod(&lhs, &rhs),
+        PlanBinaryOp::Pow => eval_arithmetic_pow(&lhs, &rhs),
         PlanBinaryOp::And | PlanBinaryOp::Or | PlanBinaryOp::Xor => Ok(EvalValue::null()),
     }
 }
@@ -1112,6 +1554,7 @@ fn eval_borrowed_comparison(
     lhs: BorrowedScalar<'_>,
     op: PlanBinaryOp,
     rhs: BorrowedScalar<'_>,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     let (BorrowedScalar::Ref(a), BorrowedScalar::Ref(b)) = (lhs, rhs) else {
         return Ok(EvalValue::null());
@@ -1154,27 +1597,38 @@ fn eval_borrowed_comparison(
             let (Some(sa), Some(pattern)) = (a.as_str(), b.as_str()) else {
                 return Ok(EvalValue::null());
             };
-            eval_regex_strs(sa, pattern)
+            eval_regex_strs(sa, pattern, ctx)
         }
         _ => Ok(EvalValue::null()),
     }
 }
 
-fn eval_regex_match(lhs: &EvalValue, rhs: &EvalValue) -> Result<EvalValue> {
+fn eval_regex_match(lhs: &EvalValue, rhs: &EvalValue, ctx: &mut ExecCtx<'_>) -> Result<EvalValue> {
     if lhs.is_null() || rhs.is_null() {
         return Ok(EvalValue::null());
     }
     let (Some(text), Some(pattern)) = (lhs.as_str(), rhs.as_str()) else {
         return Ok(EvalValue::null());
     };
-    eval_regex_strs(text, pattern)
+    eval_regex_strs(text, pattern, ctx)
 }
 
-fn eval_regex_strs(text: &str, pattern: &str) -> Result<EvalValue> {
+fn eval_regex_strs_bool(text: &str, pattern: &str, ctx: &mut ExecCtx<'_>) -> Result<bool> {
+    if let Some(re) = ctx.regex_cache.get(pattern) {
+        return Ok(re.is_match(text));
+    }
     let anchored = format!("^(?:{pattern})$");
     let re = Regex::new(&anchored)
         .map_err(|err| GraphError::Execution(format!("invalid regular expression `{pattern}`: {err}")))?;
-    Ok(EvalValue::from(re.is_match(text)))
+    let matched = re.is_match(text);
+    if ctx.regex_cache.len() < 256 {
+        ctx.regex_cache.insert(pattern.to_owned(), re);
+    }
+    Ok(matched)
+}
+
+fn eval_regex_strs(text: &str, pattern: &str, ctx: &mut ExecCtx<'_>) -> Result<EvalValue> {
+    Ok(EvalValue::from(eval_regex_strs_bool(text, pattern, ctx)?))
 }
 
 fn eval_in(lhs: &EvalValue, rhs: &EvalValue) -> Result<EvalValue> {
@@ -1437,11 +1891,41 @@ fn eval_arithmetic_mod(lhs: &EvalValue, rhs: &EvalValue) -> Result<EvalValue> {
     }
 }
 
+fn eval_arithmetic_pow(lhs: &EvalValue, rhs: &EvalValue) -> Result<EvalValue> {
+    if lhs.is_null() || rhs.is_null() {
+        return Ok(EvalValue::null());
+    }
+    let a = match lhs {
+        EvalValue::Scalar(PropertyValue::Int(i)) => *i as f64,
+        EvalValue::Scalar(PropertyValue::Float(f)) => *f,
+        other => {
+            return Err(GraphError::TypeError(format!(
+                "cannot apply `^` to {} and {}",
+                other.type_name(),
+                rhs.type_name()
+            )));
+        }
+    };
+    let b = match rhs {
+        EvalValue::Scalar(PropertyValue::Int(i)) => *i as f64,
+        EvalValue::Scalar(PropertyValue::Float(f)) => *f,
+        other => {
+            return Err(GraphError::TypeError(format!(
+                "cannot apply `^` to {} and {}",
+                lhs.type_name(),
+                other.type_name()
+            )));
+        }
+    };
+    Ok(EvalValue::from(a.powf(b)))
+}
+
 fn eval_function<S: GraphStore>(
     store: &S,
     row: &ExecRow,
     name: &str,
     args: &[PlanExpr],
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     if is_aggregate_function_name(name) {
         return Err(GraphError::Execution(format!(
@@ -1475,7 +1959,7 @@ fn eval_function<S: GraphStore>(
                     };
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Node(n) => Ok(EvalValue::from(n.id.as_u64() as i64)),
                 EvalValue::Edge(e) => Ok(EvalValue::from(e.id.as_u64() as i64)),
@@ -1508,7 +1992,7 @@ fn eval_function<S: GraphStore>(
                     };
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Node(n) => Ok(EvalValue::from(format!("node:{}", n.id.as_u64()))),
                 EvalValue::Edge(e) => Ok(EvalValue::from(format!("rel:{}", e.id.as_u64()))),
@@ -1534,7 +2018,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::Scalar(PropertyValue::List(list)));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Node(n) => {
                     let list = n.labels.into_iter().map(PropertyValue::String).collect();
@@ -1556,7 +2040,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::from(edge.rel_type.clone()));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Edge(e) => Ok(EvalValue::from(e.rel_type)),
                 other => Err(GraphError::TypeError(format!(
@@ -1598,7 +2082,7 @@ fn eval_function<S: GraphStore>(
                     }
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Node(n) => {
                     let keys = n
@@ -1657,7 +2141,7 @@ fn eval_function<S: GraphStore>(
                     }
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Node(n) => {
                     let map = n
@@ -1691,7 +2175,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::from(eids.len() as i64));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::List(items)) => {
                     Ok(EvalValue::from(items.len() as i64))
@@ -1707,6 +2191,27 @@ fn eval_function<S: GraphStore>(
                 ))),
             }
         }
+        "isempty" => {
+            expect_arity("isEmpty", args, 1)?;
+            if let PlanExpr::Variable(var) = &args[0] {
+                if let Some(BindingValue::EdgeList(eids)) = row.get(var) {
+                    return Ok(EvalValue::from(eids.is_empty()));
+                }
+            }
+            match eval_expr(store, row, &args[0], ctx)? {
+                EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
+                EvalValue::Scalar(PropertyValue::List(items)) => {
+                    Ok(EvalValue::from(items.is_empty()))
+                }
+                EvalValue::List(items) => Ok(EvalValue::from(items.is_empty())),
+                EvalValue::Scalar(PropertyValue::String(s)) => Ok(EvalValue::from(s.is_empty())),
+                EvalValue::Map(m) => Ok(EvalValue::from(m.is_empty())),
+                other => Err(GraphError::TypeError(format!(
+                    "isEmpty() expects List, String, or Map, got {}",
+                    other.type_name()
+                ))),
+            }
+        }
         "length" => {
             expect_arity("length", args, 1)?;
             if let PlanExpr::Variable(var) = &args[0] {
@@ -1714,7 +2219,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::from(eids.len() as i64));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Path { edges, .. } => Ok(EvalValue::from(edges.len() as i64)),
                 other => Err(GraphError::TypeError(format!(
@@ -1737,7 +2242,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::from_list(out));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Path { nodes, .. } => {
                     let mut out = Vec::with_capacity(nodes.len());
@@ -1769,7 +2274,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::from_list(out));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Path { edges, .. } => {
                     let mut out = Vec::with_capacity(edges.len());
@@ -1800,7 +2305,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::Node(node.clone()));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Edge(e) => {
                     let node = store
@@ -1827,7 +2332,7 @@ fn eval_function<S: GraphStore>(
                     return Ok(EvalValue::Node(node.clone()));
                 }
             }
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Edge(e) => {
                     let node = store
@@ -1845,7 +2350,7 @@ fn eval_function<S: GraphStore>(
         // --- List Functions ---
         "head" => {
             expect_arity("head", args, 1)?;
-            let val = eval_expr(store, row, &args[0])?;
+            let val = eval_expr(store, row, &args[0], ctx)?;
             if val.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -1865,7 +2370,7 @@ fn eval_function<S: GraphStore>(
         }
         "last" => {
             expect_arity("last", args, 1)?;
-            let val = eval_expr(store, row, &args[0])?;
+            let val = eval_expr(store, row, &args[0], ctx)?;
             if val.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -1885,7 +2390,7 @@ fn eval_function<S: GraphStore>(
         }
         "tail" => {
             expect_arity("tail", args, 1)?;
-            let val = eval_expr(store, row, &args[0])?;
+            let val = eval_expr(store, row, &args[0], ctx)?;
             if val.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -1914,10 +2419,10 @@ fn eval_function<S: GraphStore>(
         }
         "range" => {
             expect_arity_range("range", args, 2, 3)?;
-            let start_v = eval_expr(store, row, &args[0])?;
-            let end_v = eval_expr(store, row, &args[1])?;
+            let start_v = eval_expr(store, row, &args[0], ctx)?;
+            let end_v = eval_expr(store, row, &args[1], ctx)?;
             let step_v = if args.len() == 3 {
-                eval_expr(store, row, &args[2])?
+                eval_expr(store, row, &args[2], ctx)?
             } else {
                 EvalValue::from(1_i64)
             };
@@ -1968,7 +2473,7 @@ fn eval_function<S: GraphStore>(
         }
         "reverse" => {
             expect_arity("reverse", args, 1)?;
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::String(s)) => {
                     let rev: String = s.chars().rev().collect();
@@ -1995,7 +2500,7 @@ fn eval_function<S: GraphStore>(
                 ));
             }
             for arg in args {
-                let v = eval_expr(store, row, arg)?;
+                let v = eval_expr(store, row, arg, ctx)?;
                 if !v.is_null() {
                     return Ok(v);
                 }
@@ -2006,7 +2511,7 @@ fn eval_function<S: GraphStore>(
         // --- Type Conversion Functions ---
         "tointeger" => {
             expect_arity("toInteger", args, 1)?;
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i)),
                 EvalValue::Scalar(PropertyValue::Float(f)) => {
@@ -2039,9 +2544,36 @@ fn eval_function<S: GraphStore>(
                 ))),
             }
         }
+        "tointegerornull" => {
+            expect_arity("toIntegerOrNull", args, 1)?;
+            match eval_expr(store, row, &args[0], ctx)? {
+                EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i)),
+                EvalValue::Scalar(PropertyValue::Float(f)) if f.is_finite() => {
+                    Ok(EvalValue::from(f as i64))
+                }
+                EvalValue::Scalar(PropertyValue::Bool(b)) => {
+                    Ok(EvalValue::from(if b { 1_i64 } else { 0_i64 }))
+                }
+                EvalValue::Scalar(PropertyValue::String(s)) => {
+                    let trimmed = s.trim();
+                    if let Ok(i) = trimmed.parse::<i64>() {
+                        Ok(EvalValue::from(i))
+                    } else if let Ok(f) = trimmed.parse::<f64>() {
+                        if f.is_finite() {
+                            Ok(EvalValue::from(f as i64))
+                        } else {
+                            Ok(EvalValue::null())
+                        }
+                    } else {
+                        Ok(EvalValue::null())
+                    }
+                }
+                _ => Ok(EvalValue::null()),
+            }
+        }
         "tofloat" => {
             expect_arity("toFloat", args, 1)?;
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::Float(f)) => Ok(EvalValue::from(f)),
                 EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i as f64)),
@@ -2057,9 +2589,21 @@ fn eval_function<S: GraphStore>(
                 ))),
             }
         }
+        "tofloatornull" => {
+            expect_arity("toFloatOrNull", args, 1)?;
+            match eval_expr(store, row, &args[0], ctx)? {
+                EvalValue::Scalar(PropertyValue::Float(f)) => Ok(EvalValue::from(f)),
+                EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i as f64)),
+                EvalValue::Scalar(PropertyValue::String(s)) => match s.trim().parse::<f64>() {
+                    Ok(f) if f.is_finite() => Ok(EvalValue::from(f)),
+                    _ => Ok(EvalValue::null()),
+                },
+                _ => Ok(EvalValue::null()),
+            }
+        }
         "tostring" => {
             expect_arity("toString", args, 1)?;
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::String(s)) => Ok(EvalValue::from(s)),
                 EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i.to_string())),
@@ -2073,7 +2617,7 @@ fn eval_function<S: GraphStore>(
         }
         "toboolean" => {
             expect_arity("toBoolean", args, 1)?;
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::Bool(b)) => Ok(EvalValue::from(b)),
                 EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i != 0)),
@@ -2093,33 +2637,65 @@ fn eval_function<S: GraphStore>(
                 ))),
             }
         }
+        "tobooleanornull" => {
+            expect_arity("toBooleanOrNull", args, 1)?;
+            match eval_expr(store, row, &args[0], ctx)? {
+                EvalValue::Scalar(PropertyValue::Bool(b)) => Ok(EvalValue::from(b)),
+                EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i != 0)),
+                EvalValue::Scalar(PropertyValue::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.eq_ignore_ascii_case("true") {
+                        Ok(EvalValue::from(true))
+                    } else if trimmed.eq_ignore_ascii_case("false") {
+                        Ok(EvalValue::from(false))
+                    } else {
+                        Ok(EvalValue::null())
+                    }
+                }
+                _ => Ok(EvalValue::null()),
+            }
+        }
 
         // --- String Functions ---
         "tolower" => {
             expect_arity("toLower", args, 1)?;
-            eval_string_unary(store, row, &args[0], "toLower", |s| s.to_lowercase())
+            eval_string_unary(store, row, &args[0], "toLower", |s| s.to_lowercase(), ctx)
         }
         "toupper" => {
             expect_arity("toUpper", args, 1)?;
-            eval_string_unary(store, row, &args[0], "toUpper", |s| s.to_uppercase())
+            eval_string_unary(store, row, &args[0], "toUpper", |s| s.to_uppercase(), ctx)
         }
         "trim" => {
             expect_arity("trim", args, 1)?;
-            eval_string_unary(store, row, &args[0], "trim", |s| s.trim().to_owned())
+            eval_string_unary(store, row, &args[0], "trim", |s| s.trim().to_owned(), ctx)
         }
         "ltrim" => {
             expect_arity("ltrim", args, 1)?;
-            eval_string_unary(store, row, &args[0], "ltrim", |s| s.trim_start().to_owned())
+            eval_string_unary(
+                store,
+                row,
+                &args[0],
+                "ltrim",
+                |s| s.trim_start().to_owned(),
+                ctx,
+            )
         }
         "rtrim" => {
             expect_arity("rtrim", args, 1)?;
-            eval_string_unary(store, row, &args[0], "rtrim", |s| s.trim_end().to_owned())
+            eval_string_unary(
+                store,
+                row,
+                &args[0],
+                "rtrim",
+                |s| s.trim_end().to_owned(),
+                ctx,
+            )
         }
         "replace" => {
             expect_arity("replace", args, 3)?;
-            let orig = eval_expr(store, row, &args[0])?;
-            let search = eval_expr(store, row, &args[1])?;
-            let repl = eval_expr(store, row, &args[2])?;
+            let orig = eval_expr(store, row, &args[0], ctx)?;
+            let search = eval_expr(store, row, &args[1], ctx)?;
+            let repl = eval_expr(store, row, &args[2], ctx)?;
             if orig.is_null() || search.is_null() || repl.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -2133,8 +2709,8 @@ fn eval_function<S: GraphStore>(
         }
         "split" => {
             expect_arity("split", args, 2)?;
-            let orig = eval_expr(store, row, &args[0])?;
-            let delim = eval_expr(store, row, &args[1])?;
+            let orig = eval_expr(store, row, &args[0], ctx)?;
+            let delim = eval_expr(store, row, &args[1], ctx)?;
             if orig.is_null() || delim.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -2151,10 +2727,10 @@ fn eval_function<S: GraphStore>(
         }
         "substring" => {
             expect_arity_range("substring", args, 2, 3)?;
-            let orig = eval_expr(store, row, &args[0])?;
-            let start_v = eval_expr(store, row, &args[1])?;
+            let orig = eval_expr(store, row, &args[0], ctx)?;
+            let start_v = eval_expr(store, row, &args[1], ctx)?;
             let len_v = if args.len() == 3 {
-                Some(eval_expr(store, row, &args[2])?)
+                Some(eval_expr(store, row, &args[2], ctx)?)
             } else {
                 None
             };
@@ -2201,8 +2777,8 @@ fn eval_function<S: GraphStore>(
         }
         "left" => {
             expect_arity("left", args, 2)?;
-            let orig = eval_expr(store, row, &args[0])?;
-            let len_v = eval_expr(store, row, &args[1])?;
+            let orig = eval_expr(store, row, &args[0], ctx)?;
+            let len_v = eval_expr(store, row, &args[1], ctx)?;
             if orig.is_null() || len_v.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -2228,8 +2804,8 @@ fn eval_function<S: GraphStore>(
         }
         "right" => {
             expect_arity("right", args, 2)?;
-            let orig = eval_expr(store, row, &args[0])?;
-            let len_v = eval_expr(store, row, &args[1])?;
+            let orig = eval_expr(store, row, &args[0], ctx)?;
+            let len_v = eval_expr(store, row, &args[1], ctx)?;
             if orig.is_null() || len_v.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -2258,7 +2834,7 @@ fn eval_function<S: GraphStore>(
         // --- Math & Utility Functions ---
         "abs" => {
             expect_arity("abs", args, 1)?;
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::Int(i)) => i
                     .checked_abs()
@@ -2273,15 +2849,15 @@ fn eval_function<S: GraphStore>(
         }
         "ceil" => {
             expect_arity("ceil", args, 1)?;
-            eval_float_math(store, row, &args[0], "ceil", f64::ceil)
+            eval_float_math(store, row, &args[0], "ceil", f64::ceil, ctx)
         }
         "floor" => {
             expect_arity("floor", args, 1)?;
-            eval_float_math(store, row, &args[0], "floor", f64::floor)
+            eval_float_math(store, row, &args[0], "floor", f64::floor, ctx)
         }
         "round" => {
             expect_arity_range("round", args, 1, 2)?;
-            let val = eval_expr(store, row, &args[0])?;
+            let val = eval_expr(store, row, &args[0], ctx)?;
             if val.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -2289,7 +2865,7 @@ fn eval_function<S: GraphStore>(
             if args.len() == 1 {
                 return Ok(EvalValue::from(num.round()));
             }
-            let prec_v = eval_expr(store, row, &args[1])?;
+            let prec_v = eval_expr(store, row, &args[1], ctx)?;
             if prec_v.is_null() {
                 return Ok(EvalValue::null());
             }
@@ -2305,11 +2881,11 @@ fn eval_function<S: GraphStore>(
         }
         "sqrt" => {
             expect_arity("sqrt", args, 1)?;
-            eval_float_math(store, row, &args[0], "sqrt", f64::sqrt)
+            eval_float_math(store, row, &args[0], "sqrt", f64::sqrt, ctx)
         }
         "sign" => {
             expect_arity("sign", args, 1)?;
-            match eval_expr(store, row, &args[0])? {
+            match eval_expr(store, row, &args[0], ctx)? {
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i.signum())),
                 EvalValue::Scalar(PropertyValue::Float(f)) => {
@@ -2326,6 +2902,38 @@ fn eval_function<S: GraphStore>(
                     other.type_name()
                 ))),
             }
+        }
+        "e" => {
+            expect_arity("e", args, 0)?;
+            Ok(EvalValue::from(std::f64::consts::E))
+        }
+        "pi" => {
+            expect_arity("pi", args, 0)?;
+            Ok(EvalValue::from(std::f64::consts::PI))
+        }
+        "log" => {
+            expect_arity("log", args, 1)?;
+            eval_float_math(store, row, &args[0], "log", f64::ln, ctx)
+        }
+        "log10" => {
+            expect_arity("log10", args, 1)?;
+            eval_float_math(store, row, &args[0], "log10", f64::log10, ctx)
+        }
+        "exp" => {
+            expect_arity("exp", args, 1)?;
+            eval_float_math(store, row, &args[0], "exp", f64::exp, ctx)
+        }
+        "sin" => {
+            expect_arity("sin", args, 1)?;
+            eval_float_math(store, row, &args[0], "sin", f64::sin, ctx)
+        }
+        "cos" => {
+            expect_arity("cos", args, 1)?;
+            eval_float_math(store, row, &args[0], "cos", f64::cos, ctx)
+        }
+        "tan" => {
+            expect_arity("tan", args, 1)?;
+            eval_float_math(store, row, &args[0], "tan", f64::tan, ctx)
         }
         "timestamp" => {
             expect_arity("timestamp", args, 0)?;
@@ -2348,8 +2956,9 @@ fn eval_string_unary<S: GraphStore>(
     arg: &PlanExpr,
     name: &str,
     f: impl FnOnce(&str) -> String,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
-    match eval_expr(store, row, arg)? {
+    match eval_expr(store, row, arg, ctx)? {
         EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
         EvalValue::Scalar(PropertyValue::String(s)) => Ok(EvalValue::from(f(&s))),
         other => Err(GraphError::TypeError(format!(
@@ -2365,8 +2974,9 @@ fn eval_float_math<S: GraphStore>(
     arg: &PlanExpr,
     name: &str,
     f: impl FnOnce(f64) -> f64,
+    ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
-    let val = eval_expr(store, row, arg)?;
+    let val = eval_expr(store, row, arg, ctx)?;
     if val.is_null() {
         return Ok(EvalValue::null());
     }
