@@ -1,9 +1,10 @@
-//! Criterion micro- and macro-benchmarks for `rust-graph-db` (5 groups / 21 benchmarks):
+//! Criterion micro- and macro-benchmarks for `rust-graph-db` (6 groups / 25 benchmarks):
 //! 1. Single and batch (`10k`) node & edge writes
 //! 2. Property `SET` (update) and `DETACH DELETE` speed
-//! 3. 1-hop, 2-hop, 3-hop, and filtered `MATCH ... WHERE ... RETURN` traversal latency (with `LIMIT` pushdown verification)
+//! 3. 1-hop, 2-hop, 3-hop, filtered `MATCH ... WHERE`, range index seek, and prepared 1-hop traversal latency
 //! 4. Advanced Cypher (`OPTIONAL MATCH`+`COALESCE`, `WITH`+aggregation, `UNWIND`+`CASE`, `shortestPath`, `allShortestPaths`, `REDUCE`+map projection, `MERGE` upsert)
-//! 5. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost & WAL compaction
+//! 5. Built-in graph algorithms (`CALL algo.pageRank`, `CALL algo.connectedComponents`)
+//! 6. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost & WAL compaction
 //!
 //! Note: `iter_batched` routines return owned `InMemoryGraphStore` / `TempDir` values and
 //! `cypher_merge_upsert_10k` uses `iter_custom` so setup/teardown/cleanup execute *outside*
@@ -12,8 +13,9 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use graph_bench::scenarios::{
     all_shortest_path_params, build_edge_batch, delete_person_by_uid, populate_store,
-    prepare_wal_compaction_store, reduce_map_projection_params, ALL_SHORTEST_PATHS_QUERY,
-    REDUCE_MAP_PROJECTION_QUERY,
+    prepare_wal_compaction_store, prepared_1hop_params, reduce_map_projection_params,
+    ALGO_CONNECTED_COMPONENTS_QUERY, ALGO_PAGERANK_QUERY, ALL_SHORTEST_PATHS_QUERY,
+    PREPARED_1HOP_QUERY, RANGE_INDEX_SEEK_QUERY, REDUCE_MAP_PROJECTION_QUERY,
 };
 use graph_bench::workload::{SyntheticGraph, DEFAULT_SEED, MERGE_SYNTHETIC_UID_OFFSET};
 use graph_core::{GraphStore, PropertyValue};
@@ -149,6 +151,10 @@ fn bench_traversals(c: &mut Criterion) {
     if let Err(err) = populate_store(&mut store, &graph_10k, true) {
         panic!("populate_store for traversals failed: {err}");
     }
+    // Register ordered range index on `(Person, age)` strictly on the read-only traversal store.
+    if let Err(err) = store.create_range_index("Person", "age") {
+        panic!("create_range_index for traversals failed: {err}");
+    }
     let engine = QueryEngine::new();
     let anchor = graph_10k.anchor_uids[0];
 
@@ -164,11 +170,12 @@ fn bench_traversals(c: &mut Criterion) {
         graph_10k.filter_city, graph_10k.filter_min_age, graph_10k.filter_min_score
     );
 
-    // Verify Phase 3 LIMIT early-stop pushdown & filter fusion before entering timed loops.
+    // Verify Phase 3 LIMIT early-stop pushdown, filter fusion, and Phase 6 PropertyRangeSeek before entering timed loops.
     for (label, query) in [
-        ("cypher_2hop_10k", &q_2hop),
-        ("cypher_3hop_10k", &q_3hop),
-        ("cypher_filtered_where_10k", &q_filtered),
+        ("cypher_2hop_10k", q_2hop.as_str()),
+        ("cypher_3hop_10k", q_3hop.as_str()),
+        ("cypher_filtered_where_10k", q_filtered.as_str()),
+        ("cypher_range_index_seek_10k", RANGE_INDEX_SEEK_QUERY),
     ] {
         let plan = match engine.explain(&store, query) {
             Ok(p) => p,
@@ -178,6 +185,35 @@ fn bench_traversals(c: &mut Criterion) {
         assert!(
             explain_text.contains("[limit=100]"),
             "expected LIMIT pushdown [limit=100] for {label}:\n{explain_text}"
+        );
+        if label == "cypher_range_index_seek_10k" {
+            assert!(
+                explain_text.contains("PropertyRangeSeek"),
+                "expected PropertyRangeSeek for {label}:\n{explain_text}"
+            );
+        }
+        if label == "cypher_filtered_where_10k" {
+            assert!(
+                explain_text.contains("PropertyIndexSeek"),
+                "expected PropertyIndexSeek for {label}:\n{explain_text}"
+            );
+        }
+    }
+
+    let prepared_1hop = match engine.prepare(PREPARED_1HOP_QUERY) {
+        Ok(p) => p,
+        Err(err) => panic!("prepare cypher_prepared_1hop_10k failed: {err}"),
+    };
+    let prepared_1hop_params_list = prepared_1hop_params(&graph_10k, 50);
+    if let Some(first_params) = prepared_1hop_params_list.first() {
+        let prep_plan = match engine.explain_prepared(&store, &prepared_1hop, first_params) {
+            Ok(p) => p,
+            Err(err) => panic!("explain_prepared cypher_prepared_1hop_10k failed: {err}"),
+        };
+        assert!(
+            prep_plan.explain().contains("PropertyIndexSeek"),
+            "expected PropertyIndexSeek for cypher_prepared_1hop_10k:\n{}",
+            prep_plan.explain()
         );
     }
 
@@ -221,6 +257,29 @@ fn bench_traversals(c: &mut Criterion) {
             let res = match engine.execute(&mut store, &q_filtered) {
                 Ok(r) => r,
                 Err(err) => panic!("cypher_filtered_where_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("cypher_range_index_seek_10k", |b| {
+        b.iter(|| {
+            let res = match engine.execute(&mut store, RANGE_INDEX_SEEK_QUERY) {
+                Ok(r) => r,
+                Err(err) => panic!("cypher_range_index_seek_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("cypher_prepared_1hop_10k", |b| {
+        let mut idx = 0_usize;
+        b.iter(|| {
+            let params = &prepared_1hop_params_list[idx % prepared_1hop_params_list.len()];
+            idx = idx.wrapping_add(1);
+            let res = match engine.execute_prepared(&mut store, &prepared_1hop, params) {
+                Ok(r) => r,
+                Err(err) => panic!("cypher_prepared_1hop_10k failed: {err}"),
             };
             black_box(res.rows.len());
         });
@@ -399,6 +458,57 @@ fn bench_cypher_advanced(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_graph_algorithms(c: &mut Criterion) {
+    let graph_10k = SyntheticGraph::generate(10_000, 6, DEFAULT_SEED);
+    let mut store = InMemoryGraphStore::new_in_memory();
+    if let Err(err) = populate_store(&mut store, &graph_10k, false) {
+        panic!("populate_store for graph_algorithms failed: {err}");
+    }
+    let engine = QueryEngine::new();
+
+    // Sanity-check outputs outside timed loops.
+    let pr_check = match engine.execute(&mut store, ALGO_PAGERANK_QUERY) {
+        Ok(r) => r,
+        Err(err) => panic!("algo_pagerank_10k pre-check failed: {err}"),
+    };
+    assert_eq!(pr_check.rows.len(), 10);
+
+    let cc_check = match engine.execute(&mut store, ALGO_CONNECTED_COMPONENTS_QUERY) {
+        Ok(r) => r,
+        Err(err) => panic!("algo_connected_components_10k pre-check failed: {err}"),
+    };
+    assert_eq!(cc_check.rows.len(), 1);
+    assert_eq!(cc_check.rows[0][0].as_i64(), Some(1));
+
+    let mut group = c.benchmark_group("graph_algorithms");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.throughput(Throughput::Elements(1));
+
+    group.bench_function("algo_pagerank_10k", |b| {
+        b.iter(|| {
+            let res = match engine.execute(&mut store, ALGO_PAGERANK_QUERY) {
+                Ok(r) => r,
+                Err(err) => panic!("algo_pagerank_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.bench_function("algo_connected_components_10k", |b| {
+        b.iter(|| {
+            let res = match engine.execute(&mut store, ALGO_CONNECTED_COMPONENTS_QUERY) {
+                Ok(r) => r,
+                Err(err) => panic!("algo_connected_components_10k failed: {err}"),
+            };
+            black_box(res.rows.len());
+        });
+    });
+
+    group.finish();
+}
+
 fn bench_wal_durability(c: &mut Criterion) {
     let graph_10k = SyntheticGraph::generate(10_000, 6, DEFAULT_SEED);
 
@@ -559,6 +669,7 @@ criterion_group!(
     bench_updates_and_deletes,
     bench_traversals,
     bench_cypher_advanced,
+    bench_graph_algorithms,
     bench_wal_durability
 );
 criterion_main!(benches);

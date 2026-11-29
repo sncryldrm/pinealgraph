@@ -1,6 +1,6 @@
 //! Embedded in-memory property graph storage with dense arena layout, directed/undirected
-//! adjacency indexes, O(1) label index, optional secondary property indexes, and a
-//! CRC32-protected binary write-ahead log (WAL).
+//! adjacency indexes, O(1) label index, optional secondary equality & ordered range property
+//! indexes, uniqueness constraints, and a CRC32-protected binary write-ahead log (WAL).
 
 pub mod config;
 pub(crate) mod index;

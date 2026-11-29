@@ -50,6 +50,10 @@ const TAG_DETACH_DELETE_NODE: u8 = 15;
 const TAG_CREATE_PROPERTY_INDEX: u8 = 16;
 const TAG_DROP_PROPERTY_INDEX: u8 = 17;
 const TAG_ADVANCE_NEXT_IDS: u8 = 18;
+const TAG_CREATE_RANGE_INDEX: u8 = 19;
+const TAG_DROP_RANGE_INDEX: u8 = 20;
+const TAG_CREATE_UNIQUE_CONSTRAINT: u8 = 21;
+const TAG_DROP_UNIQUE_CONSTRAINT: u8 = 22;
 
 // PropertyValue binary type tags.
 const VAL_NULL: u8 = 0;
@@ -190,6 +194,34 @@ pub enum WalRecord {
         next_node_id: u64,
         /// Target next edge ID (monotonically non-decreasing).
         next_edge_id: u64,
+    },
+    /// Registers an ordered range index for `(label, key)`.
+    CreateRangeIndex {
+        /// Indexed node label.
+        label: String,
+        /// Indexed property key.
+        key: String,
+    },
+    /// Drops an ordered range index for `(label, key)`.
+    DropRangeIndex {
+        /// Indexed node label.
+        label: String,
+        /// Indexed property key.
+        key: String,
+    },
+    /// Registers a uniqueness constraint for `(label, key)`.
+    CreateUniqueConstraint {
+        /// Constrained node label.
+        label: String,
+        /// Constrained property key.
+        key: String,
+    },
+    /// Drops a uniqueness constraint for `(label, key)`.
+    DropUniqueConstraint {
+        /// Constrained node label.
+        label: String,
+        /// Constrained property key.
+        key: String,
     },
 }
 
@@ -591,6 +623,38 @@ impl WalWriter {
         self.write_encoded_frame()
     }
 
+    pub(crate) fn append_create_range_index(&mut self, label: &str, key: &str) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_CREATE_RANGE_INDEX);
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
+    pub(crate) fn append_drop_range_index(&mut self, label: &str, key: &str) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_DROP_RANGE_INDEX);
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
+    pub(crate) fn append_create_unique_constraint(&mut self, label: &str, key: &str) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_CREATE_UNIQUE_CONSTRAINT);
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
+    pub(crate) fn append_drop_unique_constraint(&mut self, label: &str, key: &str) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_DROP_UNIQUE_CONSTRAINT);
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
     /// Writes a contiguous run of live node references into one or more WAL frames during
     /// compaction without cloning `Node` payloads, automatically chunking large runs.
     pub(crate) fn append_compacted_nodes(&mut self, nodes: &[&Node]) -> Result<()> {
@@ -858,6 +922,26 @@ pub fn encode_record(record: &WalRecord, buf: &mut Vec<u8>) -> Result<()> {
             encode_u64(buf, *next_node_id);
             encode_u64(buf, *next_edge_id);
         }
+        WalRecord::CreateRangeIndex { label, key } => {
+            encode_u8(buf, TAG_CREATE_RANGE_INDEX);
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
+        WalRecord::DropRangeIndex { label, key } => {
+            encode_u8(buf, TAG_DROP_RANGE_INDEX);
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
+        WalRecord::CreateUniqueConstraint { label, key } => {
+            encode_u8(buf, TAG_CREATE_UNIQUE_CONSTRAINT);
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
+        WalRecord::DropUniqueConstraint { label, key } => {
+            encode_u8(buf, TAG_DROP_UNIQUE_CONSTRAINT);
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
     }
     Ok(())
 }
@@ -998,6 +1082,26 @@ pub fn decode_record(payload: &[u8], frame_offset: u64) -> Result<WalRecord> {
                 next_node_id,
                 next_edge_id,
             }
+        }
+        TAG_CREATE_RANGE_INDEX => {
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::CreateRangeIndex { label, key }
+        }
+        TAG_DROP_RANGE_INDEX => {
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::DropRangeIndex { label, key }
+        }
+        TAG_CREATE_UNIQUE_CONSTRAINT => {
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::CreateUniqueConstraint { label, key }
+        }
+        TAG_DROP_UNIQUE_CONSTRAINT => {
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::DropUniqueConstraint { label, key }
         }
         other => {
             return Err(GraphError::WalCorruption {
@@ -1346,16 +1450,50 @@ mod tests {
                 next_node_id: 500,
                 next_edge_id: 1_000,
             },
+            WalRecord::CreateRangeIndex {
+                label: "Person".to_owned(),
+                key: "age".to_owned(),
+            },
+            WalRecord::DropRangeIndex {
+                label: "Person".to_owned(),
+                key: "age".to_owned(),
+            },
+            WalRecord::CreateUniqueConstraint {
+                label: "Person".to_owned(),
+                key: "email".to_owned(),
+            },
+            WalRecord::DropUniqueConstraint {
+                label: "Person".to_owned(),
+                key: "email".to_owned(),
+            },
         ];
 
         let mut buf = Vec::new();
         for (idx, rec) in records.iter().enumerate() {
             buf.clear();
             ok_or_fail(encode_record(rec, &mut buf));
-            // Stable tag numbers 1..=18 must never shift.
+            // Stable tag numbers 1..=22 must never shift.
             assert_eq!(buf.first().copied(), Some((idx + 1) as u8));
             let decoded = ok_or_fail(decode_record(&buf, 12));
             assert_eq!(&decoded, rec);
+        }
+    }
+
+    #[test]
+    fn decode_rejects_truncated_phase6_records() {
+        for (tag, offset) in [
+            (TAG_CREATE_RANGE_INDEX, 64_u64),
+            (TAG_DROP_RANGE_INDEX, 72_u64),
+            (TAG_CREATE_UNIQUE_CONSTRAINT, 80_u64),
+            (TAG_DROP_UNIQUE_CONSTRAINT, 88_u64),
+        ] {
+            let mut buf = Vec::new();
+            encode_u8(&mut buf, tag);
+            ok_or_fail(encode_str(&mut buf, "Person"));
+            assert!(matches!(
+                decode_record(&buf, offset),
+                Err(GraphError::WalCorruption { offset: err_off, .. }) if err_off == offset
+            ));
         }
     }
 

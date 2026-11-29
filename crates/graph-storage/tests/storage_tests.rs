@@ -6,7 +6,7 @@ use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::ControlFlow;
+use std::ops::{Bound, ControlFlow};
 use tempfile::TempDir;
 
 fn ok<T, E: std::fmt::Display>(res: Result<T, E>) -> T {
@@ -40,6 +40,36 @@ fn collect_by_property(
     let mut found = BTreeSet::new();
     store.for_each_node_by_property(label, key, value, &mut |id| {
         found.insert(id);
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+fn collect_by_range(
+    store: &InMemoryGraphStore,
+    label: &str,
+    key: &str,
+    lower: Bound<&PropertyValue>,
+    upper: Bound<&PropertyValue>,
+) -> BTreeSet<NodeId> {
+    let mut found = BTreeSet::new();
+    store.for_each_node_by_property_range(label, key, lower, upper, &mut |id| {
+        found.insert(id);
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+fn collect_by_range_ordered(
+    store: &InMemoryGraphStore,
+    label: &str,
+    key: &str,
+    lower: Bound<&PropertyValue>,
+    upper: Bound<&PropertyValue>,
+) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    store.for_each_node_by_property_range(label, key, lower, upper, &mut |id| {
+        found.push(id);
         ControlFlow::Continue(())
     });
     found
@@ -1469,5 +1499,771 @@ fn wal_rejects_advance_next_ids_regression() {
     assert!(matches!(
         err,
         Err(GraphError::WalCorruption { offset, .. }) if offset == regress_offset
+    ));
+}
+
+#[test]
+fn range_index_numeric_string_bool_intervals_precision_and_early_break() {
+    let mut store = InMemoryGraphStore::new_in_memory();
+
+    let big_minus1: i64 = (1_i64 << 53) - 1;
+    let big_0: i64 = 1_i64 << 53;
+    let big_1: i64 = (1_i64 << 53) + 1;
+    let big_2: i64 = (1_i64 << 53) + 2;
+    let big_3: i64 = (1_i64 << 53) + 3;
+    let big_4: i64 = (1_i64 << 53) + 4;
+
+    // Seed mixed-domain nodes BEFORE creating the range index to test backfilling + parity.
+    let n_neg = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Float(-10.5))]),
+    ));
+    let n_neg_zero = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Float(-0.0))]),
+    ));
+    let n_zero_int = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(0))]),
+    ));
+    let n_ten = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(10))]),
+    ));
+    let n_twenty_f = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Float(20.0))]),
+    ));
+    let n_thirty = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(30))]),
+    ));
+    let n_nan = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Float(f64::NAN))]),
+    ));
+    let n_big_m1 = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(big_minus1))]),
+    ));
+    let n_big_0 = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(big_0))]),
+    ));
+    let n_big_1 = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(big_1))]),
+    ));
+    let n_big_2 = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(big_2))]),
+    ));
+    let n_big_3 = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(big_3))]),
+    ));
+    let n_big_4 = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Int(big_4))]),
+    ));
+    let n_big_f = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Float(big_0 as f64))]),
+    ));
+    // Strings, Bools, and List on the SAME (label, key) to verify strict domain separation!
+    let n_str_ac = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::from("Acorn"))]),
+    ));
+    let n_str_adam = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::from("Adam"))]),
+    ));
+    let n_str_adela = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::from("Adela"))]),
+    ));
+    let n_str_aeon = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::from("Aeon"))]),
+    ));
+    let n_bool_f = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Bool(false))]),
+    ));
+    let n_bool_t = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Bool(true))]),
+    ));
+    let n_list = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::List(vec![PropertyValue::Int(10)]))]),
+    ));
+    let n_null = ok(store.create_node(
+        vec!["Metric".to_owned()],
+        props(&[("v", PropertyValue::Null)]),
+    ));
+
+    let v_neg_zero = PropertyValue::Float(-0.0);
+    let v_zero = PropertyValue::Int(0);
+    let v_10 = PropertyValue::Int(10);
+    let v_20 = PropertyValue::Int(20);
+    let v_30 = PropertyValue::Float(30.0);
+    let v_big_0 = PropertyValue::Int(big_0);
+    let v_big_1 = PropertyValue::Int(big_1);
+    let v_big_2 = PropertyValue::Int(big_2);
+    let v_big_4 = PropertyValue::Int(big_4);
+    let v_ad = PropertyValue::from("Ad");
+    let v_ae = PropertyValue::from("Ae");
+    let v_false = PropertyValue::Bool(false);
+    let v_true = PropertyValue::Bool(true);
+    let v_nan = PropertyValue::Float(f64::NAN);
+    let v_null = PropertyValue::Null;
+
+    let test_queries: Vec<(Bound<&PropertyValue>, Bound<&PropertyValue>)> = vec![
+        // Numeric: >, >=, <, <=, closed, half-open, open
+        (Bound::Excluded(&v_neg_zero), Bound::Unbounded),
+        (Bound::Included(&v_neg_zero), Bound::Included(&v_20)),
+        (Bound::Included(&v_zero), Bound::Excluded(&v_20)),
+        (Bound::Excluded(&v_10), Bound::Included(&v_30)),
+        (Bound::Unbounded, Bound::Excluded(&v_zero)),
+        (Bound::Unbounded, Bound::Included(&v_neg_zero)),
+        (Bound::Excluded(&v_10), Bound::Excluded(&v_30)),
+        // 2^53 precision boundaries
+        (Bound::Excluded(&v_big_0), Bound::Unbounded),
+        (Bound::Included(&v_big_1), Bound::Included(&v_big_1)),
+        (Bound::Excluded(&v_big_0), Bound::Included(&v_big_2)),
+        (Bound::Included(&v_big_0), Bound::Excluded(&v_big_4)),
+        (Bound::Excluded(&v_big_0), Bound::Excluded(&v_big_1)),
+        (Bound::Included(&v_big_1), Bound::Included(&v_big_0)),
+        // String prefix & open/closed ranges
+        (Bound::Included(&v_ad), Bound::Excluded(&v_ae)),
+        (Bound::Excluded(&v_ad), Bound::Included(&v_ae)),
+        (Bound::Unbounded, Bound::Excluded(&v_ad)),
+        (Bound::Included(&v_ae), Bound::Unbounded),
+        // Bool ranges
+        (Bound::Included(&v_false), Bound::Included(&v_true)),
+        (Bound::Excluded(&v_false), Bound::Included(&v_true)),
+        (Bound::Unbounded, Bound::Excluded(&v_true)),
+        // Inverted, empty, mixed-domain, NaN, Null, and Unbounded..Unbounded
+        (Bound::Included(&v_30), Bound::Included(&v_10)),
+        (Bound::Excluded(&v_20), Bound::Excluded(&v_20)),
+        (Bound::Included(&v_10), Bound::Included(&v_ae)),
+        (Bound::Included(&v_nan), Bound::Unbounded),
+        (Bound::Included(&v_null), Bound::Unbounded),
+        (Bound::Unbounded, Bound::Unbounded),
+    ];
+
+    // Capture exact baseline results BEFORE registering the range index (fallback scan).
+    let expected_results: Vec<BTreeSet<NodeId>> = test_queries
+        .iter()
+        .map(|&(lo, hi)| collect_by_range(&store, "Metric", "v", lo, hi))
+        .collect();
+
+    // Spot-check key expected sets explicitly.
+    // ["Ad", "Ae") -> {Adam, Adela}
+    assert_eq!(
+        collect_by_range(&store, "Metric", "v", Bound::Included(&v_ad), Bound::Excluded(&v_ae)),
+        BTreeSet::from([n_str_adam, n_str_adela])
+    );
+    // [Int(0), Int(20)) -> {n_neg_zero, n_zero_int, n_ten}
+    assert_eq!(
+        collect_by_range(&store, "Metric", "v", Bound::Included(&v_zero), Bound::Excluded(&v_20)),
+        BTreeSet::from([n_neg_zero, n_zero_int, n_ten])
+    );
+    // > Int(2^53) -> {big_1, big_2, big_3, big_4} (MUST exclude big_0 AND big_f!)
+    assert_eq!(
+        collect_by_range(&store, "Metric", "v", Bound::Excluded(&v_big_0), Bound::Unbounded),
+        BTreeSet::from([n_big_1, n_big_2, n_big_3, n_big_4])
+    );
+    // [Int(2^53), Int(2^53 + 4)) -> {big_0, big_1, big_2, big_3, big_f} (MUST include big_3!)
+    assert_eq!(
+        collect_by_range(
+            &store,
+            "Metric",
+            "v",
+            Bound::Included(&v_big_0),
+            Bound::Excluded(&v_big_4)
+        ),
+        BTreeSet::from([n_big_0, n_big_1, n_big_2, n_big_3, n_big_f])
+    );
+    // (false, true] -> {n_bool_t}
+    assert_eq!(
+        collect_by_range(
+            &store,
+            "Metric",
+            "v",
+            Bound::Excluded(&v_false),
+            Bound::Included(&v_true)
+        ),
+        BTreeSet::from([n_bool_t])
+    );
+
+    // Now create range index and verify 100% parity on EVERY single query!
+    assert!(!store.has_range_index("Metric", "v"));
+    ok(store.create_range_index("Metric", "v"));
+    ok(store.create_range_index("Metric", "v")); // idempotent
+    assert!(store.has_range_index("Metric", "v"));
+    assert_eq!(
+        store.list_range_indexes(),
+        vec![("Metric".to_owned(), "v".to_owned())]
+    );
+
+    for (idx, &(lo, hi)) in test_queries.iter().enumerate() {
+        let indexed = collect_by_range(&store, "Metric", "v", lo, hi);
+        assert_eq!(indexed, expected_results[idx], "range parity mismatch at query #{idx}");
+    }
+
+    // Verify sorted order emitted by RangeIndex on strings & numbers.
+    assert_eq!(
+        collect_by_range_ordered(&store, "Metric", "v", Bound::Included(&v_ad), Bound::Excluded(&v_ae)),
+        vec![n_str_adam, n_str_adela]
+    );
+    assert_eq!(
+        collect_by_range_ordered(&store, "Metric", "v", Bound::Included(&v_10), Bound::Included(&v_30)),
+        vec![n_ten, n_twenty_f, n_thirty]
+    );
+
+    // Verify ControlFlow::Break stops immediately on both exact and boundary-verified seeks.
+    let mut visited_str = 0usize;
+    store.for_each_node_by_property_range(
+        "Metric",
+        "v",
+        Bound::Included(&v_ad),
+        Bound::Excluded(&v_ae),
+        &mut |_| {
+            visited_str += 1;
+            ControlFlow::Break(())
+        },
+    );
+    assert_eq!(visited_str, 1);
+
+    let mut visited_big = 0usize;
+    store.for_each_node_by_property_range(
+        "Metric",
+        "v",
+        Bound::Excluded(&v_big_0),
+        Bound::Unbounded,
+        &mut |_| {
+            visited_big += 1;
+            ControlFlow::Break(())
+        },
+    );
+    assert_eq!(visited_big, 1);
+
+    // Suppress unused bindings while ensuring all created nodes remain alive and accounted for.
+    let _ = (n_neg, n_nan, n_big_m1, n_str_ac, n_str_aeon, n_bool_f, n_list, n_null);
+}
+
+#[test]
+fn range_index_stays_synchronized_across_all_node_mutations() {
+    let mut store = InMemoryGraphStore::new_in_memory();
+    ok(store.create_range_index("Person", "age"));
+
+    // create_node & create_nodes_batch
+    let n0 = ok(store.create_node(
+        vec!["Person".to_owned()],
+        props(&[("age", PropertyValue::Int(20))]),
+    ));
+    let batch = ok(store.create_nodes_batch(vec![
+        (
+            vec!["Person".to_owned()],
+            props(&[("age", PropertyValue::Int(25))]),
+        ),
+        (
+            vec!["Person".to_owned()],
+            props(&[("age", PropertyValue::Int(35))]),
+        ),
+        (
+            vec!["Guest".to_owned()],
+            props(&[("age", PropertyValue::Int(28))]),
+        ),
+    ]));
+    let n1 = batch[0];
+    let n2 = batch[1];
+    let n3 = batch[2];
+    let e0 = ok(store.create_edge(n1, n2, "KNOWS".to_owned(), PropertyMap::new()));
+
+    let v20 = PropertyValue::Int(20);
+    let v30 = PropertyValue::Int(30);
+    assert_eq!(
+        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        BTreeSet::from([n0, n1])
+    );
+
+    // set_node_property moves n0 out of [20, 30] and n2 into [20, 30]
+    ok(store.set_node_property(n0, "age".to_owned(), PropertyValue::Int(45)));
+    ok(store.set_node_property(n2, "age".to_owned(), PropertyValue::Float(29.5)));
+    assert_eq!(
+        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        BTreeSet::from([n1, n2])
+    );
+
+    // add_node_label brings n3 (age=28) into Person range index
+    ok(store.add_node_label(n3, "Person".to_owned()));
+    assert_eq!(
+        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        BTreeSet::from([n1, n2, n3])
+    );
+
+    // remove_node_label removes n3 from Person range index
+    ok(store.remove_node_label(n3, "Person"));
+    assert_eq!(
+        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        BTreeSet::from([n1, n2])
+    );
+
+    // set_node_properties (Null removal + value update)
+    ok(store.set_node_properties(
+        n0,
+        vec![("age".to_owned(), PropertyValue::Int(22))],
+    ));
+    ok(store.set_node_properties(
+        n2,
+        vec![("age".to_owned(), PropertyValue::Null)],
+    ));
+    assert_eq!(
+        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        BTreeSet::from([n0, n1])
+    );
+
+    // remove_node_property
+    ok(store.remove_node_property(n0, "age"));
+    assert_eq!(
+        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        BTreeSet::from([n1])
+    );
+
+    // detach_delete_node removes n1 and its edge e0 cleanly from range index
+    ok(store.detach_delete_node(n1));
+    assert!(store.get_edge(e0).is_none());
+    assert!(collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)).is_empty());
+
+    // delete_node removes n0 cleanly after setting age back
+    ok(store.set_node_property(n0, "age".to_owned(), PropertyValue::Int(24)));
+    assert_eq!(
+        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        BTreeSet::from([n0])
+    );
+    ok(store.delete_node(n0));
+    assert!(collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)).is_empty());
+
+    // Dropping range index returns true then false, and fallback still works
+    assert!(ok(store.drop_range_index("Person", "age")));
+    assert!(!ok(store.drop_range_index("Person", "age")));
+    assert!(!store.has_range_index("Person", "age"));
+    assert!(store.list_range_indexes().is_empty());
+}
+
+#[test]
+fn unique_constraints_enforce_all_writes_atomicity_and_index_independence() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("constraints.wal");
+    let cfg = StorageConfig::persistent(&wal_path, SyncMode::Fsync);
+    let mut store = ok(InMemoryGraphStore::open(cfg));
+
+    // Pre-existing duplicates prevent creating a unique constraint without mutating store or WAL.
+    let dup0 = ok(store.create_node(
+        vec!["User".to_owned()],
+        props(&[("code", PropertyValue::Int(42))]),
+    ));
+    let dup1 = ok(store.create_node(
+        vec!["User".to_owned()],
+        props(&[("code", PropertyValue::Float(42.0))]),
+    ));
+    let len_before_fail = ok(std::fs::metadata(&wal_path)).len();
+    let err = store.create_unique_constraint("User", "code");
+    assert!(matches!(
+        err,
+        Err(GraphError::ConstraintViolation { ref label, ref property, .. })
+            if label == "User" && property == "code"
+    ));
+    assert!(!store.has_unique_constraint("User", "code"));
+    assert_eq!(ok(std::fs::metadata(&wal_path)).len(), len_before_fail);
+
+    // Remove the duplicate value, then constraint creation succeeds (and is idempotent).
+    ok(store.delete_node(dup1));
+    ok(store.create_unique_constraint("User", "code"));
+    assert!(store.has_unique_constraint("User", "code"));
+    let len_after_create = ok(std::fs::metadata(&wal_path)).len();
+    ok(store.create_unique_constraint("User", "code"));
+    assert_eq!(ok(std::fs::metadata(&wal_path)).len(), len_after_create);
+
+    // Also add a string uniqueness constraint on (:Person {email}).
+    ok(store.create_unique_constraint("Person", "email"));
+    assert_eq!(
+        store.list_unique_constraints(),
+        vec![
+            ("Person".to_owned(), "email".to_owned()),
+            ("User".to_owned(), "code".to_owned()),
+        ]
+    );
+
+    // create_node: unique value succeeds, duplicate rejected before WAL write!
+    let alice = ok(store.create_node(
+        vec!["Person".to_owned()],
+        props(&[("email", PropertyValue::from("alice@example.com"))]),
+    ));
+    // Multiple nodes with missing or Null email are allowed!
+    let _no_email1 = ok(store.create_node(vec!["Person".to_owned()], PropertyMap::new()));
+    let _no_email2 = ok(store.create_node(
+        vec!["Person".to_owned()],
+        props(&[("email", PropertyValue::Null)]),
+    ));
+    // Numeric Cypher equality: Int(42) collides with Float(42.0), while 2^53 and 2^53 + 1 coexist!
+    let len_before_dup = ok(std::fs::metadata(&wal_path)).len();
+    let nodes_before_dup = store.node_count();
+    assert!(matches!(
+        store.create_node(
+            vec!["User".to_owned()],
+            props(&[("code", PropertyValue::Float(42.0))]),
+        ),
+        Err(GraphError::ConstraintViolation { ref label, ref property, .. })
+            if label == "User" && property == "code"
+    ));
+    assert_eq!(store.node_count(), nodes_before_dup);
+    assert_eq!(ok(std::fs::metadata(&wal_path)).len(), len_before_dup);
+
+    let big_even: i64 = 1_i64 << 53;
+    let big_odd: i64 = (1_i64 << 53) + 1;
+    let _u_even = ok(store.create_node(
+        vec!["User".to_owned()],
+        props(&[("code", PropertyValue::Int(big_even))]),
+    ));
+    let _u_odd = ok(store.create_node(
+        vec!["User".to_owned()],
+        props(&[("code", PropertyValue::Int(big_odd))]),
+    ));
+    assert!(matches!(
+        store.create_node(
+            vec!["User".to_owned()],
+            props(&[("code", PropertyValue::Int(big_odd))]),
+        ),
+        Err(GraphError::ConstraintViolation { .. })
+    ));
+
+    // create_nodes_batch: atomic rollback on existing collision AND intra-batch collision!
+    let wal_before_batch = ok(std::fs::metadata(&wal_path)).len();
+    let count_before_batch = store.node_count();
+    assert!(matches!(
+        store.create_nodes_batch(vec![
+            (
+                vec!["Person".to_owned()],
+                props(&[("email", PropertyValue::from("fresh@example.com"))]),
+            ),
+            (
+                vec!["Person".to_owned()],
+                props(&[("email", PropertyValue::from("alice@example.com"))]),
+            ),
+        ]),
+        Err(GraphError::ConstraintViolation { ref label, ref property, .. })
+            if label == "Person" && property == "email"
+    ));
+    assert_eq!(store.node_count(), count_before_batch);
+    assert_eq!(ok(std::fs::metadata(&wal_path)).len(), wal_before_batch);
+
+    // Intra-batch collision (not in store yet, collides with earlier item in same batch)
+    assert!(matches!(
+        store.create_nodes_batch(vec![
+            (
+                vec!["Person".to_owned()],
+                props(&[("email", PropertyValue::from("intra@example.com"))]),
+            ),
+            (
+                vec!["Person".to_owned()],
+                props(&[("email", PropertyValue::from("intra@example.com"))]),
+            ),
+        ]),
+        Err(GraphError::ConstraintViolation { .. })
+    ));
+    assert_eq!(store.node_count(), count_before_batch);
+    assert_eq!(ok(std::fs::metadata(&wal_path)).len(), wal_before_batch);
+
+    // Valid batch succeeds!
+    let batch_ids = ok(store.create_nodes_batch(vec![
+        (
+            vec!["Person".to_owned()],
+            props(&[("email", PropertyValue::from("bob@example.com"))]),
+        ),
+        (
+            vec!["Person".to_owned()],
+            props(&[("email", PropertyValue::from("carol@example.com"))]),
+        ),
+    ]));
+    let bob = batch_ids[0];
+    let carol = batch_ids[1];
+
+    // O(1) lookup via constraint_index even without a separate property index!
+    assert!(!store.has_property_index("Person", "email"));
+    assert_eq!(
+        collect_by_property(&store, "Person", "email", &PropertyValue::from("bob@example.com")),
+        BTreeSet::from([bob])
+    );
+
+    // set_node_property: same node allowed, different node rejected, Null allowed & frees value!
+    ok(store.set_node_property(
+        alice,
+        "email".to_owned(),
+        PropertyValue::from("alice@example.com"),
+    ));
+    assert!(matches!(
+        store.set_node_property(
+            bob,
+            "email".to_owned(),
+            PropertyValue::from("alice@example.com"),
+        ),
+        Err(GraphError::ConstraintViolation { .. })
+    ));
+    assert_eq!(
+        some(store.get_node(bob), "bob").property("email"),
+        Some(&PropertyValue::from("bob@example.com"))
+    );
+
+    // set_node_properties: atomic rollback on conflict (neither 'note' nor 'email' changes!)
+    assert!(matches!(
+        store.set_node_properties(
+            bob,
+            vec![
+                ("note".to_owned(), PropertyValue::from("should_not_persist")),
+                ("email".to_owned(), PropertyValue::from("carol@example.com")),
+            ],
+        ),
+        Err(GraphError::ConstraintViolation { .. })
+    ));
+    assert_eq!(some(store.get_node(bob), "bob").property("note"), None);
+
+    // Setting email to Null frees "bob@example.com" for reuse!
+    ok(store.set_node_property(bob, "email".to_owned(), PropertyValue::Null));
+    ok(store.set_node_property(
+        carol,
+        "email".to_owned(),
+        PropertyValue::from("bob@example.com"),
+    ));
+
+    // add_node_label conflict: unlabeled node with colliding email cannot gain :Person!
+    let outsider = ok(store.create_node(
+        vec!["Prospect".to_owned()],
+        props(&[("email", PropertyValue::from("alice@example.com"))]),
+    ));
+    assert!(matches!(
+        store.add_node_label(outsider, "Person".to_owned()),
+        Err(GraphError::ConstraintViolation { ref label, ref property, .. })
+            if label == "Person" && property == "email"
+    ));
+    assert!(!some(store.get_node(outsider), "outsider").has_label("Person"));
+
+    // Deleting alice frees "alice@example.com", so outsider can now gain :Person!
+    ok(store.delete_node(alice));
+    ok(store.add_node_label(outsider, "Person".to_owned()));
+    assert!(some(store.get_node(outsider), "outsider").has_label("Person"));
+
+    // Independence between property index, range index, and unique constraint!
+    ok(GraphStore::create_property_index(&mut store, "Person", "email"));
+    ok(store.create_range_index("Person", "email"));
+    assert!(store.has_property_index("Person", "email"));
+    assert!(store.has_range_index("Person", "email"));
+    assert!(store.has_unique_constraint("Person", "email"));
+
+    // Dropping the property index MUST NOT break the unique constraint!
+    assert!(ok(GraphStore::drop_property_index(&mut store, "Person", "email")));
+    assert!(!store.has_property_index("Person", "email"));
+    assert!(store.has_unique_constraint("Person", "email"));
+    assert!(matches!(
+        store.create_node(
+            vec!["Person".to_owned()],
+            props(&[("email", PropertyValue::from("alice@example.com"))]),
+        ),
+        Err(GraphError::ConstraintViolation { .. })
+    ));
+
+    // Dropping the unique constraint lifts the restriction without touching the range index!
+    assert!(ok(store.drop_unique_constraint("Person", "email")));
+    assert!(!ok(store.drop_unique_constraint("Person", "email")));
+    assert!(!store.has_unique_constraint("Person", "email"));
+    assert!(store.has_range_index("Person", "email"));
+    let _dup_ok = ok(store.create_node(
+        vec!["Person".to_owned()],
+        props(&[("email", PropertyValue::from("alice@example.com"))]),
+    ));
+    let _ = dup0;
+}
+
+#[test]
+fn range_indexes_and_unique_constraints_survive_restart_and_wal_compaction() {
+    for sync_mode in [SyncMode::Fsync, SyncMode::Buffered] {
+        let dir = ok(TempDir::new());
+        let wal_path = dir.path().join("phase6_persist.wal");
+        let cfg = StorageConfig::persistent(&wal_path, sync_mode);
+
+        let (n0, n2) = {
+            let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+
+            let n0 = ok(store.create_node(
+                vec!["Person".to_owned()],
+                props(&[
+                    ("email", PropertyValue::from("alice@example.com")),
+                    ("age", PropertyValue::Int(28)),
+                ]),
+            ));
+            let n1 = ok(store.create_node(
+                vec!["Person".to_owned()],
+                props(&[
+                    ("email", PropertyValue::from("temp@example.com")),
+                    ("age", PropertyValue::Int(22)),
+                ]),
+            ));
+
+            // Create exact index, range index, and unique constraint (plus drop a temp pair).
+            ok(GraphStore::create_property_index(&mut store, "Person", "email"));
+            ok(store.create_range_index("Person", "age"));
+            ok(store.create_range_index("Person", "temp_range"));
+            assert!(ok(store.drop_range_index("Person", "temp_range")));
+
+            ok(store.create_unique_constraint("Person", "email"));
+            ok(store.create_unique_constraint("Person", "temp_unique"));
+            assert!(ok(store.drop_unique_constraint("Person", "temp_unique")));
+
+            // Delete n1 and create n2 after schema registration to exercise live updates + gaps.
+            ok(store.delete_node(n1));
+            let n2 = ok(store.create_node(
+                vec!["Person".to_owned()],
+                props(&[
+                    ("email", PropertyValue::from("bob@example.com")),
+                    ("age", PropertyValue::Int(35)),
+                ]),
+            ));
+            ok(store.flush());
+            (n0, n2)
+        };
+
+        // 1. Normal restart (replaying WAL tags 19..=22 directly).
+        let mut reopened = ok(InMemoryGraphStore::open(cfg.clone()));
+        assert!(reopened.has_property_index("Person", "email"));
+        assert!(reopened.has_range_index("Person", "age"));
+        assert!(!reopened.has_range_index("Person", "temp_range"));
+        assert!(reopened.has_unique_constraint("Person", "email"));
+        assert!(!reopened.has_unique_constraint("Person", "temp_unique"));
+        assert_eq!(
+            reopened.list_range_indexes(),
+            vec![("Person".to_owned(), "age".to_owned())]
+        );
+        assert_eq!(
+            reopened.list_unique_constraints(),
+            vec![("Person".to_owned(), "email".to_owned())]
+        );
+
+        let v25 = PropertyValue::Int(25);
+        let v40 = PropertyValue::Int(40);
+        assert_eq!(
+            collect_by_range(&reopened, "Person", "age", Bound::Included(&v25), Bound::Included(&v40)),
+            BTreeSet::from([n0, n2])
+        );
+        // Deleted n1's email must be reusable, while n0's email must still be rejected!
+        assert!(matches!(
+            reopened.create_node(
+                vec!["Person".to_owned()],
+                props(&[("email", PropertyValue::from("alice@example.com"))]),
+            ),
+            Err(GraphError::ConstraintViolation { .. })
+        ));
+
+        // 2. Compact WAL and verify CompactionStats + full survival after reopen!
+        let stats = ok(reopened.compact_wal());
+        assert_eq!(stats.live_nodes, 2);
+        assert_eq!(stats.live_edges, 0);
+        // 1 exact property index + 1 range index = 2 persisted indexes.
+        assert_eq!(stats.persisted_indexes, 2);
+        drop(reopened);
+
+        let mut after_compact = ok(InMemoryGraphStore::open(cfg));
+        assert!(after_compact.has_property_index("Person", "email"));
+        assert!(after_compact.has_range_index("Person", "age"));
+        assert!(!after_compact.has_range_index("Person", "temp_range"));
+        assert!(after_compact.has_unique_constraint("Person", "email"));
+        assert!(!after_compact.has_unique_constraint("Person", "temp_unique"));
+
+        assert_eq!(
+            collect_by_range(
+                &after_compact,
+                "Person",
+                "age",
+                Bound::Included(&v25),
+                Bound::Excluded(&PropertyValue::Int(35))
+            ),
+            BTreeSet::from([n0])
+        );
+        // Unique constraint is still enforced after compaction + reopen!
+        assert!(matches!(
+            after_compact.create_node(
+                vec!["Person".to_owned()],
+                props(&[("email", PropertyValue::from("bob@example.com"))]),
+            ),
+            Err(GraphError::ConstraintViolation { .. })
+        ));
+        // Inserting a fresh unique node after compaction works and updates range index!
+        let n3 = ok(after_compact.create_node(
+            vec!["Person".to_owned()],
+            props(&[
+                ("email", PropertyValue::from("temp@example.com")),
+                ("age", PropertyValue::Int(31)),
+            ]),
+        ));
+        assert_eq!(n3, NodeId::new(3));
+        assert_eq!(
+            collect_by_range(
+                &after_compact,
+                "Person",
+                "age",
+                Bound::Included(&v25),
+                Bound::Included(&v40)
+            ),
+            BTreeSet::from([n0, n2, n3])
+        );
+    }
+}
+
+#[test]
+fn wal_rejects_corrupted_unique_constraint_replay() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("corrupt_constraint.wal");
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(WAL_MAGIC);
+    raw.extend_from_slice(&WAL_VERSION.to_le_bytes());
+
+    let frames = [
+        WalRecord::CreateNode {
+            id: NodeId::new(0),
+            labels: vec!["User".to_owned()],
+            properties: props(&[("email", PropertyValue::from("dup@example.com"))]),
+        },
+        WalRecord::CreateNode {
+            id: NodeId::new(1),
+            labels: vec!["User".to_owned()],
+            properties: props(&[("email", PropertyValue::from("dup@example.com"))]),
+        },
+        WalRecord::CreateUniqueConstraint {
+            label: "User".to_owned(),
+            key: "email".to_owned(),
+        },
+    ];
+    let mut constraint_offset = 0_u64;
+    for (idx, rec) in frames.iter().enumerate() {
+        if idx == 2 {
+            constraint_offset = raw.len() as u64;
+        }
+        let mut payload = Vec::new();
+        ok(encode_record(rec, &mut payload));
+        let crc = crc32fast::hash(&payload);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&crc.to_le_bytes());
+        raw.extend_from_slice(&payload);
+    }
+    ok(std::fs::write(&wal_path, &raw));
+
+    let err = InMemoryGraphStore::open(StorageConfig::persistent(&wal_path, SyncMode::Fsync));
+    assert!(matches!(
+        err,
+        Err(GraphError::WalCorruption { offset, .. }) if offset == constraint_offset
     ));
 }

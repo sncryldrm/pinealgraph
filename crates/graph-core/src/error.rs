@@ -16,6 +16,17 @@ pub enum GraphError {
     #[error("cannot delete node {0} because it still has incident edges (use DETACH DELETE)")]
     NodeHasIncidentEdges(NodeId),
 
+    /// Uniqueness constraint violation on `(label, property)`.
+    #[error("uniqueness constraint violation on (:{label} {{{property}}}): duplicate value {value}")]
+    ConstraintViolation {
+        /// Constrained label name.
+        label: String,
+        /// Constrained property key.
+        property: String,
+        /// String representation of the colliding property value.
+        value: String,
+    },
+
     /// Invalid input or configuration parameter.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

@@ -3,9 +3,12 @@
 
 use crate::demo::seed_demo_graph;
 use graph_core::{
-    CompactionStats, Direction, Edge, GraphStore, Node, NodeId, PropertyMap, PropertyValue, Result,
+    CompactionStats, Direction, Edge, GraphError, GraphStore, Node, NodeId, PropertyMap,
+    PropertyValue, Result,
 };
-use graph_engine::{EvalValue, ExecutionStats, QueryEngine, QueryParams, QueryResult};
+use graph_engine::{
+    EvalValue, ExecutionStats, PhysicalPlan, QueryEngine, QueryParams, QueryResult,
+};
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
@@ -161,6 +164,8 @@ impl StudioApp {
             ("POST", "/api/profile") => self.handle_profile(body),
             ("POST", "/api/indexes") => self.handle_create_index(body),
             ("DELETE", "/api/indexes") => self.handle_delete_index(body, query_str),
+            ("POST", "/api/constraints") => self.handle_create_constraint(body),
+            ("DELETE", "/api/constraints") => self.handle_delete_constraint(body, query_str),
             ("POST", "/api/seed") => self.handle_seed(),
             ("POST", "/api/clear") => self.handle_clear(),
             ("POST", "/api/flush") => self.handle_flush(),
@@ -169,8 +174,9 @@ impl StudioApp {
             (
                 _,
                 "/" | "/index.html" | "/styles.css" | "/app.js" | "/api/health" | "/api/overview"
-                | "/api/query" | "/api/explain" | "/api/profile" | "/api/indexes" | "/api/seed"
-                | "/api/clear" | "/api/flush" | "/api/compact" | "/api/benchmarks",
+                | "/api/query" | "/api/explain" | "/api/profile" | "/api/indexes"
+                | "/api/constraints" | "/api/seed" | "/api/clear" | "/api/flush"
+                | "/api/compact" | "/api/benchmarks",
             ) => HttpResponse::error(405, format!("method {method} not allowed for {path}")),
             _ => HttpResponse::error(404, format!("route not found: {path}")),
         }
@@ -202,6 +208,8 @@ impl StudioApp {
             .collect();
 
         let indexes = self.collect_indexes();
+        let range_indexes = self.collect_range_indexes();
+        let constraints = self.collect_constraints();
 
         let wal_path_ref = self.store.config().wal_path();
         let wal_bytes = wal_path_ref.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
@@ -224,6 +232,8 @@ impl StudioApp {
             labels,
             rel_types,
             indexes,
+            range_indexes,
+            constraints,
             wal_path,
             wal_bytes,
             sync_mode,
@@ -273,6 +283,22 @@ impl StudioApp {
             .collect()
     }
 
+    fn collect_range_indexes(&self) -> Vec<IndexDto> {
+        self.store
+            .list_range_indexes()
+            .into_iter()
+            .map(|(label, property)| IndexDto { label, property })
+            .collect()
+    }
+
+    fn collect_constraints(&self) -> Vec<IndexDto> {
+        self.store
+            .list_unique_constraints()
+            .into_iter()
+            .map(|(label, property)| IndexDto { label, property })
+            .collect()
+    }
+
     fn handle_overview(&self) -> HttpResponse {
         HttpResponse::json(200, &self.build_overview())
     }
@@ -297,15 +323,29 @@ impl StudioApp {
         let mut last_result = QueryResult::default();
         let mut plans = Vec::with_capacity(statements.len());
         let mut profiles = Vec::new();
+        let mut schema_changed = false;
 
         for stmt in &statements {
-            let plan = match self.engine.explain_with_params(&self.store, stmt, &params) {
+            let prepared = match self.engine.prepare(stmt) {
                 Ok(p) => p,
-                Err(err) => return HttpResponse::error(400, err.to_string()),
+                Err(err) => return graph_error_to_response(&err),
             };
+            let plan = match self
+                .engine
+                .explain_prepared(&self.store, &prepared, &params)
+            {
+                Ok(p) => p,
+                Err(err) => return graph_error_to_response(&err),
+            };
+            if !prepared.is_explain() && is_schema_mutation_plan(&plan) {
+                schema_changed = true;
+            }
             plans.push(plan.explain());
 
-            match self.engine.execute_with_params(&mut self.store, stmt, &params) {
+            match self
+                .engine
+                .execute_prepared(&mut self.store, &prepared, &params)
+            {
                 Ok(res) => {
                     total_stats.merge(&res.stats);
                     if let Some(prof) = &res.profile {
@@ -313,7 +353,7 @@ impl StudioApp {
                     }
                     last_result = res;
                 }
-                Err(err) => return HttpResponse::error(400, err.to_string()),
+                Err(err) => return graph_error_to_response(&err),
             }
         }
 
@@ -344,6 +384,7 @@ impl StudioApp {
                 table,
                 plan: plan_text,
                 profile,
+                schema_changed,
             },
         )
     }
@@ -545,15 +586,33 @@ impl StudioApp {
         let mut total_stats = ExecutionStats::default();
         let mut last_result = QueryResult::default();
         let mut profiles = Vec::with_capacity(statements.len());
+        let mut schema_changed = false;
 
         for stmt in &statements {
-            match self.engine.profile_with_params(&mut self.store, stmt, &params) {
+            let prepared = match self.engine.prepare(stmt) {
+                Ok(p) => p,
+                Err(err) => return graph_error_to_response(&err),
+            };
+            let plan = match self
+                .engine
+                .explain_prepared(&self.store, &prepared, &params)
+            {
+                Ok(p) => p,
+                Err(err) => return graph_error_to_response(&err),
+            };
+            if is_schema_mutation_plan(&plan) {
+                schema_changed = true;
+            }
+            match self
+                .engine
+                .profile_prepared(&mut self.store, &prepared, &params)
+            {
                 Ok(res) => {
                     total_stats.merge(&res.stats);
                     profiles.push(res.profile.clone().unwrap_or_default());
                     last_result = res;
                 }
-                Err(err) => return HttpResponse::error(400, err.to_string()),
+                Err(err) => return graph_error_to_response(&err),
             }
         }
 
@@ -577,6 +636,7 @@ impl StudioApp {
                 elapsed_us,
                 table,
                 profile: profile_text,
+                schema_changed,
             },
         )
     }
@@ -593,16 +653,31 @@ impl StudioApp {
             return HttpResponse::error(400, "both 'label' and 'property' must be non-empty");
         }
 
-        if let Err(err) = GraphStore::create_property_index(&mut self.store, label, property) {
-            return HttpResponse::error(400, err.to_string());
+        let kind = match parse_index_kind(req.kind.as_deref()) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+
+        let res = match kind {
+            ApiIndexKind::Exact => {
+                GraphStore::create_property_index(&mut self.store, label, property)
+            }
+            ApiIndexKind::Range => {
+                GraphStore::create_range_index(&mut self.store, label, property)
+            }
+        };
+        if let Err(err) = res {
+            return graph_error_to_response(&err);
         }
 
         HttpResponse::json(
             200,
             &IndexMutationResponse {
                 ok: true,
+                kind: kind.as_str(),
                 removed: None,
                 indexes: self.collect_indexes(),
+                range_indexes: self.collect_range_indexes(),
             },
         )
     }
@@ -631,17 +706,99 @@ impl StudioApp {
             return HttpResponse::error(400, "both 'label' and 'property' must be non-empty");
         }
 
-        let removed = match GraphStore::drop_property_index(&mut self.store, label, property) {
-            Ok(existed) => existed,
-            Err(err) => return HttpResponse::error(400, err.to_string()),
+        let kind = match parse_index_kind(req.kind.as_deref()) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+
+        let removed = match kind {
+            ApiIndexKind::Exact => {
+                match GraphStore::drop_property_index(&mut self.store, label, property) {
+                    Ok(existed) => existed,
+                    Err(err) => return graph_error_to_response(&err),
+                }
+            }
+            ApiIndexKind::Range => {
+                match GraphStore::drop_range_index(&mut self.store, label, property) {
+                    Ok(existed) => existed,
+                    Err(err) => return graph_error_to_response(&err),
+                }
+            }
         };
 
         HttpResponse::json(
             200,
             &IndexMutationResponse {
                 ok: true,
+                kind: kind.as_str(),
                 removed: Some(removed),
                 indexes: self.collect_indexes(),
+                range_indexes: self.collect_range_indexes(),
+            },
+        )
+    }
+
+    fn handle_create_constraint(&mut self, body: &[u8]) -> HttpResponse {
+        let req: ConstraintRequest = match parse_json_body(body) {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+
+        let label = req.label.trim();
+        let property = req.property.trim();
+        if label.is_empty() || property.is_empty() {
+            return HttpResponse::error(400, "both 'label' and 'property' must be non-empty");
+        }
+
+        if let Err(err) = GraphStore::create_unique_constraint(&mut self.store, label, property) {
+            return graph_error_to_response(&err);
+        }
+
+        HttpResponse::json(
+            200,
+            &ConstraintMutationResponse {
+                ok: true,
+                removed: None,
+                constraints: self.collect_constraints(),
+            },
+        )
+    }
+
+    fn handle_delete_constraint(&mut self, body: &[u8], query_str: Option<&str>) -> HttpResponse {
+        let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
+            match parse_constraint_query_params(query_str) {
+                Some(parsed) => parsed,
+                None => {
+                    return HttpResponse::error(
+                        400,
+                        "expected JSON body with 'label' and 'property'",
+                    );
+                }
+            }
+        } else {
+            match parse_json_body::<ConstraintRequest>(body) {
+                Ok(parsed) => parsed,
+                Err(resp) => return resp,
+            }
+        };
+
+        let label = req.label.trim();
+        let property = req.property.trim();
+        if label.is_empty() || property.is_empty() {
+            return HttpResponse::error(400, "both 'label' and 'property' must be non-empty");
+        }
+
+        let removed = match GraphStore::drop_unique_constraint(&mut self.store, label, property) {
+            Ok(existed) => existed,
+            Err(err) => return graph_error_to_response(&err),
+        };
+
+        HttpResponse::json(
+            200,
+            &ConstraintMutationResponse {
+                ok: true,
+                removed: Some(removed),
+                constraints: self.collect_constraints(),
             },
         )
     }
@@ -840,6 +997,8 @@ struct OverviewResponse {
     labels: Vec<NameCountDto>,
     rel_types: Vec<NameCountDto>,
     indexes: Vec<IndexDto>,
+    range_indexes: Vec<IndexDto>,
+    constraints: Vec<IndexDto>,
     wal_path: Option<String>,
     wal_bytes: Option<u64>,
     sync_mode: &'static str,
@@ -904,6 +1063,8 @@ struct QueryResponse {
     plan: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    schema_changed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -916,6 +1077,8 @@ struct ProfileResponse {
     elapsed_us: u64,
     table: String,
     profile: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    schema_changed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -924,18 +1087,51 @@ struct ExplainResponse {
     plan: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiIndexKind {
+    Exact,
+    Range,
+}
+
+impl ApiIndexKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Range => "range",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct IndexRequest {
     label: String,
     property: String,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct IndexMutationResponse {
     ok: bool,
+    kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     removed: Option<bool>,
     indexes: Vec<IndexDto>,
+    range_indexes: Vec<IndexDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConstraintRequest {
+    label: String,
+    property: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ConstraintMutationResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed: Option<bool>,
+    constraints: Vec<IndexDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1055,7 +1251,66 @@ fn json_to_property_value(key: &str, value: &Value) -> std::result::Result<Prope
     }
 }
 
+fn graph_error_to_response(err: &GraphError) -> HttpResponse {
+    let status = match err {
+        GraphError::ConstraintViolation { .. } => 409,
+        GraphError::Io(_) | GraphError::WalCorruption { .. } => 500,
+        _ => 400,
+    };
+    HttpResponse::error(status, err.to_string())
+}
+
+const fn is_schema_mutation_plan(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::CreateIndexOp { .. }
+            | PhysicalPlan::DropIndexOp { .. }
+            | PhysicalPlan::CreateConstraintOp { .. }
+            | PhysicalPlan::DropConstraintOp { .. }
+    )
+}
+
+fn parse_index_kind(raw: Option<&str>) -> std::result::Result<ApiIndexKind, HttpResponse> {
+    let Some(text) = raw else {
+        return Ok(ApiIndexKind::Exact);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("exact") {
+        Ok(ApiIndexKind::Exact)
+    } else if trimmed.eq_ignore_ascii_case("range") {
+        Ok(ApiIndexKind::Range)
+    } else {
+        Err(HttpResponse::error(
+            400,
+            format!("invalid index kind '{trimmed}' (expected 'exact' or 'range')"),
+        ))
+    }
+}
+
 fn parse_index_query_params(query: Option<&str>) -> Option<IndexRequest> {
+    let q = query?;
+    let mut label = None;
+    let mut property = None;
+    let mut kind = None;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let decoded = percent_decode(v);
+            match k {
+                "label" => label = Some(decoded),
+                "property" => property = Some(decoded),
+                "kind" => kind = Some(decoded),
+                _ => {}
+            }
+        }
+    }
+    Some(IndexRequest {
+        label: label?,
+        property: property?,
+        kind,
+    })
+}
+
+fn parse_constraint_query_params(query: Option<&str>) -> Option<ConstraintRequest> {
     let q = query?;
     let mut label = None;
     let mut property = None;
@@ -1069,7 +1324,7 @@ fn parse_index_query_params(query: Option<&str>) -> Option<IndexRequest> {
             }
         }
     }
-    Some(IndexRequest {
+    Some(ConstraintRequest {
         label: label?,
         property: property?,
     })
@@ -1371,6 +1626,10 @@ fn scenario_name_to_id(name: &str) -> Option<&'static str> {
         "2-Hop Traversal (10k graph)" => Some("query_2hop_traversal"),
         "3-Hop Traversal (10k graph)" => Some("query_3hop_traversal"),
         "Filtered MATCH WHERE (10k graph)" => Some("query_filtered_where"),
+        "Range Index Seek age 55..=58 (10k graph)" => Some("query_range_index_seek"),
+        "Prepared 1-Hop Traversal (10k graph)" => Some("query_prepared_1hop"),
+        "PageRank 10 iters (10k graph)" => Some("algo_pagerank_10k"),
+        "Connected Components (10k graph)" => Some("algo_connected_components_10k"),
         "OPTIONAL MATCH + COALESCE (10k graph)" => Some("query_optional_match"),
         "WITH + Aggregation (10k graph)" => Some("query_with_aggregation"),
         "UNWIND + CASE (200 items, LIMIT 50)" => Some("query_unwind_case"),
@@ -1395,6 +1654,14 @@ fn scenario_name_to_id(name: &str) -> Option<&'static str> {
                 Some("query_reduce_map_projection")
             } else if lower.contains("wal") && lower.contains("compact") {
                 Some("wal_compaction_10k")
+            } else if lower.contains("range") && lower.contains("seek") {
+                Some("query_range_index_seek")
+            } else if lower.contains("prepared") && lower.contains("1-hop") {
+                Some("query_prepared_1hop")
+            } else if lower.contains("pagerank") {
+                Some("algo_pagerank_10k")
+            } else if lower.contains("connected components") {
+                Some("algo_connected_components_10k")
             } else {
                 None
             }
@@ -1511,6 +1778,22 @@ mod tests {
         assert_eq!(
             scenario_name_to_id("WAL Compaction (10k -> 2k live)"),
             Some("wal_compaction_10k")
+        );
+        assert_eq!(
+            scenario_name_to_id("Range Index Seek age 55..=58 (10k graph)"),
+            Some("query_range_index_seek")
+        );
+        assert_eq!(
+            scenario_name_to_id("Prepared 1-Hop Traversal (10k graph)"),
+            Some("query_prepared_1hop")
+        );
+        assert_eq!(
+            scenario_name_to_id("PageRank 10 iters (10k graph)"),
+            Some("algo_pagerank_10k")
+        );
+        assert_eq!(
+            scenario_name_to_id("Connected Components (10k graph)"),
+            Some("algo_connected_components_10k")
         );
     }
 

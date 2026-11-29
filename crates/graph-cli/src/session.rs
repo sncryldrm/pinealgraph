@@ -2,7 +2,7 @@
 //! and `QueryEngine`.
 
 use crate::splitter::{
-    analyze_buffer, has_non_comment_content, is_incomplete_match_prefix, split_statements,
+    analyze_buffer, has_non_comment_content, is_incomplete_statement_prefix, split_statements,
     strip_trailing_backslash,
 };
 use graph_core::{CompactionStats, GraphError, GraphStore, Result};
@@ -203,11 +203,17 @@ impl ReplSession {
             None => ("in-memory".to_owned(), "n/a (in-memory)"),
         };
 
+        let exact_indexes = self.store.list_property_indexes().len();
+        let range_indexes = self.store.list_range_indexes().len();
+        let unique_constraints = self.store.list_unique_constraints().len();
+
         format!(
-            "Nodes:       {}\nEdges:       {}\nIndexes:     {}\nPersistence: {}\nSync mode:   {}",
+            "Nodes:       {}\nEdges:       {}\nIndexes:     {} exact, {} range\nConstraints: {} unique\nPersistence: {}\nSync mode:   {}",
             self.store.node_count(),
             self.store.edge_count(),
-            self.store.list_property_indexes().len(),
+            exact_indexes,
+            range_indexes,
+            unique_constraints,
             persistence,
             sync_mode
         )
@@ -218,7 +224,7 @@ impl ReplSession {
         concat!(
             "Meta-commands:\n",
             "  :help                     Show supported Cypher syntax and meta-commands\n",
-            "  :stats                    Show node/edge/index counts, persistence path, and sync mode\n",
+            "  :stats                    Show node/edge/index/constraint counts, persistence, and sync mode\n",
             "  :explain <CYPHER>         Print the optimized physical query plan\n",
             "  :profile <CYPHER>         Execute a query and print per-operator row/timing profile\n",
             "  :index <Label> <property> Create and persist a secondary property index\n",
@@ -233,15 +239,22 @@ impl ReplSession {
             "                            shortestPath(...), allShortestPaths(...)\n",
             "  WHERE                     =, <>, <, <=, >, >=, =~, AND, OR, XOR, NOT, IS [NOT] NULL,\n",
             "                            IN, CONTAINS, STARTS WITH, ENDS WITH, EXISTS(...), n:Label\n",
+            "  Subqueries                CALL { ... }, EXISTS { ... }, COUNT { ... }, COLLECT { ... }\n",
             "  WITH / UNWIND / UNION     Query pipelining, list expansion, UNION [ALL]\n",
             "  SET / REMOVE / DELETE     Update/remove properties & labels, [DETACH] DELETE\n",
-            "  FOREACH / CALL { ... }    List mutation loops and correlated subqueries\n",
-            "  INDEX / SHOW              CREATE/DROP INDEX FOR (n:Label) ON (n.prop),\n",
-            "                            SHOW INDEXES | LABELS | RELATIONSHIP TYPES\n",
+            "  FOREACH                   List mutation loops: FOREACH (x IN list | ...)\n",
+            "  CALL algo.*               CALL algo.pageRank | connectedComponents | dijkstra |\n",
+            "                            triangleCount | degree(...) [YIELD ... [WHERE ...]]\n",
+            "  CALL db.*                 CALL db.stats | labels | relationshipTypes | indexes | constraints()\n",
+            "  INDEX                     CREATE INDEX / CREATE RANGE INDEX / DROP [RANGE] INDEX\n",
+            "                            FOR (n:Label) ON (n.prop)\n",
+            "  CONSTRAINT                CREATE CONSTRAINT [IF NOT EXISTS] FOR (n:Label) REQUIRE n.prop IS UNIQUE\n",
+            "                            DROP CONSTRAINT [IF EXISTS] FOR (n:Label) REQUIRE n.prop IS UNIQUE\n",
+            "  SHOW                      SHOW INDEXES | SHOW CONSTRAINTS | SHOW LABELS | SHOW RELATIONSHIP TYPES\n",
             "  RETURN                    [DISTINCT] expr [AS alias], ORDER BY, SKIP, LIMIT,\n",
             "                            CASE, map projections, list comprehensions, reduce(...)\n",
-            "  Aggs & Funcs              count, sum, avg, min, max, collect, id, labels, type,\n",
-            "                            properties, keys, size, length, nodes, relationships, ...\n",
+            "  Aggs & Funcs              count, sum, avg, min, max, collect, stDev, percentileDisc/Cont,\n",
+            "                            id, labels, type, properties, keys, size, length, nodes, ...\n",
             "\n",
             "Multi-line input: end multi-line queries with ';' (or an empty line)."
         )
@@ -340,7 +353,7 @@ impl ReplSession {
                 self.execute_input_chunk(line, out, err);
                 return CommandOutcome::Continue;
             }
-            if is_incomplete_match_prefix(line) {
+            if is_incomplete_statement_prefix(line) {
                 self.pending_buffer.push_str(line);
                 return CommandOutcome::Continue;
             }
@@ -379,7 +392,7 @@ impl ReplSession {
 
         self.pending_buffer.push_str(line);
         let combined_state = analyze_buffer(&self.pending_buffer);
-        if combined_state.ends_with_semicolon {
+        if combined_state.ends_with_semicolon && !combined_state.needs_continuation() {
             let chunk = std::mem::take(&mut self.pending_buffer);
             self.execute_input_chunk(&chunk, out, err);
         }

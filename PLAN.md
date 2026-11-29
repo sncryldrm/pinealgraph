@@ -117,3 +117,27 @@ Faz 1 dalları birleştirilip `cargo test --workspace` geçtikten sonra yürüt�
 - [x] **Görsel Tarayıcı Doğrulaması, Skill Güncelleme & `@verifier-v2` Son Denetimi**:
   - Canlı tarayıcıda Studio UI v2 doğrulaması (6/6 PASS, 0 konsol hatası) + sunucunun `http://127.0.0.1:7475` üzerinde hazır bırakılması
   - 4 `.agent/skills/*/SKILL.md` dosyası, `docs/ARCHITECTURE.md` ve `PLAN.md` güncellemesi + bağımsız `@verifier-v2` onayı (147 passed, 0 failed, 0 clippy warnings)
+
+---
+
+## Faz 6: Aralık İndeksleri, Tekillik Kısıtları, Dahili Graf Algoritmaları (`CALL algo.*`), `PreparedQuery` & Graph Studio UI v3
+- [x] **Wave 6.0 (Koordinatör Bariyeri)**:
+  - `graph-core` içine `GraphError::ConstraintViolation` + `GraphStore` aralık indeksi (`*range_index*`, `for_each_node_by_property_range`) ve tekillik kısıtı (`*unique_constraint*`) kancalarının eklenmesi
+- [x] **@storage-v3 (`crates/graph-storage`) — BTree Range Index, Uniqueness Constraints & WAL Tag 19–22**:
+  - `BTreeMap<OrderedIndexKey, NodeIdSet>` tabanlı $O(\log N + K)$ aralık indeksi (sayısal `Int`/`Float` + string önek aralıkları)
+  - Tüm yazma yollarında O(1) `UniqueConstraint` doğrulaması (batch atomikliği dahil)
+  - WAL tag `19 = CreateRangeIndex`, `20 = DropRangeIndex`, `21 = CreateUniqueConstraint`, `22 = DropUniqueConstraint` + `compact_wal()` koruması ve kapsamlı testler
+- [x] **@cypher-v3 (`crates/graph-cypher`) — `CALL ... YIELD`, `RANGE INDEX`, `CONSTRAINT`, Subquery İfadeleri**:
+  - Yeni anahtar sözcükler (`YIELD`, `RANGE`, `CONSTRAINT`, `CONSTRAINTS`, `REQUIRE`, `UNIQUE` => 68 anahtar sözcük)
+  - `CALL <proc>(...) [YIELD ... [WHERE ...]]`, `CREATE/DROP [RANGE] INDEX`, `CREATE/DROP CONSTRAINT ... IS UNIQUE`, `SHOW CONSTRAINTS`, `EXISTS { ... }`, `COUNT { ... }`, `COLLECT { ... }`
+- [x] **@engine-v3 (`crates/graph-engine`) — `PropertyRangeSeek`, `PreparedQuery` & `CALL algo.*` / `db.*`**:
+  - `PropertyRangeSeek` planlayıcı optimizasyonu (aralık `>`/`>=`/`<`/`<=` + `STARTS WITH` önek seek + `LIMIT` pushdown)
+  - Lex/parse tekrarını sıfırlayan `PreparedQuery` (`prepare` / `execute_prepared`) API'si
+  - 5 dahili graf algoritması (`algo.pageRank`, `algo.connectedComponents`, `algo.dijkstra`, `algo.triangleCount`, `algo.degree`) + 5 `db.*` prosedürü (`stats`, `labels`, `relationshipTypes`, `indexes`, `constraints`) + `EXISTS`/`COUNT`/`COLLECT` alt sorgu ifadeleri + ek fonksiyonlar (`toStringOrNull`, `randomUUID`, `date`)
+- [x] **@studio-v3 (`crates/graph-studio`) & `@cli-v3` (`crates/graph-cli`)**:
+  - Studio UI v3: PageRank dinamik düğüm boyutlandırma, Connected Components topluluk renklendirmesi, Dijkstra yol vurgusu, 1-tık Analytics paneli, Range Index & Unique Constraint yöneticisi (`/api/constraints`), 28 senaryolu Benchmark sekmesi, Faz 5 UI cilalarının giderilmesi
+  - CLI v3: `:stats` aralık indeksi/kısıt gösterimi, `:help` güncellemesi, kalıcı range index + unique constraint + `CALL algo.*` e2e testleri
+- [x] **@bench-v3 (`crates/graph-bench`, `benchmarks/`) — 28 Senaryolu Canlı Neo4j 5.26.33 Kıyaslaması**:
+  - Yeni senaryolar: `query_range_index_seek` (canlı Neo4j Range Index karşısında), `query_prepared_1hop`, `algo_pagerank_10k`, `algo_connected_components_10k` + Criterion (`6` grup / `25` benchmark)
+- [x] **Canlı Tarayıcı Doğrulaması, Skill Güncelleme & `@verifier-v3` Son Denetimi**:
+  - Studio v3 canlı tarayıcı QA'sı (7/7 PASS, 0 konsol hatası, 23/23 `200 OK`, sunucu `http://127.0.0.1:7475` üzerinde canlı) + 4 skill, `docs/ARCHITECTURE.md` ve `PLAN.md` güncellemesi + bağımsız `@verifier-v3` onayı (178 passed, 0 failed, 0 clippy warnings)

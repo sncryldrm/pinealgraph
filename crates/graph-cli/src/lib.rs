@@ -13,7 +13,9 @@ pub use graph_storage;
 pub use session::{
     format_execution_summary, CommandOutcome, ExecMode, QueryExecution, ReplSession,
 };
-pub use splitter::{analyze_buffer, split_statements, BufferState};
+pub use splitter::{
+    analyze_buffer, is_incomplete_statement_prefix, split_statements, BufferState,
+};
 
 use graph_core::Result;
 use std::io::{self, BufRead, IsTerminal, Write};

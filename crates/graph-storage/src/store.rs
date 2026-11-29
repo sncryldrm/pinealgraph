@@ -1,13 +1,14 @@
 use crate::config::{StorageConfig, SyncMode};
-use crate::index::{LabelIndex, PropertyIndex};
+use crate::index::{IndexKey, LabelIndex, NodeIdSet, PropertyIndex, RangeIndex};
 use crate::wal::{WalRecord, WalWriter};
 use graph_core::{
     AdjEntry, CompactionStats, Direction, Edge, EdgeId, GraphError, GraphStore, Node, NodeId,
     PropertyMap, PropertyValue, Result,
 };
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::ops::ControlFlow;
+use std::ops::{Bound, ControlFlow};
 use std::path::{Path, PathBuf};
 
 /// Compact, copyable adjacency record stored in per-node `outgoing` and `incoming` lists.
@@ -22,8 +23,9 @@ struct AdjRecord {
 }
 
 /// Embedded in-memory property graph store backed by dense arenas, directed/undirected adjacency
-/// indexes, O(1) label index, optional secondary `(label, property)` equality indexes, and an
-/// optional CRC32-protected binary write-ahead log (WAL).
+/// indexes, O(1) label index, optional secondary `(label, property)` equality & ordered range
+/// indexes, optional uniqueness constraints, and an optional CRC32-protected binary write-ahead
+/// log (WAL).
 #[derive(Debug)]
 pub struct InMemoryGraphStore {
     config: StorageConfig,
@@ -36,6 +38,8 @@ pub struct InMemoryGraphStore {
     rel_type_ids: HashMap<String, u32>,
     label_index: LabelIndex,
     property_index: PropertyIndex,
+    range_index: RangeIndex,
+    constraint_index: PropertyIndex,
     wal: Option<WalWriter>,
 }
 
@@ -60,6 +64,8 @@ impl InMemoryGraphStore {
             rel_type_ids: HashMap::new(),
             label_index: LabelIndex::default(),
             property_index: PropertyIndex::default(),
+            range_index: RangeIndex::default(),
+            constraint_index: PropertyIndex::default(),
             wal: None,
         }
     }
@@ -90,6 +96,8 @@ impl InMemoryGraphStore {
             rel_type_ids: HashMap::new(),
             label_index: LabelIndex::default(),
             property_index: PropertyIndex::default(),
+            range_index: RangeIndex::default(),
+            constraint_index: PropertyIndex::default(),
             wal: None,
         };
 
@@ -177,9 +185,80 @@ impl InMemoryGraphStore {
         Ok(self.apply_drop_property_index(label, key))
     }
 
+    /// Registers an ordered range index for `(label, key)`, writing WAL tag `19` before
+    /// backfilling in memory when persistence is enabled. No-op (and writes no WAL frame) if
+    /// already indexed.
+    pub fn create_range_index_persisted(
+        &mut self,
+        label: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Result<()> {
+        let label = label.into();
+        let key = key.into();
+        if self.range_index.has_index(&label, &key) {
+            return Ok(());
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_create_range_index(&label, &key)?;
+        }
+        self.apply_create_range_index(label, key);
+        Ok(())
+    }
+
+    /// Drops an existing ordered range index for `(label, key)`, writing WAL tag `20` before
+    /// updating memory when persistence is enabled. Returns `true` if the index existed (and
+    /// writes no WAL frame if absent).
+    pub fn drop_range_index_persisted(&mut self, label: &str, key: &str) -> Result<bool> {
+        if !self.range_index.has_index(label, key) {
+            return Ok(false);
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_drop_range_index(label, key)?;
+        }
+        Ok(self.apply_drop_range_index(label, key))
+    }
+
+    /// Creates a uniqueness constraint for `(label, key)`, validating all existing live nodes
+    /// first, then writing WAL tag `21` before updating in-memory state. Idempotent (writes no
+    /// WAL frame if already registered).
+    pub fn create_unique_constraint_persisted(
+        &mut self,
+        label: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Result<()> {
+        let label = label.into();
+        let key = key.into();
+        if self.constraint_index.has_index(&label, &key) {
+            return Ok(());
+        }
+        self.validate_existing_unique_constraint(&label, &key)?;
+        if let Some(wal) = &mut self.wal {
+            wal.append_create_unique_constraint(&label, &key)?;
+        }
+        self.apply_create_unique_constraint(label, key);
+        Ok(())
+    }
+
+    /// Drops an existing uniqueness constraint for `(label, key)`, writing WAL tag `22` before
+    /// updating memory when persistence is enabled. Returns `true` if the constraint existed (and
+    /// writes no WAL frame if absent).
+    pub fn drop_unique_constraint_persisted(&mut self, label: &str, key: &str) -> Result<bool> {
+        if !self.constraint_index.has_index(label, key) {
+            return Ok(false);
+        }
+        if let Some(wal) = &mut self.wal {
+            wal.append_drop_unique_constraint(label, key)?;
+        }
+        Ok(self.apply_drop_unique_constraint(label, key))
+    }
+
     /// Rewrites persistent WAL state into a crash-safe, atomically replaced snapshot of all live
-    /// nodes, live edges, monotonic ID high-water marks, and registered secondary property
-    /// indexes.
+    /// nodes, live edges, monotonic ID high-water marks, registered secondary equality & ordered
+    /// range indexes, and active uniqueness constraints.
+    ///
+    /// [`CompactionStats::persisted_indexes`] reports the combined count of persisted exact
+    /// property indexes and ordered range indexes; active uniqueness constraints are also
+    /// persisted in the compacted WAL.
     ///
     /// Ephemeral in-memory stores return zero-byte [`CompactionStats`] with live counts.
     pub fn compact_wal(&mut self) -> Result<CompactionStats> {
@@ -189,7 +268,8 @@ impl InMemoryGraphStore {
                 bytes_after: 0,
                 live_nodes: self.live_nodes,
                 live_edges: self.live_edges,
-                persisted_indexes: self.property_index.list_indexes().len(),
+                persisted_indexes: self.property_index.list_indexes().len()
+                    + self.range_index.list_indexes().len(),
             });
         };
 
@@ -310,13 +390,25 @@ impl InMemoryGraphStore {
         }
 
         // Persist every active secondary property index deterministically.
-        let indexes = self.property_index.list_indexes();
-        for (label, key) in &indexes {
+        let property_indexes = self.property_index.list_indexes();
+        for (label, key) in &property_indexes {
             writer.append_create_property_index(label, key)?;
         }
 
+        // Persist every active ordered range index deterministically.
+        let range_indexes = self.range_index.list_indexes();
+        for (label, key) in &range_indexes {
+            writer.append_create_range_index(label, key)?;
+        }
+
+        // Persist every active uniqueness constraint deterministically.
+        let unique_constraints = self.constraint_index.list_indexes();
+        for (label, key) in &unique_constraints {
+            writer.append_create_unique_constraint(label, key)?;
+        }
+
         writer.flush()?;
-        Ok(indexes.len())
+        Ok(property_indexes.len() + range_indexes.len())
     }
 
     // --- Internal ID & Interning Helpers ---
@@ -379,8 +471,18 @@ impl InMemoryGraphStore {
         for label in &node.labels {
             self.label_index.insert(label, id);
         }
-        self.property_index
-            .index_node(id, &node.labels, &node.properties);
+        if !self.property_index.is_empty() {
+            self.property_index
+                .index_node(id, &node.labels, &node.properties);
+        }
+        if !self.range_index.is_empty() {
+            self.range_index
+                .index_node(id, &node.labels, &node.properties);
+        }
+        if !self.constraint_index.is_empty() {
+            self.constraint_index
+                .index_node(id, &node.labels, &node.properties);
+        }
         self.nodes.push(Some(node));
         self.outgoing.push(Vec::new());
         self.incoming.push(Vec::new());
@@ -424,15 +526,38 @@ impl InMemoryGraphStore {
             return;
         };
         let old_val = node.properties.insert(key.clone(), value);
-        if !self.property_index.is_empty() {
+        if !self.property_index.is_empty()
+            || !self.range_index.is_empty()
+            || !self.constraint_index.is_empty()
+        {
             let new_val = node.properties.get(&key);
-            self.property_index.on_property_changed(
-                id,
-                &node.labels,
-                &key,
-                old_val.as_ref(),
-                new_val,
-            );
+            if !self.property_index.is_empty() {
+                self.property_index.on_property_changed(
+                    id,
+                    &node.labels,
+                    &key,
+                    old_val.as_ref(),
+                    new_val,
+                );
+            }
+            if !self.range_index.is_empty() {
+                self.range_index.on_property_changed(
+                    id,
+                    &node.labels,
+                    &key,
+                    old_val.as_ref(),
+                    new_val,
+                );
+            }
+            if !self.constraint_index.is_empty() {
+                self.constraint_index.on_property_changed(
+                    id,
+                    &node.labels,
+                    &key,
+                    old_val.as_ref(),
+                    new_val,
+                );
+            }
         }
     }
 
@@ -463,6 +588,24 @@ impl InMemoryGraphStore {
                     None,
                 );
             }
+            if !self.range_index.is_empty() {
+                self.range_index.on_property_changed(
+                    id,
+                    &node.labels,
+                    key,
+                    Some(&old_val),
+                    None,
+                );
+            }
+            if !self.constraint_index.is_empty() {
+                self.constraint_index.on_property_changed(
+                    id,
+                    &node.labels,
+                    key,
+                    Some(&old_val),
+                    None,
+                );
+            }
         }
     }
 
@@ -479,6 +622,14 @@ impl InMemoryGraphStore {
         self.label_index.insert(&label, id);
         if !self.property_index.is_empty() {
             self.property_index
+                .on_label_added(id, &label, &node.properties);
+        }
+        if !self.range_index.is_empty() {
+            self.range_index
+                .on_label_added(id, &label, &node.properties);
+        }
+        if !self.constraint_index.is_empty() {
+            self.constraint_index
                 .on_label_added(id, &label, &node.properties);
         }
         node.labels.push(label);
@@ -498,6 +649,14 @@ impl InMemoryGraphStore {
         self.label_index.remove(label, id);
         if !self.property_index.is_empty() {
             self.property_index
+                .on_label_removed(id, label, &node.properties);
+        }
+        if !self.range_index.is_empty() {
+            self.range_index
+                .on_label_removed(id, label, &node.properties);
+        }
+        if !self.constraint_index.is_empty() {
+            self.constraint_index
                 .on_label_removed(id, label, &node.properties);
         }
     }
@@ -569,8 +728,18 @@ impl InMemoryGraphStore {
         for label in &node.labels {
             self.label_index.remove(label, id);
         }
-        self.property_index
-            .deindex_node(id, &node.labels, &node.properties);
+        if !self.property_index.is_empty() {
+            self.property_index
+                .deindex_node(id, &node.labels, &node.properties);
+        }
+        if !self.range_index.is_empty() {
+            self.range_index
+                .deindex_node(id, &node.labels, &node.properties);
+        }
+        if !self.constraint_index.is_empty() {
+            self.constraint_index
+                .deindex_node(id, &node.labels, &node.properties);
+        }
         self.live_nodes -= 1;
     }
 
@@ -642,6 +811,289 @@ impl InMemoryGraphStore {
         self.property_index.drop_index(label, key)
     }
 
+    fn apply_create_range_index(&mut self, label: String, key: String) -> bool {
+        if !self.range_index.register_index(label.clone(), key.clone()) {
+            return false;
+        }
+        for &node_id in self.label_index.nodes_slice(&label) {
+            if let Some(node) = Self::node_index(node_id)
+                .and_then(|idx| self.nodes.get(idx))
+                .and_then(Option::as_ref)
+            {
+                if let Some(val) = node.property(&key) {
+                    self.range_index.insert_single(&label, &key, val, node_id);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_drop_range_index(&mut self, label: &str, key: &str) -> bool {
+        self.range_index.drop_index(label, key)
+    }
+
+    fn apply_create_unique_constraint(&mut self, label: String, key: String) -> bool {
+        if !self.constraint_index.register_index(label.clone(), key.clone()) {
+            return false;
+        }
+        for &node_id in self.label_index.nodes_slice(&label) {
+            if let Some(node) = Self::node_index(node_id)
+                .and_then(|idx| self.nodes.get(idx))
+                .and_then(Option::as_ref)
+            {
+                if let Some(val) = node.property(&key) {
+                    self.constraint_index
+                        .insert_single(&label, &key, val, node_id);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_drop_unique_constraint(&mut self, label: &str, key: &str) -> bool {
+        self.constraint_index.drop_index(label, key)
+    }
+
+    // --- Range & Uniqueness Constraint Validation Helpers ---
+
+    fn property_in_range(
+        prop: &PropertyValue,
+        lower: Bound<&PropertyValue>,
+        upper: Bound<&PropertyValue>,
+    ) -> bool {
+        let lower_ok = match lower {
+            Bound::Unbounded => true,
+            Bound::Included(v) => matches!(
+                prop.partial_cmp_cypher(v),
+                Some(Ordering::Greater | Ordering::Equal)
+            ),
+            Bound::Excluded(v) => matches!(prop.partial_cmp_cypher(v), Some(Ordering::Greater)),
+        };
+        if !lower_ok {
+            return false;
+        }
+        match upper {
+            Bound::Unbounded => true,
+            Bound::Included(v) => matches!(
+                prop.partial_cmp_cypher(v),
+                Some(Ordering::Less | Ordering::Equal)
+            ),
+            Bound::Excluded(v) => matches!(prop.partial_cmp_cypher(v), Some(Ordering::Less)),
+        }
+    }
+
+    fn check_unique_bucket_conflict(
+        &self,
+        label: &str,
+        key: &str,
+        value: &PropertyValue,
+        buckets: &HashMap<IndexKey, NodeIdSet>,
+        exclude_node: Option<NodeId>,
+    ) -> Result<()> {
+        let Some(idx_key) = IndexKey::from_property_value(value) else {
+            return Ok(());
+        };
+        let Some(existing_ids) = buckets.get(&idx_key) else {
+            return Ok(());
+        };
+        let is_exact = idx_key.is_exact_bucket();
+        for &existing_id in existing_ids.as_slice() {
+            if exclude_node == Some(existing_id) {
+                continue;
+            }
+            if is_exact {
+                return Err(GraphError::ConstraintViolation {
+                    label: label.to_owned(),
+                    property: key.to_owned(),
+                    value: value.to_string(),
+                });
+            }
+            if let Some(existing_node) = self.get_node_internal(existing_id) {
+                if let Some(existing_prop) = existing_node.property(key) {
+                    if existing_prop.eq_cypher(value) == Some(true) {
+                        return Err(GraphError::ConstraintViolation {
+                            label: label.to_owned(),
+                            property: key.to_owned(),
+                            value: value.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_existing_unique_constraint(&self, label: &str, key: &str) -> Result<()> {
+        let mut seen: HashMap<IndexKey, Vec<&PropertyValue>> = HashMap::new();
+        for &node_id in self.label_index.nodes_slice(label) {
+            let Some(node) = self.get_node_internal(node_id) else {
+                continue;
+            };
+            let Some(val) = node.property(key) else {
+                continue;
+            };
+            let Some(idx_key) = IndexKey::from_property_value(val) else {
+                continue;
+            };
+            let is_exact = idx_key.is_exact_bucket();
+            let bucket = seen.entry(idx_key).or_default();
+            let collides = if is_exact {
+                !bucket.is_empty()
+            } else {
+                bucket
+                    .iter()
+                    .any(|existing| existing.eq_cypher(val) == Some(true))
+            };
+            if collides {
+                return Err(GraphError::ConstraintViolation {
+                    label: label.to_owned(),
+                    property: key.to_owned(),
+                    value: val.to_string(),
+                });
+            }
+            bucket.push(val);
+        }
+        Ok(())
+    }
+
+    fn validate_create_node_constraints(
+        &self,
+        labels: &[String],
+        properties: &PropertyMap,
+    ) -> Result<()> {
+        if labels.is_empty() || properties.is_empty() {
+            return Ok(());
+        }
+        for label in labels {
+            let Some(constrained_keys) = self.constraint_index.keys_for_label(label) else {
+                continue;
+            };
+            for (key, buckets) in constrained_keys {
+                if let Some(val) = properties.get(key.as_str()) {
+                    self.check_unique_bucket_conflict(label, key, val, buckets, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_create_nodes_batch_constraints(&self, prepared: &[Node]) -> Result<()> {
+        let mut batch_seen: HashMap<(&str, &str), HashMap<IndexKey, Vec<&PropertyValue>>> =
+            HashMap::new();
+        for node in prepared {
+            if node.labels.is_empty() || node.properties.is_empty() {
+                continue;
+            }
+            for label in &node.labels {
+                let Some(constrained_keys) = self.constraint_index.keys_for_label(label) else {
+                    continue;
+                };
+                for (key, buckets) in constrained_keys {
+                    let Some(val) = node.properties.get(key.as_str()) else {
+                        continue;
+                    };
+                    self.check_unique_bucket_conflict(label, key, val, buckets, None)?;
+                    let Some(idx_key) = IndexKey::from_property_value(val) else {
+                        continue;
+                    };
+                    let is_exact = idx_key.is_exact_bucket();
+                    let seen_buckets = batch_seen
+                        .entry((label.as_str(), key.as_str()))
+                        .or_default();
+                    let bucket = seen_buckets.entry(idx_key).or_default();
+                    let collides = if is_exact {
+                        !bucket.is_empty()
+                    } else {
+                        bucket
+                            .iter()
+                            .any(|existing| existing.eq_cypher(val) == Some(true))
+                    };
+                    if collides {
+                        return Err(GraphError::ConstraintViolation {
+                            label: label.clone(),
+                            property: key.clone(),
+                            value: val.to_string(),
+                        });
+                    }
+                    bucket.push(val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_set_node_property_constraints(
+        &self,
+        id: NodeId,
+        labels: &[String],
+        key: &str,
+        value: &PropertyValue,
+    ) -> Result<()> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        for label in labels {
+            if let Some(buckets) = self.constraint_index.buckets_for(label, key) {
+                self.check_unique_bucket_conflict(label, key, value, buckets, Some(id))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_set_node_properties_constraints(
+        &self,
+        id: NodeId,
+        labels: &[String],
+        updates: &[(String, PropertyValue)],
+    ) -> Result<()> {
+        if labels.is_empty() || updates.is_empty() {
+            return Ok(());
+        }
+        let any_constrained = labels
+            .iter()
+            .any(|label| self.constraint_index.keys_for_label(label).is_some());
+        if !any_constrained {
+            return Ok(());
+        }
+        let mut final_values: HashMap<&str, &PropertyValue> = HashMap::with_capacity(updates.len());
+        for (key, value) in updates {
+            final_values.insert(key.as_str(), value);
+        }
+        for label in labels {
+            let Some(constrained_keys) = self.constraint_index.keys_for_label(label) else {
+                continue;
+            };
+            for (key, buckets) in constrained_keys {
+                if let Some(&val) = final_values.get(key.as_str()) {
+                    if !val.is_null() {
+                        self.check_unique_bucket_conflict(label, key, val, buckets, Some(id))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_add_node_label_constraints(
+        &self,
+        id: NodeId,
+        label: &str,
+        properties: &PropertyMap,
+    ) -> Result<()> {
+        if properties.is_empty() {
+            return Ok(());
+        }
+        let Some(constrained_keys) = self.constraint_index.keys_for_label(label) else {
+            return Ok(());
+        };
+        for (key, buckets) in constrained_keys {
+            if let Some(val) = properties.get(key.as_str()) {
+                self.check_unique_bucket_conflict(label, key, val, buckets, Some(id))?;
+            }
+        }
+        Ok(())
+    }
+
     // --- WAL Replay ---
 
     fn replay_record(&mut self, record: WalRecord, offset: u64) -> Result<()> {
@@ -659,20 +1111,50 @@ impl InMemoryGraphStore {
                         "CreateNode ID mismatch: expected {expected}, found {id}"
                     )));
                 }
-                self.apply_created_node(Node::new(id, labels, properties));
+                let node = Node::new(id, labels, properties);
+                if !self.constraint_index.is_empty() {
+                    if let Err(err) =
+                        self.validate_create_node_constraints(&node.labels, &node.properties)
+                    {
+                        return Err(corrupt(format!("CreateNode constraint replay failed: {err}")));
+                    }
+                }
+                self.apply_created_node(node);
             }
             WalRecord::CreateNodesBatch { nodes } => {
                 self.nodes.reserve(nodes.len());
                 self.outgoing.reserve(nodes.len());
                 self.incoming.reserve(nodes.len());
-                for (id, labels, properties) in nodes {
-                    let expected = self.next_node_id();
-                    if id != expected {
+                if self.constraint_index.is_empty() {
+                    for (id, labels, properties) in nodes {
+                        let expected = self.next_node_id();
+                        if id != expected {
+                            return Err(corrupt(format!(
+                                "CreateNodesBatch ID mismatch: expected {expected}, found {id}"
+                            )));
+                        }
+                        self.apply_created_node(Node::new(id, labels, properties));
+                    }
+                } else {
+                    let mut prepared = Vec::with_capacity(nodes.len());
+                    let start = self.nodes.len() as u64;
+                    for (offset, (id, labels, properties)) in nodes.into_iter().enumerate() {
+                        let expected = NodeId::new(start + offset as u64);
+                        if id != expected {
+                            return Err(corrupt(format!(
+                                "CreateNodesBatch ID mismatch: expected {expected}, found {id}"
+                            )));
+                        }
+                        prepared.push(Node::new(id, labels, properties));
+                    }
+                    if let Err(err) = self.validate_create_nodes_batch_constraints(&prepared) {
                         return Err(corrupt(format!(
-                            "CreateNodesBatch ID mismatch: expected {expected}, found {id}"
+                            "CreateNodesBatch constraint replay failed: {err}"
                         )));
                     }
-                    self.apply_created_node(Node::new(id, labels, properties));
+                    for node in prepared {
+                        self.apply_created_node(node);
+                    }
                 }
             }
             WalRecord::CreateEdge {
@@ -715,14 +1197,32 @@ impl InMemoryGraphStore {
                 }
             }
             WalRecord::SetNodeProperty { id, key, value } => {
-                if self.get_node_internal(id).is_none() {
+                let Some(node) = self.get_node_internal(id) else {
                     return Err(corrupt(format!("SetNodeProperty on missing {id}")));
+                };
+                if !value.is_null() && !self.constraint_index.is_empty() {
+                    if let Err(err) =
+                        self.validate_set_node_property_constraints(id, &node.labels, &key, &value)
+                    {
+                        return Err(corrupt(format!(
+                            "SetNodeProperty constraint replay failed: {err}"
+                        )));
+                    }
                 }
                 self.apply_set_node_property(id, key, value);
             }
             WalRecord::SetNodeProperties { id, updates } => {
-                if self.get_node_internal(id).is_none() {
+                let Some(node) = self.get_node_internal(id) else {
                     return Err(corrupt(format!("SetNodeProperties on missing {id}")));
+                };
+                if !self.constraint_index.is_empty() {
+                    if let Err(err) =
+                        self.validate_set_node_properties_constraints(id, &node.labels, &updates)
+                    {
+                        return Err(corrupt(format!(
+                            "SetNodeProperties constraint replay failed: {err}"
+                        )));
+                    }
                 }
                 self.apply_set_node_properties(id, updates);
             }
@@ -733,8 +1233,17 @@ impl InMemoryGraphStore {
                 self.apply_remove_node_property(id, &key);
             }
             WalRecord::AddNodeLabel { id, label } => {
-                if self.get_node_internal(id).is_none() {
+                let Some(node) = self.get_node_internal(id) else {
                     return Err(corrupt(format!("AddNodeLabel on missing {id}")));
+                };
+                if !node.has_label(&label) && !self.constraint_index.is_empty() {
+                    if let Err(err) =
+                        self.validate_add_node_label_constraints(id, &label, &node.properties)
+                    {
+                        return Err(corrupt(format!(
+                            "AddNodeLabel constraint replay failed: {err}"
+                        )));
+                    }
                 }
                 self.apply_add_node_label(id, label);
             }
@@ -838,6 +1347,25 @@ impl InMemoryGraphStore {
                     })?;
                     self.edges.resize_with(target_edges, || None);
                 }
+            }
+            WalRecord::CreateRangeIndex { label, key } => {
+                self.apply_create_range_index(label, key);
+            }
+            WalRecord::DropRangeIndex { label, key } => {
+                self.apply_drop_range_index(&label, &key);
+            }
+            WalRecord::CreateUniqueConstraint { label, key } => {
+                if !self.constraint_index.has_index(&label, &key) {
+                    if let Err(err) = self.validate_existing_unique_constraint(&label, &key) {
+                        return Err(corrupt(format!(
+                            "CreateUniqueConstraint replay failed: {err}"
+                        )));
+                    }
+                    self.apply_create_unique_constraint(label, key);
+                }
+            }
+            WalRecord::DropUniqueConstraint { label, key } => {
+                self.apply_drop_unique_constraint(&label, &key);
             }
         }
         Ok(())
@@ -1055,6 +1583,90 @@ impl GraphStore for InMemoryGraphStore {
         self.property_index.list_indexes()
     }
 
+    #[inline]
+    fn has_range_index(&self, label: &str, key: &str) -> bool {
+        self.range_index.has_index(label, key)
+    }
+
+    fn create_range_index(&mut self, label: &str, key: &str) -> Result<()> {
+        self.create_range_index_persisted(label, key)
+    }
+
+    fn drop_range_index(&mut self, label: &str, key: &str) -> Result<bool> {
+        self.drop_range_index_persisted(label, key)
+    }
+
+    fn list_range_indexes(&self) -> Vec<(String, String)> {
+        self.range_index.list_indexes()
+    }
+
+    fn for_each_node_by_property_range(
+        &self,
+        label: &str,
+        key: &str,
+        lower: Bound<&PropertyValue>,
+        upper: Bound<&PropertyValue>,
+        f: &mut dyn FnMut(NodeId) -> ControlFlow<()>,
+    ) {
+        if let Some(domain) = self.range_index.get_domain(label, key) {
+            let handled = domain.for_each_in_range(lower, upper, |candidates, needs_verify| {
+                if !needs_verify {
+                    for &id in candidates {
+                        if f(id).is_break() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                } else {
+                    for &id in candidates {
+                        if let Some(node) = self.get_node_internal(id) {
+                            if let Some(prop) = node.property(key) {
+                                if Self::property_in_range(prop, lower, upper) && f(id).is_break() {
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            if handled {
+                return;
+            }
+        }
+
+        // Fallback to zero-allocation label scan when no range index is registered
+        // (or when both bounds are Unbounded).
+        for &id in self.label_index.nodes_slice(label) {
+            if let Some(node) = self.get_node_internal(id) {
+                if let Some(prop) = node.property(key) {
+                    if !prop.is_null()
+                        && Self::property_in_range(prop, lower, upper)
+                        && f(id).is_break()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_unique_constraint(&self, label: &str, key: &str) -> bool {
+        self.constraint_index.has_index(label, key)
+    }
+
+    fn create_unique_constraint(&mut self, label: &str, key: &str) -> Result<()> {
+        self.create_unique_constraint_persisted(label, key)
+    }
+
+    fn drop_unique_constraint(&mut self, label: &str, key: &str) -> Result<bool> {
+        self.drop_unique_constraint_persisted(label, key)
+    }
+
+    fn list_unique_constraints(&self) -> Vec<(String, String)> {
+        self.constraint_index.list_indexes()
+    }
+
     fn for_each_node_by_property(
         &self,
         label: &str,
@@ -1065,7 +1677,14 @@ impl GraphStore for InMemoryGraphStore {
         if value.is_null() {
             return;
         }
-        if let Some((candidates, needs_verify)) = self.property_index.lookup(label, key, value) {
+        let indexed = self.property_index.lookup(label, key, value).or_else(|| {
+            if self.constraint_index.is_empty() {
+                None
+            } else {
+                self.constraint_index.lookup(label, key, value)
+            }
+        });
+        if let Some((candidates, needs_verify)) = indexed {
             if !needs_verify {
                 for &id in candidates {
                     if f(id).is_break() {
@@ -1101,6 +1720,9 @@ impl GraphStore for InMemoryGraphStore {
     fn create_node(&mut self, labels: Vec<String>, properties: PropertyMap) -> Result<NodeId> {
         let id = self.next_node_id();
         let node = Node::new(id, labels, properties);
+        if !self.constraint_index.is_empty() {
+            self.validate_create_node_constraints(&node.labels, &node.properties)?;
+        }
         if let Some(wal) = &mut self.wal {
             wal.append_create_node(&node)?;
         }
@@ -1124,6 +1746,10 @@ impl GraphStore for InMemoryGraphStore {
             let id = NodeId::new(start_id + offset as u64);
             ids.push(id);
             prepared.push(Node::new(id, labels, props));
+        }
+
+        if !self.constraint_index.is_empty() {
+            self.validate_create_nodes_batch_constraints(&prepared)?;
         }
 
         if let Some(wal) = &mut self.wal {
@@ -1217,8 +1843,11 @@ impl GraphStore for InMemoryGraphStore {
         if value.is_null() {
             return self.remove_node_property(id, &key);
         }
-        if self.get_node_internal(id).is_none() {
+        let Some(node) = self.get_node_internal(id) else {
             return Err(GraphError::NodeNotFound(id));
+        };
+        if !self.constraint_index.is_empty() {
+            self.validate_set_node_property_constraints(id, &node.labels, &key, &value)?;
         }
         if let Some(wal) = &mut self.wal {
             wal.append_set_node_property(id, &key, &value)?;
@@ -1232,11 +1861,14 @@ impl GraphStore for InMemoryGraphStore {
         id: NodeId,
         updates: Vec<(String, PropertyValue)>,
     ) -> Result<()> {
-        if self.get_node_internal(id).is_none() {
+        let Some(node) = self.get_node_internal(id) else {
             return Err(GraphError::NodeNotFound(id));
-        }
+        };
         if updates.is_empty() {
             return Ok(());
+        }
+        if !self.constraint_index.is_empty() {
+            self.validate_set_node_properties_constraints(id, &node.labels, &updates)?;
         }
         if let Some(wal) = &mut self.wal {
             wal.append_set_node_properties(id, &updates)?;
@@ -1265,6 +1897,9 @@ impl GraphStore for InMemoryGraphStore {
         };
         if node.has_label(&label) {
             return Ok(());
+        }
+        if !self.constraint_index.is_empty() {
+            self.validate_add_node_label_constraints(id, &label, &node.properties)?;
         }
         if let Some(wal) = &mut self.wal {
             wal.append_add_node_label(id, &label)?;

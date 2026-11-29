@@ -3,7 +3,7 @@ use crate::error::Result;
 use crate::id::{AdjEntry, Direction, EdgeId, NodeId};
 use crate::value::{PropertyMap, PropertyValue};
 use serde::{Deserialize, Serialize};
-use std::ops::ControlFlow;
+use std::ops::{Bound, ControlFlow};
 
 /// Summary statistics returned after compacting a persistent WAL file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +138,99 @@ pub trait GraphStore {
 
     /// Lists all registered `(label, property_key)` secondary indexes sorted lexicographically.
     fn list_property_indexes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Returns `true` if an ordered range index exists for `(label, key)`.
+    fn has_range_index(&self, _label: &str, _key: &str) -> bool {
+        false
+    }
+
+    /// Registers an ordered range index for `(label, key)` if supported by the backend.
+    fn create_range_index(&mut self, _label: &str, _key: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Drops an ordered range index for `(label, key)`, returning `true` if it existed.
+    fn drop_range_index(&mut self, _label: &str, _key: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Lists all registered `(label, property_key)` ordered range indexes sorted lexicographically.
+    fn list_range_indexes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Visits live nodes carrying `label` whose property `key` satisfies `[lower, upper]`
+    /// under Cypher ordering (`partial_cmp_cypher`).
+    ///
+    /// Storage backends with a matching range index override this for $O(\log N + K)$ seek;
+    /// the default falls back to scanning `for_each_node_with_label`.
+    fn for_each_node_by_property_range(
+        &self,
+        label: &str,
+        key: &str,
+        lower: Bound<&PropertyValue>,
+        upper: Bound<&PropertyValue>,
+        f: &mut dyn FnMut(NodeId) -> ControlFlow<()>,
+    ) {
+        self.for_each_node_with_label(label, &mut |id| {
+            let Some(node) = self.get_node(id) else {
+                return ControlFlow::Continue(());
+            };
+            let Some(prop) = node.property(key) else {
+                return ControlFlow::Continue(());
+            };
+            if prop.is_null() {
+                return ControlFlow::Continue(());
+            }
+            let lower_ok = match lower {
+                Bound::Unbounded => true,
+                Bound::Included(v) => matches!(
+                    prop.partial_cmp_cypher(v),
+                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                ),
+                Bound::Excluded(v) => {
+                    matches!(prop.partial_cmp_cypher(v), Some(std::cmp::Ordering::Greater))
+                }
+            };
+            if !lower_ok {
+                return ControlFlow::Continue(());
+            }
+            let upper_ok = match upper {
+                Bound::Unbounded => true,
+                Bound::Included(v) => matches!(
+                    prop.partial_cmp_cypher(v),
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                ),
+                Bound::Excluded(v) => {
+                    matches!(prop.partial_cmp_cypher(v), Some(std::cmp::Ordering::Less))
+                }
+            };
+            if upper_ok {
+                return f(id);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Returns `true` if a uniqueness constraint exists for `(label, key)`.
+    fn has_unique_constraint(&self, _label: &str, _key: &str) -> bool {
+        false
+    }
+
+    /// Creates a uniqueness constraint on `(label, key)` (validating existing nodes first).
+    fn create_unique_constraint(&mut self, _label: &str, _key: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Drops a uniqueness constraint on `(label, key)`, returning `true` if it existed.
+    fn drop_unique_constraint(&mut self, _label: &str, _key: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Lists all active `(label, property_key)` uniqueness constraints sorted lexicographically.
+    fn list_unique_constraints(&self) -> Vec<(String, String)> {
         Vec::new()
     }
 

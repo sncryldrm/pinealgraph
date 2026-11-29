@@ -906,3 +906,417 @@ fn profile_flag_repl_meta_and_inline_profile_statement() {
         .success()
     );
 }
+
+// ---------------------------------------------------------------------------
+// 10. Phase 6: Persisted Range Index Across Fresh Process Restart
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persisted_range_index_across_fresh_process_restart() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("persisted_range_index.wal");
+    let wal = path_str(&wal_path);
+
+    // Process 1: Insert Person nodes spanning outside and inside [30, 40] + CREATE RANGE INDEX
+    let setup = "\
+        CREATE (a:Person {name: 'Alice', age: 25}), \
+               (b:Person {name: 'Bob', age: 30}), \
+               (c:Person {name: 'Carol', age: 35}), \
+               (d:Person {name: 'Dave', age: 40}), \
+               (e:Person {name: 'Eve', age: 45}); \
+        CREATE RANGE INDEX FOR (p:Person) ON (p.age)\
+    ";
+    let setup_out = run_bin(&["--db", wal, "--fsync", "on", "--exec", setup]);
+    assert!(
+        setup_out.status.success(),
+        "range index setup failed: {}",
+        stderr_str(&setup_out)
+    );
+
+    // Process 2 (fresh OS process): `--explain` immediately selects `PropertyRangeSeek`
+    let explain_out = run_bin(&[
+        "--db",
+        wal,
+        "--explain",
+        "--exec",
+        "MATCH (p:Person) WHERE p.age >= 30 AND p.age <= 40 RETURN p.name",
+    ]);
+    assert!(
+        explain_out.status.success(),
+        "range index --explain failed: {}",
+        stderr_str(&explain_out)
+    );
+    let explain_stdout = stdout_str(&explain_out);
+    assert!(
+        explain_stdout.contains("PropertyRangeSeek"),
+        "expected PropertyRangeSeek after restart, stdout:\n{explain_stdout}"
+    );
+
+    // Process 3 (fresh OS process): range query returns exact matching rows [30..=40]
+    let query_out = run_bin(&[
+        "--db",
+        wal,
+        "--exec",
+        "MATCH (p:Person) WHERE p.age >= 30 AND p.age <= 40 RETURN p.name AS name, p.age AS age ORDER BY p.age ASC",
+    ]);
+    assert!(
+        query_out.status.success(),
+        "range query after restart failed: {}",
+        stderr_str(&query_out)
+    );
+    let query_stdout = stdout_str(&query_out);
+    assert!(
+        query_stdout.contains("| \"Bob\"   | 30  |"),
+        "stdout:\n{query_stdout}"
+    );
+    assert!(
+        query_stdout.contains("| \"Carol\" | 35  |"),
+        "stdout:\n{query_stdout}"
+    );
+    assert!(
+        query_stdout.contains("| \"Dave\"  | 40  |"),
+        "stdout:\n{query_stdout}"
+    );
+    assert!(query_stdout.contains("(3 rows)"), "stdout:\n{query_stdout}");
+    assert!(
+        !query_stdout.contains("\"Alice\"") && !query_stdout.contains("\"Eve\""),
+        "out-of-range nodes should not appear, stdout:\n{query_stdout}"
+    );
+
+    // Process 4 (fresh OS process): `:stats` and `CALL db.indexes()` report persisted range index
+    let stats_out = run_bin_piped(&["--db", wal], ":stats\nCALL db.indexes()\n:quit\n");
+    assert!(
+        stats_out.status.success(),
+        "range index :stats failed: {}",
+        stderr_str(&stats_out)
+    );
+    let stats_stdout = stdout_str(&stats_out);
+    assert!(
+        stats_stdout.contains("Indexes:     0 exact, 1 range"),
+        "stdout:\n{stats_stdout}"
+    );
+    assert!(
+        stats_stdout.contains("Constraints: 0 unique"),
+        "stdout:\n{stats_stdout}"
+    );
+    assert!(
+        stats_stdout.contains("| \"Person\" | \"age\"    | \"RANGE\" |"),
+        "expected RANGE entry in CALL db.indexes(), stdout:\n{stats_stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Phase 6: Persisted Unique Constraint, Compaction & Violation Across Restart
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persisted_unique_constraint_compaction_and_violation_across_restart() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("persisted_constraint.wal");
+    let wal = path_str(&wal_path);
+
+    // Process 1: Create unique constraint, insert nodes, plus create+delete a dummy node for compaction
+    let setup = "\
+        CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email IS UNIQUE; \
+        CREATE (a:Person {name: 'Alice', email: 'alice@example.com'}), \
+               (b:Person {name: 'Bob', email: 'bob@example.com'}), \
+               (tmp:Person {name: 'Temp', email: 'temp@example.com'}); \
+        MATCH (t:Person {email: 'temp@example.com'}) DELETE t\
+    ";
+    let setup_out = run_bin(&["--db", wal, "--fsync", "on", "--exec", setup]);
+    assert!(
+        setup_out.status.success(),
+        "constraint setup failed: {}",
+        stderr_str(&setup_out)
+    );
+
+    // Process 2: Compact WAL via `:compact` and inspect `:stats`
+    let compact_out = run_bin_piped(&["--db", wal, "--fsync", "on"], ":compact\n:stats\n:quit\n");
+    assert!(
+        compact_out.status.success(),
+        "REPL :compact failed: {}",
+        stderr_str(&compact_out)
+    );
+    assert!(
+        stderr_str(&compact_out).is_empty(),
+        "unexpected stderr during :compact: {}",
+        stderr_str(&compact_out)
+    );
+    let compact_stdout = stdout_str(&compact_out);
+    assert!(
+        compact_stdout.contains("WAL compacted:"),
+        "stdout:\n{compact_stdout}"
+    );
+    assert!(
+        compact_stdout.contains("Nodes:       2"),
+        "stdout:\n{compact_stdout}"
+    );
+    assert!(
+        compact_stdout.contains("Constraints: 1 unique"),
+        "stdout:\n{compact_stdout}"
+    );
+
+    // Process 3 (fresh OS process): `SHOW CONSTRAINTS` lists `(Person, email, UNIQUE)`
+    let show_out = run_bin(&["--db", wal, "--exec", "SHOW CONSTRAINTS"]);
+    assert!(
+        show_out.status.success(),
+        "SHOW CONSTRAINTS failed: {}",
+        stderr_str(&show_out)
+    );
+    let show_stdout = stdout_str(&show_out);
+    assert!(
+        show_stdout.contains("| label") && show_stdout.contains("| property") && show_stdout.contains("| type"),
+        "expected SHOW CONSTRAINTS header, stdout:\n{show_stdout}"
+    );
+    assert!(
+        show_stdout.contains("| \"Person\" | \"email\"  | \"UNIQUE\" |"),
+        "expected (Person, email, UNIQUE) row, stdout:\n{show_stdout}"
+    );
+    assert!(show_stdout.contains("(1 row)"), "stdout:\n{show_stdout}");
+
+    // Process 4 (fresh OS process): inserting a duplicate email fails with non-zero exit & violation message
+    let dup_out = run_bin(&[
+        "--db",
+        wal,
+        "--fsync",
+        "on",
+        "--exec",
+        "CREATE (dup:Person {name: 'Alice Clone', email: 'alice@example.com'})",
+    ]);
+    assert!(
+        !dup_out.status.success(),
+        "expected non-zero exit on duplicate email insert"
+    );
+    let dup_stderr = stderr_str(&dup_out);
+    assert!(
+        dup_stderr.contains("uniqueness constraint violation"),
+        "expected uniqueness constraint violation message, stderr:\n{dup_stderr}"
+    );
+
+    // Process 5 (fresh OS process): distinct email still succeeds and total live count is 3
+    let ok_insert = run_bin(&[
+        "--db",
+        wal,
+        "--fsync",
+        "on",
+        "--exec",
+        "CREATE (c:Person {name: 'Carol', email: 'carol@example.com'}); MATCH (p:Person) RETURN count(p) AS cnt",
+    ]);
+    assert!(
+        ok_insert.status.success(),
+        "distinct email insert failed: {}",
+        stderr_str(&ok_insert)
+    );
+    let ok_stdout = stdout_str(&ok_insert);
+    assert!(ok_stdout.contains("| 3   |"), "stdout:\n{ok_stdout}");
+}
+
+// ---------------------------------------------------------------------------
+// 12. Phase 6: Graph Algorithms (`CALL algo.*`) & `CALL db.stats()` via Binary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn graph_algorithms_and_db_stats_via_binary() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("algo_cli.wal");
+    let wal = path_str(&wal_path);
+
+    // Process 1: Create two connected components + weighted edges + exact/range indexes + unique constraint
+    let setup = "\
+        CREATE (a:City {name: 'A', pop: 100}), \
+               (b:City {name: 'B', pop: 200}), \
+               (c:City {name: 'C', pop: 300}), \
+               (d:City {name: 'D', pop: 400}), \
+               (e:City {name: 'E', pop: 500}), \
+               (f:City {name: 'F', pop: 600}), \
+               (a)-[:ROAD {cost: 1.5}]->(b), \
+               (b)-[:ROAD {cost: 2.0}]->(c), \
+               (c)-[:ROAD {cost: 1.0}]->(d), \
+               (a)-[:ROAD {cost: 10.0}]->(d), \
+               (a)-[:ROAD {cost: 5.0}]->(c), \
+               (e)-[:ROAD {cost: 3.0}]->(f); \
+        CREATE INDEX FOR (c:City) ON (c.name); \
+        CREATE RANGE INDEX FOR (c:City) ON (c.pop); \
+        CREATE CONSTRAINT FOR (c:City) REQUIRE c.name IS UNIQUE\
+    ";
+    let setup_out = run_bin(&["--db", wal, "--fsync", "on", "--exec", setup]);
+    assert!(
+        setup_out.status.success(),
+        "algo graph setup failed: {}",
+        stderr_str(&setup_out)
+    );
+
+    // Process 2: Execute `CALL algo.pageRank()` (standalone + YIELD), `CALL algo.connectedComponents()`,
+    // `CALL algo.dijkstra(...)`, `CALL algo.triangleCount()`, `CALL algo.degree()`, and `CALL db.stats()`
+    let queries = "\
+        CALL algo.pageRank(); \
+        CALL algo.pageRank('City', 'ROAD', 20, 0.85) YIELD node, score \
+            RETURN node.name AS city, score ORDER BY score DESC; \
+        CALL algo.connectedComponents(); \
+        CALL algo.connectedComponents('City', 'ROAD') YIELD node, componentId \
+            RETURN componentId, count(node) AS size ORDER BY componentId ASC; \
+        MATCH (s:City {name: 'A'}), (t:City {name: 'D'}) \
+            CALL algo.dijkstra(s, t, 'cost', 'ROAD') YIELD path, totalCost \
+            RETURN length(path) AS hops, totalCost; \
+        CALL algo.triangleCount('City', 'ROAD') YIELD node, triangles \
+            WHERE triangles > 0 \
+            RETURN node.name AS tri_city, triangles ORDER BY tri_city ASC; \
+        CALL algo.degree('City') YIELD node, inDegree, outDegree, totalDegree \
+            WHERE node.name = 'A' \
+            RETURN node.name AS city, inDegree, outDegree, totalDegree; \
+        CALL db.stats()\
+    ";
+    let algo_out = run_bin(&["--db", wal, "--exec", queries]);
+    assert!(
+        algo_out.status.success(),
+        "CALL algo.* / db.stats() failed: {}",
+        stderr_str(&algo_out)
+    );
+    let stdout = stdout_str(&algo_out);
+
+    // Standalone `CALL algo.pageRank()` header & 6 rows
+    assert!(
+        stdout.contains("| node") && stdout.contains("| score"),
+        "expected pageRank columns, stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("| city | score"), "stdout:\n{stdout}");
+
+    // `CALL algo.connectedComponents()` header + two components (sizes 4 and 2)
+    assert!(stdout.contains("| componentId |"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("| 0           | 4    |") && stdout.contains("| 1           | 2    |"),
+        "expected components of size 4 and 2, stdout:\n{stdout}"
+    );
+
+    // `CALL algo.dijkstra(...)`: A -> B (1.5) -> C (2.0) -> D (1.0) = 3 hops, totalCost = 4.5
+    assert!(
+        stdout.contains("| hops | totalCost |"),
+        "expected dijkstra columns, stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("| 3    | 4.5       |"),
+        "expected shortest weighted path (3 hops, cost 4.5), stdout:\n{stdout}"
+    );
+
+    // `CALL algo.triangleCount(...)`: triangles {A, B, C} and {A, C, D} -> A:2, B:1, C:2, D:1
+    assert!(
+        stdout.contains("| \"A\"      | 2         |")
+            && stdout.contains("| \"B\"      | 1         |")
+            && stdout.contains("| \"C\"      | 2         |")
+            && stdout.contains("| \"D\"      | 1         |"),
+        "expected triangleCount A=2, B=1, C=2, D=1, stdout:\n{stdout}"
+    );
+
+    // `CALL algo.degree('City')` for A: in=0, out=3, total=3
+    assert!(
+        stdout.contains("| \"A\"  | 0        | 3         | 3           |"),
+        "expected degree(A) = (0, 3, 3), stdout:\n{stdout}"
+    );
+
+    // `CALL db.stats()` tabular output with exact counts across all 7 columns
+    assert!(
+        stdout.contains(
+            "| nodes | edges | labels | relationshipTypes | indexes | rangeIndexes | constraints |"
+        ),
+        "expected CALL db.stats() header, stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "| 6     | 6     | 1      | 1                 | 1       | 1            | 1           |"
+        ),
+        "expected CALL db.stats() row (6,6,1,1,1,1,1), stdout:\n{stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. Phase 6: REPL `:help`, `:stats`, and Multi-Line Subqueries / DDL / CALL YIELD
+// ---------------------------------------------------------------------------
+
+#[test]
+fn repl_phase6_help_stats_and_multiline_ddl_call_subqueries() {
+    let repl_input = "\
+        :help\n\
+        CREATE (a:Person {name: 'Alice', age: 30, email: 'a@x.io'}), \
+               (b:Person {name: 'Bob', age: 35, email: 'b@x.io'}), \
+               (c:Person {name: 'Carol', age: 40, email: 'c@x.io'}), \
+               (a)-[:KNOWS]->(b), (b)-[:KNOWS]->(c), (a)-[:KNOWS]->(c)\n\
+        :index Person name\n\
+        CREATE RANGE INDEX\n\
+        FOR (p:Person)\n\
+        ON (p.age);\n\
+        CREATE CONSTRAINT\n\
+        FOR (p:Person)\n\
+        REQUIRE p.email IS UNIQUE;\n\
+        MATCH (p:Person)\n\
+        WHERE EXISTS {\n\
+            MATCH (p)-[:KNOWS]->(f:Person)\n\
+            WHERE f.age > 32\n\
+        }\n\
+        RETURN p.name AS person,\n\
+               COUNT {\n\
+                   MATCH (p)-[:KNOWS]->(f:Person)\n\
+               } AS out_cnt,\n\
+               COLLECT {\n\
+                   MATCH (p)-[:KNOWS]->(f:Person)\n\
+                   RETURN f.name\n\
+               } AS friends\n\
+        ORDER BY p.name ASC;\n\
+        CALL algo.pageRank('Person', 'KNOWS', 10, 0.85) YIELD node, score\n\
+        RETURN node.name AS ranked, score\n\
+        ORDER BY ranked ASC;\n\
+        :stats\n\
+        :quit\n\
+    ";
+
+    let out = run_bin_piped(&[], repl_input);
+    assert!(
+        out.status.success(),
+        "Phase 6 piped REPL failed: {}",
+        stderr_str(&out)
+    );
+    let stdout = stdout_str(&out);
+    let stderr = stderr_str(&out);
+    assert!(stderr.is_empty(), "expected empty stderr, got:\n{stderr}");
+
+    // Verify `:help` documents all Phase 6 features
+    assert!(stdout.contains("CREATE RANGE INDEX"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("CREATE CONSTRAINT") && stdout.contains("IS UNIQUE"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("SHOW CONSTRAINTS"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("algo.pageRank")
+            && stdout.contains("connectedComponents")
+            && stdout.contains("dijkstra")
+            && stdout.contains("triangleCount")
+            && stdout.contains("degree"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("CALL db.*"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("EXISTS { ... }")
+            && stdout.contains("COUNT { ... }")
+            && stdout.contains("COLLECT { ... }"),
+        "stdout:\n{stdout}"
+    );
+
+    // Multi-line EXISTS / COUNT / COLLECT subquery result
+    assert!(stdout.contains("| \"Alice\" | 2"), "stdout:\n{stdout}");
+    assert!(stdout.contains("| \"Bob\"   | 1"), "stdout:\n{stdout}");
+
+    // Multi-line CALL ... YIELD ... RETURN result
+    assert!(stdout.contains("| ranked  | score"), "stdout:\n{stdout}");
+
+    // `:stats` accurately reports exact indexes, range indexes, and unique constraints
+    assert!(stdout.contains("Nodes:       3"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Edges:       3"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("Indexes:     1 exact, 1 range"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Constraints: 1 unique"),
+        "stdout:\n{stdout}"
+    );
+}

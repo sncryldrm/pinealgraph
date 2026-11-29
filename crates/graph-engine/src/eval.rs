@@ -3,14 +3,17 @@
 
 use crate::executor::{ExecutionConfig, Executor};
 use crate::plan::{
-    is_aggregate_function_name, PlanBinaryOp, PlanExpr, PlanListPredicateKind,
-    PlanMapProjectionItem, PlanUnaryOp, Planner,
+    is_aggregate_function_name, physical_output_columns, LogicalPlan, PlanBinaryOp, PlanExpr,
+    PlanListPredicateKind, PlanMapProjectionItem, PlanUnaryOp, Planner,
 };
 use crate::result::{EvalValue, QueryParams};
 use graph_core::{EdgeId, GraphError, GraphStore, NodeId, PropertyValue, Result};
 use regex::Regex;
 use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Per-execution runtime context holding query parameters, executor config, and a lock-free
@@ -835,6 +838,12 @@ pub(crate) fn eval_expr<S: GraphStore>(
             Ok(EvalValue::from(!val.is_null()))
         }
 
+        PlanExpr::ExistsSubquery(subquery) => eval_exists_subquery(store, row, subquery, ctx),
+
+        PlanExpr::CountSubquery(subquery) => eval_count_subquery(store, row, subquery, ctx),
+
+        PlanExpr::CollectSubquery(subquery) => eval_collect_subquery(store, row, subquery, ctx),
+
         PlanExpr::FunctionCall { name, args, .. } => eval_function(store, row, name, args, ctx),
 
         PlanExpr::CountStar => Err(GraphError::Execution(
@@ -1361,21 +1370,74 @@ fn eval_map_projection<S: GraphStore>(
     }
 }
 
-fn eval_exists_pattern<S: GraphStore>(
-    store: &S,
-    row: &ExecRow,
-    pat: &crate::plan::PatternSpec,
-    ctx: &mut ExecCtx<'_>,
-) -> Result<EvalValue> {
+fn collect_visible_bound_vars(row: &ExecRow) -> BTreeSet<String> {
     let mut bound_vars = BTreeSet::new();
     for (k, _) in &row.bindings {
         if !k.starts_with("__") {
             bound_vars.insert(k.clone());
         }
     }
+    bound_vars
+}
+
+fn eval_exists_pattern<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    pat: &crate::plan::PatternSpec,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<EvalValue> {
+    let bound_vars = collect_visible_bound_vars(row);
     let probe_plan = Planner::new().plan_exists_probe(store, pat, &bound_vars, ctx.params)?;
     let found = Executor::with_config(ctx.config).probe_exists(store, &probe_plan, row, ctx)?;
     Ok(EvalValue::from(found))
+}
+
+fn eval_exists_subquery<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    subquery: &LogicalPlan,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<EvalValue> {
+    let bound_vars = collect_visible_bound_vars(row);
+    let sub_plan =
+        Planner::new().plan_subquery_expr(store, subquery, &bound_vars, ctx.params, true)?;
+    let found = Executor::with_config(ctx.config).probe_exists(store, &sub_plan, row, ctx)?;
+    Ok(EvalValue::from(found))
+}
+
+fn eval_count_subquery<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    subquery: &LogicalPlan,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<EvalValue> {
+    let bound_vars = collect_visible_bound_vars(row);
+    let sub_plan =
+        Planner::new().plan_subquery_expr(store, subquery, &bound_vars, ctx.params, false)?;
+    let count =
+        Executor::with_config(ctx.config).count_readonly_rows(store, &sub_plan, row, ctx)?;
+    Ok(EvalValue::from(count as i64))
+}
+
+fn eval_collect_subquery<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    subquery: &LogicalPlan,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<EvalValue> {
+    let bound_vars = collect_visible_bound_vars(row);
+    let sub_plan =
+        Planner::new().plan_subquery_expr(store, subquery, &bound_vars, ctx.params, false)?;
+    let cols = physical_output_columns(&sub_plan);
+    if cols.len() != 1 {
+        return Err(GraphError::Planning(format!(
+            "COLLECT {{ ... }} subquery must return exactly 1 column, got {}",
+            cols.len()
+        )));
+    }
+    let values = Executor::with_config(ctx.config)
+        .collect_readonly_single_column(store, &sub_plan, row, ctx)?;
+    Ok(EvalValue::from_list(values))
 }
 
 fn eval_unary(op: PlanUnaryOp, val: EvalValue) -> Result<EvalValue> {
@@ -2615,6 +2677,16 @@ fn eval_function<S: GraphStore>(
                 ))),
             }
         }
+        "tostringornull" => {
+            expect_arity("toStringOrNull", args, 1)?;
+            match eval_expr(store, row, &args[0], ctx)? {
+                EvalValue::Scalar(PropertyValue::String(s)) => Ok(EvalValue::from(s)),
+                EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i.to_string())),
+                EvalValue::Scalar(PropertyValue::Float(f)) => Ok(EvalValue::from(f.to_string())),
+                EvalValue::Scalar(PropertyValue::Bool(b)) => Ok(EvalValue::from(b.to_string())),
+                _ => Ok(EvalValue::null()),
+            }
+        }
         "toboolean" => {
             expect_arity("toBoolean", args, 1)?;
             match eval_expr(store, row, &args[0], ctx)? {
@@ -2943,11 +3015,159 @@ fn eval_function<S: GraphStore>(
                 .unwrap_or(0);
             Ok(EvalValue::from(ms))
         }
+        "randomuuid" => {
+            expect_arity("randomUUID", args, 0)?;
+            Ok(EvalValue::from(generate_uuid_v4()))
+        }
+        "date" => {
+            expect_arity_range("date", args, 0, 1)?;
+            if args.is_empty() {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let days = secs.div_euclid(86_400);
+                let (year, month, day) = civil_from_days(days);
+                return Ok(EvalValue::from(format!("{year:04}-{month:02}-{day:02}")));
+            }
+            match eval_expr(store, row, &args[0], ctx)? {
+                EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
+                EvalValue::Scalar(PropertyValue::String(s)) => {
+                    let formatted = validate_iso_date(&s)?;
+                    Ok(EvalValue::from(formatted))
+                }
+                other => Err(GraphError::TypeError(format!(
+                    "date() expects String, got {}",
+                    other.type_name()
+                ))),
+            }
+        }
 
         _ => Err(GraphError::Execution(format!(
             "unknown function `{name}`"
         ))),
     }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Generates an RFC-4122 version-4 UUID string using `SystemTime`, an atomic monotonic counter,
+/// and OS-seeded `RandomState` entropy without external crates or `unsafe`.
+fn generate_uuid_v4() -> String {
+    static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let seq = UUID_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let nanos_lo = nanos as u64;
+    let nanos_hi = (nanos >> 64) as u64;
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    h1.write_u64(nanos_lo);
+    h1.write_u64(0x243f_6a88_85a3_08d3);
+    let hi = splitmix64(h1.finish() ^ seq.rotate_left(17));
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    h2.write_u64(nanos_lo ^ nanos_hi);
+    h2.write_u64(0x1319_8a2e_0370_7344);
+    let lo = splitmix64(h2.finish() ^ hi.rotate_right(29));
+
+    let hi_bytes = hi.to_be_bytes();
+    let lo_bytes = lo.to_be_bytes();
+    let mut b = [0_u8; 16];
+    b[..8].copy_from_slice(&hi_bytes);
+    b[8..].copy_from_slice(&lo_bytes);
+
+    // RFC-4122 version 4 (`0100xxxx`) and variant 1 (`10xxxxxx`).
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Converts days since Unix epoch (`1970-01-01`) into proleptic Gregorian `(year, month, day)`.
+const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+const fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn validate_iso_date(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(GraphError::Execution(format!(
+            "invalid date string `{raw}` (expected YYYY-MM-DD)"
+        )));
+    }
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        let mut acc = 0_u32;
+        for &ch in slice {
+            if !ch.is_ascii_digit() {
+                return None;
+            }
+            acc = acc * 10 + u32::from(ch - b'0');
+        }
+        Some(acc)
+    };
+    let (Some(year), Some(month), Some(day)) = (
+        parse_digits(&bytes[0..4]),
+        parse_digits(&bytes[5..7]),
+        parse_digits(&bytes[8..10]),
+    ) else {
+        return Err(GraphError::Execution(format!(
+            "invalid date string `{raw}` (expected YYYY-MM-DD)"
+        )));
+    };
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return Err(GraphError::Execution(format!(
+            "invalid calendar date `{raw}`"
+        )));
+    }
+    Ok(format!("{year:04}-{month:02}-{day:02}"))
 }
 
 fn eval_string_unary<S: GraphStore>(

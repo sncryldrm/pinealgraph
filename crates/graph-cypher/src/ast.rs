@@ -71,8 +71,10 @@ pub enum Clause {
     },
     /// `RETURN [DISTINCT] <items> [ORDER BY ...] [SKIP <expr>] [LIMIT <expr>]`
     Return(ReturnClause),
-    /// `CREATE INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.prop)`
+    /// `CREATE [RANGE] INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.prop)`
     CreateIndex {
+        /// Whether this is an exact-match or ordered range index.
+        kind: IndexKind,
         /// Node label being indexed.
         label: String,
         /// Property key being indexed.
@@ -80,11 +82,31 @@ pub enum Clause {
         /// Whether `IF NOT EXISTS` was supplied.
         if_not_exists: bool,
     },
-    /// `DROP INDEX [name] [IF EXISTS] FOR (n:Label) ON (n.prop)`
+    /// `DROP [RANGE] INDEX [name] [IF EXISTS] FOR (n:Label) ON (n.prop)`
     DropIndex {
+        /// Whether this is an exact-match or ordered range index.
+        kind: IndexKind,
         /// Node label whose index is being dropped.
         label: String,
         /// Property key whose index is being dropped.
+        property: String,
+        /// Whether `IF EXISTS` was supplied.
+        if_exists: bool,
+    },
+    /// `CREATE CONSTRAINT [name] [IF NOT EXISTS] FOR (n:Label) REQUIRE n.prop IS UNIQUE`
+    CreateConstraint {
+        /// Node label constrained for uniqueness.
+        label: String,
+        /// Property key required to be unique per label.
+        property: String,
+        /// Whether `IF NOT EXISTS` was supplied.
+        if_not_exists: bool,
+    },
+    /// `DROP CONSTRAINT [name] [IF EXISTS] FOR (n:Label) REQUIRE n.prop IS UNIQUE`
+    DropConstraint {
+        /// Node label whose constraint is being dropped.
+        label: String,
+        /// Property key whose constraint is being dropped.
         property: String,
         /// Whether `IF EXISTS` was supplied.
         if_exists: bool,
@@ -100,8 +122,39 @@ pub enum Clause {
     },
     /// `CALL { <subquery> }`
     CallSubquery(Box<Query>),
-    /// `SHOW INDEXES`, `SHOW LABELS`, or `SHOW RELATIONSHIP TYPES`
+    /// `CALL <proc.name>(<args...>) [YIELD (* | item [AS alias], ...) [WHERE <expr>]]`
+    CallProcedure {
+        /// Dot-separated procedure name (e.g. `"algo.pageRank"`, `"db.stats"`).
+        name: String,
+        /// Positional argument expressions.
+        args: Vec<Expr>,
+        /// Explicitly yielded procedure columns (empty when `YIELD` is omitted or `yield_all` is `true`).
+        yield_items: Vec<YieldItem>,
+        /// `true` when `YIELD *` was supplied.
+        yield_all: bool,
+        /// Optional `WHERE` predicate filtering yielded rows.
+        where_clause: Option<Expr>,
+    },
+    /// `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW LABELS`, or `SHOW RELATIONSHIP TYPES`
     Show(ShowKind),
+}
+
+/// Kind of secondary property index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexKind {
+    /// Exact-match (equality) property index (`CREATE INDEX ...`).
+    Exact,
+    /// Ordered range property index (`CREATE RANGE INDEX ...`).
+    Range,
+}
+
+/// A single output column projected by a `CALL ... YIELD` procedure clause.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct YieldItem {
+    /// Procedure output column name.
+    pub name: String,
+    /// Optional local variable alias (`AS alias`).
+    pub alias: Option<String>,
 }
 
 /// Introspection target for a `SHOW` metadata clause.
@@ -113,6 +166,8 @@ pub enum ShowKind {
     Labels,
     /// `SHOW RELATIONSHIP TYPES`
     RelationshipTypes,
+    /// `SHOW CONSTRAINTS`
+    Constraints,
 }
 
 /// Shortest-path search mode wrapping a graph [`Pattern`].
@@ -492,6 +547,12 @@ pub enum Expr {
     ExistsPattern(Box<Pattern>),
     /// Expression existence predicate (`EXISTS(n.prop)`).
     ExistsExpr(Box<Expr>),
+    /// Subquery existence predicate (`EXISTS { <query> }` or `EXISTS { <pattern> [WHERE <expr>] }`).
+    ExistsSubquery(Box<Query>),
+    /// Subquery row-counting expression (`COUNT { <query> }` or `COUNT { <pattern> [WHERE <expr>] }`).
+    CountSubquery(Box<Query>),
+    /// Subquery list-collecting expression (`COLLECT { <query> }`).
+    CollectSubquery(Box<Query>),
     /// Function or aggregation invocation (`name([DISTINCT] arg1, ...)`).
     FunctionCall {
         /// Function name as written in the query.

@@ -1,9 +1,10 @@
 //! Recursive-descent parser turning a Cypher token stream into an AST [`Query`].
 
 use crate::ast::{
-    BinaryOp, Clause, Expr, LengthRange, ListPredicateKind, MapProjectionItem, NodePattern,
-    OrderByItem, Pattern, Query, RelPattern, RemoveItem, ReturnClause, ReturnItem, SetItem,
-    ShortestPathMode, ShowKind, SortDirection, UnaryOp, UnionBranch, WithClause,
+    BinaryOp, Clause, Expr, IndexKind, LengthRange, ListPredicateKind, MapProjectionItem,
+    NodePattern, OrderByItem, Pattern, Query, RelPattern, RemoveItem, ReturnClause, ReturnItem,
+    SetItem, ShortestPathMode, ShowKind, SortDirection, UnaryOp, UnionBranch, WithClause,
+    YieldItem,
 };
 use crate::lexer::{tokenize_with_ranges, RawToken, Span, TokenKind};
 use graph_core::{Direction, GraphError, PropertyValue, Result};
@@ -81,7 +82,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let query = self.parse_query_body(explain, profile, false)?;
+        let query = self.parse_query_body(explain, profile, None)?;
 
         // Optional single trailing semicolon.
         self.eat(&TokenKind::Semicolon);
@@ -103,14 +104,14 @@ impl<'a> Parser<'a> {
         &mut self,
         explain: bool,
         profile: bool,
-        stop_on_rbrace: bool,
+        block_context: Option<&str>,
     ) -> Result<Query> {
-        let first_clauses = self.parse_branch_clauses(false, stop_on_rbrace)?;
+        let first_clauses = self.parse_branch_clauses(false, block_context)?;
 
         let mut union_branches: Vec<(bool, Vec<Clause>)> = Vec::new();
         while self.eat(&TokenKind::Union) {
             let all = self.eat(&TokenKind::All);
-            let branch_clauses = self.parse_branch_clauses(true, stop_on_rbrace)?;
+            let branch_clauses = self.parse_branch_clauses(true, block_context)?;
             union_branches.push((all, branch_clauses));
         }
 
@@ -138,8 +139,9 @@ impl<'a> Parser<'a> {
     fn parse_branch_clauses(
         &mut self,
         after_union: bool,
-        stop_on_rbrace: bool,
+        block_context: Option<&str>,
     ) -> Result<Vec<Clause>> {
+        let stop_on_rbrace = block_context.is_some();
         let mut clauses = Vec::new();
         while !self.is_eof()
             && !self.check(&TokenKind::Semicolon)
@@ -158,8 +160,8 @@ impl<'a> Parser<'a> {
             let span = self.current_span();
             let message = if after_union {
                 "expected query after UNION".to_owned()
-            } else if stop_on_rbrace {
-                "empty CALL subquery".to_owned()
+            } else if let Some(ctx) = block_context {
+                format!("empty {ctx} subquery")
             } else {
                 "empty query".to_owned()
             };
@@ -175,14 +177,12 @@ impl<'a> Parser<'a> {
 
     fn parse_clause(&mut self) -> Result<Clause> {
         match self.current_kind() {
-            TokenKind::Create => {
-                if self.peek_kind(1) == &TokenKind::Index {
-                    self.parse_create_index_clause()
-                } else {
-                    self.parse_create_clause()
-                }
-            }
-            TokenKind::Drop => self.parse_drop_index_clause(),
+            TokenKind::Create => match self.peek_kind(1) {
+                TokenKind::Index | TokenKind::Range => self.parse_create_index_clause(),
+                TokenKind::Constraint => self.parse_create_constraint_clause(),
+                _ => self.parse_create_clause(),
+            },
+            TokenKind::Drop => self.parse_drop_clause(),
             TokenKind::Match => self.parse_match_clause(false),
             TokenKind::Optional => self.parse_match_clause(true),
             TokenKind::With => self.parse_with_clause(),
@@ -192,40 +192,40 @@ impl<'a> Parser<'a> {
             TokenKind::Remove => self.parse_remove_clause(),
             TokenKind::Delete | TokenKind::Detach => self.parse_delete_clause(),
             TokenKind::Foreach => self.parse_foreach_clause(),
-            TokenKind::Call => self.parse_call_subquery_clause(),
+            TokenKind::Call => self.parse_call_clause(),
             TokenKind::Show => self.parse_show_clause(),
             TokenKind::Return => self.parse_return_clause(),
+            _ => self.unexpected_clause_err(),
+        }
+    }
+
+    fn unexpected_clause_err(&self) -> Result<Clause> {
+        let span = self.current_span();
+        let message = match self.current_kind() {
             TokenKind::Where => {
-                let span = self.current_span();
-                Err(GraphError::Parse {
-                    line: span.line,
-                    column: span.column,
-                    message: "WHERE clause must immediately follow MATCH, OPTIONAL MATCH, or WITH"
-                        .to_owned(),
-                })
+                "WHERE clause must immediately follow MATCH, OPTIONAL MATCH, WITH, or CALL ... YIELD"
+                    .to_owned()
             }
-            TokenKind::On => {
-                let span = self.current_span();
-                Err(GraphError::Parse {
-                    line: span.line,
-                    column: span.column,
-                    message: "ON CREATE/MATCH SET must immediately follow MERGE".to_owned(),
-                })
+            TokenKind::On => "ON CREATE/MATCH SET must immediately follow MERGE".to_owned(),
+            TokenKind::Explain | TokenKind::Profile => {
+                let found = self.current_kind().clone();
+                format!("{found} is only allowed at the beginning of a top-level query")
             }
             other => {
-                let span = self.current_span();
                 let found = other.clone();
-                Err(GraphError::Parse {
-                    line: span.line,
-                    column: span.column,
-                    message: format!(
-                        "expected clause (CREATE, CREATE INDEX, DROP INDEX, MATCH, OPTIONAL MATCH, \
-                         WITH, UNWIND, MERGE, SET, REMOVE, DELETE, DETACH DELETE, FOREACH, CALL, \
-                         SHOW, or RETURN), found {found}"
-                    ),
-                })
+                format!(
+                    "expected clause (CREATE, CREATE [RANGE] INDEX, DROP [RANGE] INDEX, \
+                     CREATE CONSTRAINT, DROP CONSTRAINT, MATCH, OPTIONAL MATCH, WITH, UNWIND, \
+                     MERGE, SET, REMOVE, DELETE, DETACH DELETE, FOREACH, CALL, SHOW, or RETURN), \
+                     found {found}"
+                )
             }
-        }
+        };
+        Err(GraphError::Parse {
+            line: span.line,
+            column: span.column,
+            message,
+        })
     }
 
     fn parse_create_clause(&mut self) -> Result<Clause> {
@@ -270,12 +270,20 @@ impl<'a> Parser<'a> {
         while !self.check(&TokenKind::RParen) && !self.is_eof() {
             let clause = match self.current_kind() {
                 TokenKind::Create => {
-                    if self.peek_kind(1) == &TokenKind::Index {
+                    if matches!(
+                        self.peek_kind(1),
+                        TokenKind::Index | TokenKind::Range | TokenKind::Constraint
+                    ) {
                         let span = self.current_span();
+                        let what = match self.peek_kind(1) {
+                            TokenKind::Constraint => "CREATE CONSTRAINT",
+                            TokenKind::Range => "CREATE RANGE INDEX",
+                            _ => "CREATE INDEX",
+                        };
                         return Err(GraphError::Parse {
                             line: span.line,
                             column: span.column,
-                            message: "CREATE INDEX is not allowed inside FOREACH".to_owned(),
+                            message: format!("{what} is not allowed inside FOREACH"),
                         });
                     }
                     self.parse_create_clause()?
@@ -318,7 +326,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_call_subquery_clause(&mut self) -> Result<Clause> {
+    fn parse_call_clause(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::Call)?;
         if self.expr_depth >= MAX_EXPR_DEPTH {
             let span = self.current_span();
@@ -329,16 +337,98 @@ impl<'a> Parser<'a> {
             });
         }
         self.expr_depth += 1;
-        let result = self.parse_call_subquery_body();
+        let result = if self.check(&TokenKind::LBrace) {
+            self.parse_call_subquery_body()
+        } else {
+            self.parse_call_procedure_body()
+        };
         self.expr_depth -= 1;
         result
     }
 
     fn parse_call_subquery_body(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::LBrace)?;
-        let subquery = self.parse_query_body(false, false, true)?;
+        let subquery = self.parse_query_body(false, false, Some("CALL"))?;
         self.expect(&TokenKind::RBrace)?;
         Ok(Clause::CallSubquery(Box::new(subquery)))
+    }
+
+    fn parse_call_procedure_body(&mut self) -> Result<Clause> {
+        let mut name = self.parse_symbolic_name("procedure name or '{' after CALL")?;
+        while self.eat(&TokenKind::Dot) {
+            let segment = self.parse_symbolic_name("procedure name segment after '.'")?;
+            name.push('.');
+            name.push_str(&segment);
+        }
+
+        self.expect(&TokenKind::LParen)?;
+        let mut args = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        let mut yield_items = Vec::new();
+        let mut yield_all = false;
+        let mut where_clause = None;
+
+        if self.eat(&TokenKind::Yield) {
+            if self.eat(&TokenKind::Star) {
+                yield_all = true;
+                if self.check(&TokenKind::Comma) {
+                    let span = self.current_span();
+                    return Err(GraphError::Parse {
+                        line: span.line,
+                        column: span.column,
+                        message: "cannot combine 'YIELD *' with explicit YIELD items".to_owned(),
+                    });
+                }
+            } else {
+                loop {
+                    if matches!(self.current_kind(), TokenKind::Where | TokenKind::Return) {
+                        let span = self.current_span();
+                        let found = self.current_kind().clone();
+                        return Err(GraphError::Parse {
+                            line: span.line,
+                            column: span.column,
+                            message: format!(
+                                "expected column name or '*' in YIELD clause, found {found}"
+                            ),
+                        });
+                    }
+                    let col_name = self.parse_symbolic_name("column name in YIELD clause")?;
+                    let alias = if self.eat(&TokenKind::As) {
+                        Some(self.parse_symbolic_name("alias after AS in YIELD clause")?)
+                    } else {
+                        None
+                    };
+                    yield_items.push(YieldItem {
+                        name: col_name,
+                        alias,
+                    });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+
+            if self.eat(&TokenKind::Where) {
+                where_clause = Some(self.parse_expr()?);
+            }
+        }
+
+        Ok(Clause::CallProcedure {
+            name,
+            args,
+            yield_items,
+            yield_all,
+            where_clause,
+        })
     }
 
     fn parse_show_clause(&mut self) -> Result<Clause> {
@@ -347,6 +437,10 @@ impl<'a> Parser<'a> {
             TokenKind::Indexes => {
                 self.advance();
                 Ok(Clause::Show(ShowKind::Indexes))
+            }
+            TokenKind::Constraints => {
+                self.advance();
+                Ok(Clause::Show(ShowKind::Constraints))
             }
             TokenKind::Labels => {
                 self.advance();
@@ -364,7 +458,7 @@ impl<'a> Parser<'a> {
                     line: span.line,
                     column: span.column,
                     message: format!(
-                        "expected INDEXES, LABELS, or RELATIONSHIP TYPES after SHOW, found {found}"
+                        "expected INDEXES, CONSTRAINTS, LABELS, or RELATIONSHIP TYPES after SHOW, found {found}"
                     ),
                 })
             }
@@ -373,10 +467,15 @@ impl<'a> Parser<'a> {
 
     fn parse_create_index_clause(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::Create)?;
+        let kind = if self.eat(&TokenKind::Range) {
+            IndexKind::Range
+        } else {
+            IndexKind::Exact
+        };
         self.expect(&TokenKind::Index)?;
 
         // Optional index name before `IF NOT EXISTS` or `FOR`.
-        self.skip_optional_index_name();
+        self.skip_optional_schema_name();
 
         let if_not_exists = if self.eat(&TokenKind::If) {
             self.expect(&TokenKind::Not)?;
@@ -386,20 +485,70 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let (label, property) = self.parse_index_target("CREATE INDEX")?;
+        let ctx = match kind {
+            IndexKind::Exact => "CREATE INDEX",
+            IndexKind::Range => "CREATE RANGE INDEX",
+        };
+        let (label, property) = self.parse_index_target(ctx)?;
         Ok(Clause::CreateIndex {
+            kind,
             label,
             property,
             if_not_exists,
         })
     }
 
-    fn parse_drop_index_clause(&mut self) -> Result<Clause> {
+    fn parse_create_constraint_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Create)?;
+        self.expect(&TokenKind::Constraint)?;
+
+        // Optional constraint name before `IF NOT EXISTS` or `FOR`.
+        self.skip_optional_schema_name();
+
+        let if_not_exists = if self.eat(&TokenKind::If) {
+            self.expect(&TokenKind::Not)?;
+            self.expect(&TokenKind::Exists)?;
+            true
+        } else {
+            false
+        };
+
+        let (label, property) = self.parse_constraint_target("CREATE CONSTRAINT", false)?;
+        Ok(Clause::CreateConstraint {
+            label,
+            property,
+            if_not_exists,
+        })
+    }
+
+    fn parse_drop_clause(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::Drop)?;
+        match self.current_kind() {
+            TokenKind::Index => self.parse_drop_index_body(IndexKind::Exact),
+            TokenKind::Range => {
+                self.advance();
+                self.parse_drop_index_body(IndexKind::Range)
+            }
+            TokenKind::Constraint => self.parse_drop_constraint_body(),
+            other => {
+                let span = self.current_span();
+                let found = other.clone();
+                Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: format!(
+                        "expected INDEX, RANGE INDEX, or CONSTRAINT after DROP, found {found}"
+                    ),
+                })
+            }
+        }
+    }
+
+    fn parse_drop_index_body(&mut self, kind: IndexKind) -> Result<Clause> {
         self.expect(&TokenKind::Index)?;
 
         // Optional index name before `IF EXISTS` or `FOR`.
-        self.skip_optional_index_name();
+        self.skip_optional_schema_name();
 
         let if_exists = if self.eat(&TokenKind::If) {
             self.expect(&TokenKind::Exists)?;
@@ -408,19 +557,48 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let (label, property) = self.parse_index_target("DROP INDEX")?;
+        let ctx = match kind {
+            IndexKind::Exact => "DROP INDEX",
+            IndexKind::Range => "DROP RANGE INDEX",
+        };
+        let (label, property) = self.parse_index_target(ctx)?;
         Ok(Clause::DropIndex {
+            kind,
             label,
             property,
             if_exists,
         })
     }
 
-    fn skip_optional_index_name(&mut self) {
+    fn parse_drop_constraint_body(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Constraint)?;
+
+        // Optional constraint name before `IF EXISTS` or `FOR`.
+        self.skip_optional_schema_name();
+
+        let if_exists = if self.eat(&TokenKind::If) {
+            self.expect(&TokenKind::Exists)?;
+            true
+        } else {
+            false
+        };
+
+        let (label, property) = self.parse_constraint_target("DROP CONSTRAINT", true)?;
+        Ok(Clause::DropConstraint {
+            label,
+            property,
+            if_exists,
+        })
+    }
+
+    fn skip_optional_schema_name(&mut self) {
         let is_name_before_clause = match self.current_kind() {
             TokenKind::Ident(_) => true,
             kind if kind.is_keyword()
-                && !matches!(kind, TokenKind::If | TokenKind::For | TokenKind::On) =>
+                && !matches!(
+                    kind,
+                    TokenKind::If | TokenKind::For | TokenKind::On | TokenKind::Require
+                ) =>
             {
                 matches!(self.peek_kind(1), TokenKind::If | TokenKind::For)
             }
@@ -440,23 +618,86 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RParen)?;
 
         self.expect(&TokenKind::On)?;
+        let property = self.parse_schema_property(&for_var, context, "ON", true)?;
+        Ok((label, property))
+    }
+
+    fn parse_constraint_target(
+        &mut self,
+        context: &str,
+        allow_on_shorthand: bool,
+    ) -> Result<(String, String)> {
+        self.expect(&TokenKind::For)?;
         self.expect(&TokenKind::LParen)?;
-        let on_var_span = self.current_span();
-        let on_var = self.parse_variable(&format!("in {context} ON clause"))?;
-        if on_var != for_var {
+        let for_var = self.parse_variable(&format!("in {context} FOR clause"))?;
+        self.expect(&TokenKind::Colon)?;
+        let label = self.parse_symbolic_name(&format!("label in {context}"))?;
+        self.expect(&TokenKind::RParen)?;
+
+        if allow_on_shorthand {
+            if self.eat(&TokenKind::Require) {
+                let property =
+                    self.parse_schema_property(&for_var, context, "REQUIRE", false)?;
+                self.expect(&TokenKind::Is)?;
+                self.expect(&TokenKind::Unique)?;
+                return Ok((label, property));
+            }
+            if self.eat(&TokenKind::On) {
+                let property = self.parse_schema_property(&for_var, context, "ON", true)?;
+                if self.eat(&TokenKind::Is) {
+                    self.expect(&TokenKind::Unique)?;
+                }
+                return Ok((label, property));
+            }
+            let span = self.current_span();
+            let found = self.current_kind().clone();
             return Err(GraphError::Parse {
-                line: on_var_span.line,
-                column: on_var_span.column,
+                line: span.line,
+                column: span.column,
+                message: format!("expected REQUIRE or ON in {context}, found {found}"),
+            });
+        }
+
+        self.expect(&TokenKind::Require)?;
+        let property = self.parse_schema_property(&for_var, context, "REQUIRE", false)?;
+        self.expect(&TokenKind::Is)?;
+        self.expect(&TokenKind::Unique)?;
+        Ok((label, property))
+    }
+
+    fn parse_schema_property(
+        &mut self,
+        for_var: &str,
+        context: &str,
+        clause_kw: &str,
+        require_parens: bool,
+    ) -> Result<String> {
+        let has_parens = if require_parens {
+            self.expect(&TokenKind::LParen)?;
+            true
+        } else {
+            self.eat(&TokenKind::LParen)
+        };
+
+        let prop_var_span = self.current_span();
+        let prop_var = self.parse_variable(&format!("in {context} {clause_kw} clause"))?;
+        if prop_var != for_var {
+            return Err(GraphError::Parse {
+                line: prop_var_span.line,
+                column: prop_var_span.column,
                 message: format!(
-                    "{context} ON variable '{on_var}' must match FOR variable '{for_var}'"
+                    "{context} {clause_kw} variable '{prop_var}' must match FOR variable '{for_var}'"
                 ),
             });
         }
         self.expect(&TokenKind::Dot)?;
         let property = self.parse_symbolic_name(&format!("property name in {context}"))?;
-        self.expect(&TokenKind::RParen)?;
 
-        Ok((label, property))
+        if has_parens {
+            self.expect(&TokenKind::RParen)?;
+        }
+
+        Ok(property)
     }
 
     fn parse_match_clause(&mut self, optional: bool) -> Result<Clause> {
@@ -1000,8 +1241,8 @@ impl<'a> Parser<'a> {
     // 10. Power (^, left-associative; allows unary `-` on RHS, so `-2^2 == -(2^2)`, `(-2)^2 == 4`,
     //     `2^-1 == 2^(-1)`, and `2^3^2 == (2^3)^2`)
     // 11. Postfix (.prop, [idx], [start..end], { ... }, :Label) & Primary (literals, $params,
-    //     variables, lists, list comprehensions, maps, CASE, EXISTS, list predicates, REDUCE,
-    //     function calls, parens)
+    //     variables, lists, list comprehensions, maps, CASE, EXISTS/COUNT/COLLECT subqueries,
+    //     list predicates, REDUCE, function calls, parens)
 
     fn parse_expr(&mut self) -> Result<Expr> {
         if self.expr_depth >= MAX_EXPR_DEPTH {
@@ -1340,8 +1581,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
-        let span = self.current_span();
-        match self.current_kind().clone() {
+        match self.current_kind() {
             TokenKind::Null => {
                 self.advance();
                 Ok(Expr::Literal(PropertyValue::Null))
@@ -1355,21 +1595,17 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Literal(PropertyValue::Bool(false)))
             }
             TokenKind::Int(v) => {
+                let v = *v;
                 self.advance();
                 Ok(Expr::Literal(PropertyValue::Int(v)))
             }
             TokenKind::Float(v) => {
+                let v = *v;
                 self.advance();
                 Ok(Expr::Literal(PropertyValue::Float(v)))
             }
-            TokenKind::String(s) => {
-                self.advance();
-                Ok(Expr::Literal(PropertyValue::String(s)))
-            }
-            TokenKind::Param(name) => {
-                self.advance();
-                Ok(Expr::Parameter(name))
-            }
+            TokenKind::String(_) => self.parse_string_primary(),
+            TokenKind::Param(_) => self.parse_param_primary(),
             TokenKind::Case => {
                 self.advance();
                 self.parse_case_expr()
@@ -1398,38 +1634,91 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_reduce_expr()
             }
-            TokenKind::Labels if self.peek_kind(1) == &TokenKind::LParen => {
-                let raw = self.current_raw();
-                let name = self.input[raw.start..raw.end].to_owned();
-                self.advance();
-                self.advance();
-                self.parse_function_call(name)
+            TokenKind::Labels | TokenKind::Range if self.peek_kind(1) == &TokenKind::LParen => {
+                self.parse_keyword_function_call()
             }
-            TokenKind::Ident(name) => {
-                self.advance();
-                if self.eat(&TokenKind::LParen) {
-                    self.parse_function_call(name)
-                } else {
-                    Ok(Expr::Variable(name))
-                }
-            }
+            TokenKind::Ident(_) => self.parse_ident_primary(),
             TokenKind::LBracket => self.parse_list_or_comprehension(),
-            TokenKind::LBrace => {
-                let entries = self.parse_property_map()?;
-                Ok(Expr::Map(entries))
-            }
-            TokenKind::LParen => {
-                self.advance();
-                let expr = self.parse_expr()?;
-                self.expect(&TokenKind::RParen)?;
-                Ok(expr)
-            }
-            found => Err(GraphError::Parse {
-                line: span.line,
-                column: span.column,
-                message: format!("expected expression, found {found}"),
-            }),
+            TokenKind::LBrace => self.parse_map_literal(),
+            TokenKind::LParen => self.parse_paren_expr(),
+            _ => self.unexpected_expr_err(),
         }
+    }
+
+    fn parse_string_primary(&mut self) -> Result<Expr> {
+        let TokenKind::String(s) = self.current_kind().clone() else {
+            return self.unexpected_expr_err();
+        };
+        self.advance();
+        Ok(Expr::Literal(PropertyValue::String(s)))
+    }
+
+    fn parse_param_primary(&mut self) -> Result<Expr> {
+        let TokenKind::Param(name) = self.current_kind().clone() else {
+            return self.unexpected_expr_err();
+        };
+        self.advance();
+        Ok(Expr::Parameter(name))
+    }
+
+    fn parse_keyword_function_call(&mut self) -> Result<Expr> {
+        let raw = self.current_raw();
+        let name = self.input[raw.start..raw.end].to_owned();
+        self.advance();
+        self.advance();
+        self.parse_function_call(name)
+    }
+
+    fn parse_ident_primary(&mut self) -> Result<Expr> {
+        let raw = self.current_raw();
+        let is_backtick = self
+            .input
+            .get(raw.start..raw.end)
+            .is_some_and(|slice| slice.starts_with('`'));
+        let TokenKind::Ident(name) = &raw.token.kind else {
+            return self.unexpected_expr_err();
+        };
+        let name = name.clone();
+        self.advance();
+        if self.eat(&TokenKind::LParen) {
+            self.parse_function_call(name)
+        } else if !is_backtick
+            && self.check(&TokenKind::LBrace)
+            && name.eq_ignore_ascii_case("count")
+        {
+            let query = self.parse_subquery_expr_block("COUNT", true)?;
+            Ok(Expr::CountSubquery(Box::new(query)))
+        } else if !is_backtick
+            && self.check(&TokenKind::LBrace)
+            && name.eq_ignore_ascii_case("collect")
+        {
+            let query = self.parse_subquery_expr_block("COLLECT", false)?;
+            Ok(Expr::CollectSubquery(Box::new(query)))
+        } else {
+            Ok(Expr::Variable(name))
+        }
+    }
+
+    fn parse_map_literal(&mut self) -> Result<Expr> {
+        let entries = self.parse_property_map()?;
+        Ok(Expr::Map(entries))
+    }
+
+    fn parse_paren_expr(&mut self) -> Result<Expr> {
+        self.advance();
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(expr)
+    }
+
+    fn unexpected_expr_err(&self) -> Result<Expr> {
+        let span = self.current_span();
+        let found = self.current_kind().clone();
+        Err(GraphError::Parse {
+            line: span.line,
+            column: span.column,
+            message: format!("expected expression, found {found}"),
+        })
     }
 
     fn parse_case_expr(&mut self) -> Result<Expr> {
@@ -1537,8 +1826,78 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    fn parse_subquery_expr_block(
+        &mut self,
+        kind_name: &str,
+        allow_pattern_shorthand: bool,
+    ) -> Result<Query> {
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            let span = self.current_span();
+            return Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message: "expression nesting exceeds maximum depth".to_owned(),
+            });
+        }
+        self.expr_depth += 1;
+        let result = self.parse_subquery_expr_block_inner(kind_name, allow_pattern_shorthand);
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_subquery_expr_block_inner(
+        &mut self,
+        kind_name: &str,
+        allow_pattern_shorthand: bool,
+    ) -> Result<Query> {
+        self.expect(&TokenKind::LBrace)?;
+
+        let is_pattern_shorthand = allow_pattern_shorthand
+            && (matches!(
+                self.current_kind(),
+                TokenKind::LParen | TokenKind::ShortestPath | TokenKind::AllShortestPaths
+            ) || (matches!(self.current_kind(), TokenKind::Ident(_))
+                && matches!(self.peek_kind(1), TokenKind::Eq)));
+
+        let query = if is_pattern_shorthand {
+            let patterns = self.parse_pattern_list()?;
+            let where_clause = if self.eat(&TokenKind::Where) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Query {
+                explain: false,
+                profile: false,
+                clauses: vec![Clause::Match {
+                    optional: false,
+                    patterns,
+                    where_clause,
+                }],
+                union: None,
+            }
+        } else {
+            self.parse_query_body(false, false, Some(kind_name))?
+        };
+
+        self.expect(&TokenKind::RBrace)?;
+        Ok(query)
+    }
+
     fn parse_exists_expr(&mut self) -> Result<Expr> {
-        self.expect(&TokenKind::LParen)?;
+        if self.check(&TokenKind::LBrace) {
+            let query = self.parse_subquery_expr_block("EXISTS", true)?;
+            return Ok(Expr::ExistsSubquery(Box::new(query)));
+        }
+        if !self.eat(&TokenKind::LParen) {
+            let span = self.current_span();
+            let found = self.current_kind().clone();
+            return Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message: format!("expected '(' or '{{' after EXISTS, found {found}"),
+            });
+        }
 
         let may_be_pattern = matches!(
             self.current_kind(),
@@ -1926,6 +2285,8 @@ mod tests {
         assert_serde_bounds::<Query>();
         assert_serde_bounds::<UnionBranch>();
         assert_serde_bounds::<Clause>();
+        assert_serde_bounds::<IndexKind>();
+        assert_serde_bounds::<YieldItem>();
         assert_serde_bounds::<ShowKind>();
         assert_serde_bounds::<ShortestPathMode>();
         assert_serde_bounds::<Pattern>();
@@ -2322,6 +2683,7 @@ mod tests {
         assert_eq!(
             q1.clauses,
             vec![Clause::CreateIndex {
+                kind: IndexKind::Exact,
                 label: "Person".to_owned(),
                 property: "email".to_owned(),
                 if_not_exists: false,
@@ -2332,6 +2694,7 @@ mod tests {
         assert_eq!(
             q2.clauses,
             vec![Clause::CreateIndex {
+                kind: IndexKind::Exact,
                 label: "Person".to_owned(),
                 property: "email".to_owned(),
                 if_not_exists: true,
@@ -2342,6 +2705,7 @@ mod tests {
         assert_eq!(
             q3.clauses,
             vec![Clause::CreateIndex {
+                kind: IndexKind::Exact,
                 label: "Order".to_owned(),
                 property: "index".to_owned(),
                 if_not_exists: true,
@@ -2352,6 +2716,7 @@ mod tests {
         assert_eq!(
             q4.clauses,
             vec![Clause::DropIndex {
+                kind: IndexKind::Exact,
                 label: "Person".to_owned(),
                 property: "email".to_owned(),
                 if_exists: false,
@@ -2362,6 +2727,7 @@ mod tests {
         assert_eq!(
             q5.clauses,
             vec![Clause::DropIndex {
+                kind: IndexKind::Exact,
                 label: "Order".to_owned(),
                 property: "end".to_owned(),
                 if_exists: true,
@@ -3932,6 +4298,7 @@ mod tests {
         assert_eq!(
             idx_q.clauses,
             vec![Clause::CreateIndex {
+                kind: IndexKind::Exact,
                 label: "Profile".to_owned(),
                 property: "types".to_owned(),
                 if_not_exists: true,
@@ -3982,11 +4349,11 @@ mod tests {
         // SHOW errors
         let (line, col, msg) = parse_err("SHOW");
         assert_eq!((line, col), (1, 5));
-        assert!(msg.contains("INDEXES, LABELS, or RELATIONSHIP TYPES"));
+        assert!(msg.contains("INDEXES, CONSTRAINTS, LABELS, or RELATIONSHIP TYPES"));
 
         let (line, col, msg) = parse_err("SHOW FOO");
         assert_eq!((line, col), (1, 6));
-        assert!(msg.contains("INDEXES, LABELS, or RELATIONSHIP TYPES"));
+        assert!(msg.contains("INDEXES, CONSTRAINTS, LABELS, or RELATIONSHIP TYPES"));
 
         let (line, col, msg) = parse_err("SHOW RELATIONSHIP");
         assert_eq!((line, col), (1, 18));
@@ -4029,10 +4396,6 @@ mod tests {
         let (line, col, msg) = parse_err("CALL { MATCH (a) RETURN a UNION }");
         assert_eq!((line, col), (1, 33));
         assert!(msg.contains("UNION"));
-
-        let (line, col, msg) = parse_err("CALL db.labels()");
-        assert_eq!((line, col), (1, 6));
-        assert!(msg.contains("expected '{'"));
 
         // REDUCE and MapProjection syntax errors
         let (line, col, msg) = parse_err("RETURN REDUCE(acc = 0, x IN xs)");
@@ -4090,6 +4453,702 @@ mod tests {
 
         let deep_pow_rhs = format!("RETURN 2 ^ {}1", "-".repeat(80));
         let (_line, _col, msg) = parse_err(&deep_pow_rhs);
+        assert!(msg.contains("maximum depth"));
+    }
+
+    #[test]
+    fn parses_range_index_clauses() {
+        let q1 = parse_ok("CREATE RANGE INDEX FOR (n:Person) ON (n.age)");
+        assert_eq!(
+            q1.clauses,
+            vec![Clause::CreateIndex {
+                kind: IndexKind::Range,
+                label: "Person".to_owned(),
+                property: "age".to_owned(),
+                if_not_exists: false,
+            }]
+        );
+
+        let q2 = parse_ok(
+            "create range index person_age_range IF NOT EXISTS FOR (n:Person) ON (n.age)",
+        );
+        assert_eq!(
+            q2.clauses,
+            vec![Clause::CreateIndex {
+                kind: IndexKind::Range,
+                label: "Person".to_owned(),
+                property: "age".to_owned(),
+                if_not_exists: true,
+            }]
+        );
+
+        // Keyword as optional index name, label, and property preserves original casing.
+        let q3 = parse_ok("CREATE RANGE INDEX range IF NOT EXISTS FOR (n:Range) ON (n.unique)");
+        assert_eq!(
+            q3.clauses,
+            vec![Clause::CreateIndex {
+                kind: IndexKind::Range,
+                label: "Range".to_owned(),
+                property: "unique".to_owned(),
+                if_not_exists: true,
+            }]
+        );
+
+        let q4 = parse_ok("DROP RANGE INDEX FOR (n:Person) ON (n.age)");
+        assert_eq!(
+            q4.clauses,
+            vec![Clause::DropIndex {
+                kind: IndexKind::Range,
+                label: "Person".to_owned(),
+                property: "age".to_owned(),
+                if_exists: false,
+            }]
+        );
+
+        let q5 =
+            parse_ok("drop range index person_age_range IF EXISTS FOR (n:Person) ON (n.age)");
+        assert_eq!(
+            q5.clauses,
+            vec![Clause::DropIndex {
+                kind: IndexKind::Range,
+                label: "Person".to_owned(),
+                property: "age".to_owned(),
+                if_exists: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_create_drop_and_show_constraints() {
+        let q1 = parse_ok("CREATE CONSTRAINT FOR (n:Person) REQUIRE n.email IS UNIQUE");
+        assert_eq!(
+            q1.clauses,
+            vec![Clause::CreateConstraint {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_not_exists: false,
+            }]
+        );
+
+        let q2 = parse_ok(
+            "CREATE CONSTRAINT person_email_uniq IF NOT EXISTS FOR (n:Person) REQUIRE n.email IS UNIQUE",
+        );
+        assert_eq!(
+            q2.clauses,
+            vec![Clause::CreateConstraint {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_not_exists: true,
+            }]
+        );
+
+        // Parenthesized REQUIRE (n.prop) IS UNIQUE and contextual keyword names.
+        let q3 = parse_ok(
+            "create constraint unique if not exists for (n:Range) require (n.constraint) is unique",
+        );
+        assert_eq!(
+            q3.clauses,
+            vec![Clause::CreateConstraint {
+                label: "Range".to_owned(),
+                property: "constraint".to_owned(),
+                if_not_exists: true,
+            }]
+        );
+
+        let q4 = parse_ok("DROP CONSTRAINT FOR (n:Person) REQUIRE n.email IS UNIQUE");
+        assert_eq!(
+            q4.clauses,
+            vec![Clause::DropConstraint {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_exists: false,
+            }]
+        );
+
+        let q5 = parse_ok(
+            "DROP CONSTRAINT person_email_uniq IF EXISTS FOR (n:Person) REQUIRE (n.email) IS UNIQUE",
+        );
+        assert_eq!(
+            q5.clauses,
+            vec![Clause::DropConstraint {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_exists: true,
+            }]
+        );
+
+        // DROP CONSTRAINT ... ON (n.prop) shorthand.
+        let q6 = parse_ok("DROP CONSTRAINT IF EXISTS FOR (n:Person) ON (n.email)");
+        assert_eq!(
+            q6.clauses,
+            vec![Clause::DropConstraint {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_exists: true,
+            }]
+        );
+
+        let q7 = parse_ok("DROP CONSTRAINT uniq_email FOR (n:Person) ON (n.email)");
+        assert_eq!(
+            q7.clauses,
+            vec![Clause::DropConstraint {
+                label: "Person".to_owned(),
+                property: "email".to_owned(),
+                if_exists: false,
+            }]
+        );
+
+        let q8 = parse_ok("SHOW CONSTRAINTS");
+        assert_eq!(q8.clauses, vec![Clause::Show(ShowKind::Constraints)]);
+
+        let q9 = parse_ok("EXPLAIN show constraints;");
+        assert!(q9.explain);
+        assert_eq!(q9.clauses, vec![Clause::Show(ShowKind::Constraints)]);
+
+        let q10 = parse_ok("PROFILE SHOW CONSTRAINTS");
+        assert!(q10.profile);
+        assert_eq!(q10.clauses, vec![Clause::Show(ShowKind::Constraints)]);
+    }
+
+    #[test]
+    fn parses_call_procedures_with_yield_and_where() {
+        let q1 = parse_ok(
+            "CALL algo.pageRank('Person', 'KNOWS', 10, 0.85) \
+             YIELD node, score AS pr \
+             WHERE pr > 0.1 \
+             RETURN node, pr",
+        );
+        assert_eq!(q1.clauses.len(), 2);
+        assert_eq!(
+            q1.clauses[0],
+            Clause::CallProcedure {
+                name: "algo.pageRank".to_owned(),
+                args: vec![
+                    Expr::Literal(PropertyValue::String("Person".to_owned())),
+                    Expr::Literal(PropertyValue::String("KNOWS".to_owned())),
+                    Expr::Literal(PropertyValue::Int(10)),
+                    Expr::Literal(PropertyValue::Float(0.85)),
+                ],
+                yield_items: vec![
+                    YieldItem {
+                        name: "node".to_owned(),
+                        alias: None,
+                    },
+                    YieldItem {
+                        name: "score".to_owned(),
+                        alias: Some("pr".to_owned()),
+                    },
+                ],
+                yield_all: false,
+                where_clause: Some(Expr::Binary {
+                    left: Box::new(Expr::Variable("pr".to_owned())),
+                    op: BinaryOp::Gt,
+                    right: Box::new(Expr::Literal(PropertyValue::Float(0.1))),
+                }),
+            }
+        );
+        assert!(matches!(q1.clauses[1], Clause::Return(_)));
+
+        let q2 = parse_ok("CALL db.stats() YIELD *");
+        assert_eq!(
+            q2.clauses,
+            vec![Clause::CallProcedure {
+                name: "db.stats".to_owned(),
+                args: Vec::new(),
+                yield_items: Vec::new(),
+                yield_all: true,
+                where_clause: None,
+            }]
+        );
+
+        let q3 = parse_ok("CALL db.stats() YIELD * WHERE nodeCount > 0 RETURN nodeCount");
+        assert_eq!(q3.clauses.len(), 2);
+        assert!(matches!(
+            &q3.clauses[0],
+            Clause::CallProcedure {
+                name,
+                yield_all: true,
+                yield_items,
+                where_clause: Some(_),
+                ..
+            } if name == "db.stats" && yield_items.is_empty()
+        ));
+
+        // Contextual keywords in procedure segments (`labels`, `indexes`, `constraints`, `types`, `range`, `count`).
+        let q4 = parse_ok("CALL db.labels()");
+        assert_eq!(
+            q4.clauses,
+            vec![Clause::CallProcedure {
+                name: "db.labels".to_owned(),
+                args: Vec::new(),
+                yield_items: Vec::new(),
+                yield_all: false,
+                where_clause: None,
+            }]
+        );
+
+        let q5 = parse_ok(
+            "CALL db.indexes() YIELD label, property, range AS is_range RETURN label, is_range",
+        );
+        assert!(matches!(
+            &q5.clauses[0],
+            Clause::CallProcedure {
+                name,
+                yield_items,
+                yield_all: false,
+                ..
+            } if name == "db.indexes"
+                && yield_items.len() == 3
+                && yield_items[2]
+                    == YieldItem {
+                        name: "range".to_owned(),
+                        alias: Some("is_range".to_owned()),
+                    }
+        ));
+
+        let q6 = parse_ok(
+            "CALL db.constraints() YIELD constraint, unique AS uniq \
+             CALL db.relationship.types() \
+             CALL algo.range($lo, $hi) YIELD count \
+             CALL topLevelProc()",
+        );
+        assert_eq!(q6.clauses.len(), 4);
+        assert!(matches!(&q6.clauses[0], Clause::CallProcedure { name, .. } if name == "db.constraints"));
+        assert!(matches!(&q6.clauses[1], Clause::CallProcedure { name, .. } if name == "db.relationship.types"));
+        assert!(matches!(&q6.clauses[2], Clause::CallProcedure { name, args, .. } if name == "algo.range" && args.len() == 2));
+        assert!(matches!(&q6.clauses[3], Clause::CallProcedure { name, args, .. } if name == "topLevelProc" && args.is_empty()));
+
+        // Procedure call nested inside a CALL { ... } subquery.
+        let q7 = parse_ok("CALL { CALL db.labels() YIELD label RETURN label } RETURN label");
+        assert_eq!(q7.clauses.len(), 2);
+        let Clause::CallSubquery(sub) = &q7.clauses[0] else {
+            panic!("expected CallSubquery");
+        };
+        assert!(matches!(&sub.clauses[0], Clause::CallProcedure { name, .. } if name == "db.labels"));
+    }
+
+    #[test]
+    fn parses_neo4j5_subquery_expressions_exists_count_collect() {
+        // EXISTS { MATCH ... }
+        let e1 = parse_where_expr("EXISTS { MATCH (a)-[:KNOWS]->(b) WHERE b.age > 20 }");
+        let Expr::ExistsSubquery(q) = e1 else {
+            panic!("expected ExistsSubquery");
+        };
+        assert!(!q.explain && !q.profile && q.union.is_none());
+        assert_eq!(q.clauses.len(), 1);
+        assert!(matches!(
+            &q.clauses[0],
+            Clause::Match {
+                optional: false,
+                patterns,
+                where_clause: Some(_),
+            } if patterns.len() == 1 && patterns[0].segments.len() == 1
+        ));
+
+        // EXISTS { (a)-[:KNOWS]->(b) WHERE ... } pattern shorthand wrapped as Match
+        let e2 = parse_where_expr("EXISTS { (a)-[:KNOWS]->(b) WHERE b.active = true }");
+        let Expr::ExistsSubquery(q) = e2 else {
+            panic!("expected ExistsSubquery");
+        };
+        assert_eq!(q.clauses.len(), 1);
+        assert!(matches!(
+            &q.clauses[0],
+            Clause::Match {
+                optional: false,
+                patterns,
+                where_clause: Some(_),
+            } if patterns.len() == 1 && patterns[0].segments.len() == 1
+        ));
+
+        // EXISTS pattern shorthand without WHERE, multi-pattern, and path variable
+        let e3 = parse_where_expr(
+            "exists { (a)-[:A]->(b), (b)-[:B]->(c) } AND EXISTS { p = (a)-[:R*1..3]->(b) WHERE length(p) > 1 }",
+        );
+        assert!(matches!(
+            e3,
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } if matches!(left.as_ref(), Expr::ExistsSubquery(q)
+                    if matches!(&q.clauses[0], Clause::Match { patterns, where_clause: None, .. } if patterns.len() == 2))
+                && matches!(right.as_ref(), Expr::ExistsSubquery(q)
+                    if matches!(&q.clauses[0], Clause::Match { patterns, where_clause: Some(_), .. }
+                        if patterns[0].path_var.as_deref() == Some("p")))
+        ));
+
+        // COUNT { (a)-[:R]->() } and COUNT { MATCH ... UNION ALL ... }
+        let q_cnt = parse_ok(
+            "MATCH (a:Person) \
+             WHERE COUNT { (a)-[:KNOWS]->() } > 2 \
+             RETURN COUNT { (a)-[:KNOWS]->(b) WHERE b.age > 25 } AS adults, \
+                    count { MATCH (a)-[:A]->(x) RETURN x UNION ALL MATCH (a)-[:B]->(x) RETURN x } AS combined, \
+                    COUNT(*) AS total, COUNT(DISTINCT a.city) AS cities",
+        );
+        let Clause::Match {
+            where_clause: Some(Expr::Binary { left, op: BinaryOp::Gt, .. }),
+            ..
+        } = &q_cnt.clauses[0]
+        else {
+            panic!("expected MATCH with COUNT subquery predicate");
+        };
+        assert!(matches!(
+            left.as_ref(),
+            Expr::CountSubquery(q)
+                if matches!(&q.clauses[0], Clause::Match { optional: false, patterns, where_clause: None } if patterns[0].segments.len() == 1)
+        ));
+        let Clause::Return(ret) = &q_cnt.clauses[1] else {
+            panic!("expected RETURN");
+        };
+        assert!(matches!(
+            &ret.items[0].expr,
+            Expr::CountSubquery(q)
+                if matches!(&q.clauses[0], Clause::Match { where_clause: Some(_), .. })
+        ));
+        assert!(matches!(
+            &ret.items[1].expr,
+            Expr::CountSubquery(q) if q.union.as_deref().is_some_and(|u| u.all)
+        ));
+        // COUNT(*) and COUNT(DISTINCT ...) remain untouched.
+        assert_eq!(ret.items[2].expr, Expr::CountStar);
+        assert!(matches!(
+            &ret.items[3].expr,
+            Expr::FunctionCall { name, distinct: true, args } if name == "COUNT" && args.len() == 1
+        ));
+
+        // COLLECT { MATCH ... RETURN ... } + postfix index + COLLECT(DISTINCT ...) untouched.
+        let q_col = parse_ok(
+            "MATCH (a:Person) \
+             RETURN COLLECT { MATCH (a)-[:KNOWS]->(b) WHERE b.active = true RETURN b.name ORDER BY b.name LIMIT 5 } AS top_friends, \
+                    collect { MATCH (a)-[:A]->(x) RETURN x.id UNION MATCH (a)-[:B]->(x) RETURN x.id }[0] AS first_id, \
+                    COLLECT(DISTINCT a.name) AS all_names, \
+                    a { .name, deg: COUNT { (a)-[:KNOWS]->() } }, \
+                    [x IN xs WHERE COUNT { (x)-[:R]->() } > 0 | x], \
+                    `count` { .name }",
+        );
+        let Clause::Return(ret) = &q_col.clauses[1] else {
+            panic!("expected RETURN");
+        };
+        assert!(matches!(
+            &ret.items[0].expr,
+            Expr::CollectSubquery(q) if q.clauses.len() == 2 && matches!(q.clauses[1], Clause::Return(_))
+        ));
+        assert!(matches!(
+            &ret.items[1].expr,
+            Expr::Index { expr, .. }
+                if matches!(expr.as_ref(), Expr::CollectSubquery(q) if q.union.is_some())
+        ));
+        assert!(matches!(
+            &ret.items[2].expr,
+            Expr::FunctionCall { name, distinct: true, args } if name == "COLLECT" && args.len() == 1
+        ));
+        assert!(matches!(
+            &ret.items[3].expr,
+            Expr::MapProjection { items, .. } if items.len() == 2
+        ));
+        assert!(matches!(
+            &ret.items[4].expr,
+            Expr::ListComprehension { filter: Some(_), map: Some(_), .. }
+        ));
+        // Backtick-escaped `count` { .name } still parses as MapProjection on variable `count`.
+        assert!(matches!(
+            &ret.items[5].expr,
+            Expr::MapProjection { expr, items }
+                if **expr == Expr::Variable("count".to_owned()) && items.len() == 1
+        ));
+
+        // Bare variables named `count` and `collect` still work cleanly.
+        let q_vars = parse_ok(
+            "MATCH (n) WITH count(n) AS count, collect(n.name) AS collect RETURN count + 1, collect",
+        );
+        assert_eq!(q_vars.clauses.len(), 3);
+        let Clause::Return(ret_vars) = &q_vars.clauses[2] else {
+            panic!("expected RETURN");
+        };
+        assert!(matches!(
+            &ret_vars.items[0].expr,
+            Expr::Binary { left, op: BinaryOp::Add, .. }
+                if **left == Expr::Variable("count".to_owned())
+        ));
+        assert_eq!(ret_vars.items[1].expr, Expr::Variable("collect".to_owned()));
+    }
+
+    #[test]
+    fn parses_phase6_contextual_keywords_and_range_function() {
+        let q = parse_ok(
+            "UNWIND range(1, 5) AS x \
+             MATCH (n:Range:Unique:Yield {range: 1, unique: true, yield: 'y', require: 2, constraint: 'c', constraints: []}) \
+             -[:RANGE|UNIQUE|YIELD|REQUIRE|CONSTRAINT|CONSTRAINTS]->(m:Require) \
+             WHERE n.range = 1 AND n.unique = true AND n.yield = 'y' AND n.require = 2 \
+               AND n.constraint = 'c' AND n.constraints = [] \
+             RETURN range(1, 10) AS range, RANGE(0, 6, 2) AS upper_range, \
+                    [k IN Range(1, 4) WHERE k > 1 | k * 2] AS mapped, \
+                    n.unique AS unique, n.yield AS yield, n.require AS require, \
+                    n.constraint AS constraint, n.constraints AS constraints, \
+                    n { .range, .unique, .yield, .require, .constraint, constraints: $constraints }, \
+                    $range, $unique, $yield, $require, $constraint",
+        );
+        assert_eq!(q.clauses.len(), 3);
+
+        // UNWIND range(1, 5) AS x
+        assert_eq!(
+            q.clauses[0],
+            Clause::Unwind {
+                expr: Expr::FunctionCall {
+                    name: "range".to_owned(),
+                    distinct: false,
+                    args: vec![
+                        Expr::Literal(PropertyValue::Int(1)),
+                        Expr::Literal(PropertyValue::Int(5)),
+                    ],
+                },
+                alias: "x".to_owned(),
+            }
+        );
+
+        let Clause::Match { patterns, .. } = &q.clauses[1] else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].start.labels, vec!["Range", "Unique", "Yield"]);
+        assert_eq!(
+            patterns[0].segments[0].0.rel_types,
+            vec!["RANGE", "UNIQUE", "YIELD", "REQUIRE", "CONSTRAINT", "CONSTRAINTS"]
+        );
+        assert_eq!(patterns[0].segments[0].1.labels, vec!["Require"]);
+
+        let Clause::Return(ret) = &q.clauses[2] else {
+            panic!("expected RETURN");
+        };
+        assert_eq!(
+            ret.items[0].expr,
+            Expr::FunctionCall {
+                name: "range".to_owned(),
+                distinct: false,
+                args: vec![
+                    Expr::Literal(PropertyValue::Int(1)),
+                    Expr::Literal(PropertyValue::Int(10)),
+                ],
+            }
+        );
+        assert_eq!(ret.items[0].alias.as_deref(), Some("range"));
+        assert_eq!(
+            ret.items[1].expr,
+            Expr::FunctionCall {
+                name: "RANGE".to_owned(),
+                distinct: false,
+                args: vec![
+                    Expr::Literal(PropertyValue::Int(0)),
+                    Expr::Literal(PropertyValue::Int(6)),
+                    Expr::Literal(PropertyValue::Int(2)),
+                ],
+            }
+        );
+        assert!(matches!(
+            &ret.items[2].expr,
+            Expr::ListComprehension { list, .. }
+                if matches!(list.as_ref(), Expr::FunctionCall { name, .. } if name == "Range")
+        ));
+        assert_eq!(ret.items[3].alias.as_deref(), Some("unique"));
+        assert_eq!(ret.items[4].alias.as_deref(), Some("yield"));
+        assert_eq!(ret.items[5].alias.as_deref(), Some("require"));
+        assert_eq!(ret.items[6].alias.as_deref(), Some("constraint"));
+        assert_eq!(ret.items[7].alias.as_deref(), Some("constraints"));
+        assert!(matches!(
+            &ret.items[8].expr,
+            Expr::MapProjection { items, .. } if items.len() == 6
+        ));
+        assert_eq!(ret.items[9].expr, Expr::Parameter("range".to_owned()));
+        assert_eq!(ret.items[10].expr, Expr::Parameter("unique".to_owned()));
+        assert_eq!(ret.items[11].expr, Expr::Parameter("yield".to_owned()));
+        assert_eq!(ret.items[12].expr, Expr::Parameter("require".to_owned()));
+        assert_eq!(ret.items[13].expr, Expr::Parameter("constraint".to_owned()));
+    }
+
+    #[test]
+    fn reports_phase6_syntax_error_coordinates_and_depth_guards() {
+        // Range index & DROP errors
+        let (line, col, msg) = parse_err("CREATE RANGE FOO");
+        assert_eq!((line, col), (1, 14));
+        assert!(msg.contains("INDEX"));
+
+        let (line, col, msg) = parse_err("DROP RANGE FOO");
+        assert_eq!((line, col), (1, 12));
+        assert!(msg.contains("INDEX"));
+
+        let (line, col, msg) = parse_err("DROP FOO");
+        assert_eq!((line, col), (1, 6));
+        assert!(msg.contains("INDEX, RANGE INDEX, or CONSTRAINT"));
+
+        // Constraint errors
+        let (line, col, msg) =
+            parse_err("CREATE CONSTRAINT FOR (n:Person) REQUIRE m.email IS UNIQUE");
+        assert_eq!((line, col), (1, 42));
+        assert!(msg.contains("must match FOR variable"));
+
+        let (line, col, msg) =
+            parse_err("CREATE CONSTRAINT FOR (n:Person) REQUIRE (m.email) IS UNIQUE");
+        assert_eq!((line, col), (1, 43));
+        assert!(msg.contains("must match FOR variable"));
+
+        let (line, col, msg) = parse_err("DROP CONSTRAINT FOR (n:Person) ON (m.email)");
+        assert_eq!((line, col), (1, 36));
+        assert!(msg.contains("must match FOR variable"));
+
+        let (line, col, msg) = parse_err("CREATE CONSTRAINT FOR (n:Person) REQUIRE n.email");
+        assert_eq!((line, col), (1, 49));
+        assert!(msg.contains("IS"));
+
+        let (line, col, msg) =
+            parse_err("CREATE CONSTRAINT FOR (n:Person) REQUIRE n.email IS NULL");
+        assert_eq!((line, col), (1, 53));
+        assert!(msg.contains("UNIQUE"));
+
+        let (line, col, msg) = parse_err("CREATE CONSTRAINT FOR (n:Person) ON (n.email)");
+        assert_eq!((line, col), (1, 34));
+        assert!(msg.contains("REQUIRE"));
+
+        let (line, col, msg) =
+            parse_err("CREATE CONSTRAINT IF EXISTS FOR (n:Person) REQUIRE n.email IS UNIQUE");
+        assert_eq!((line, col), (1, 22));
+        assert!(msg.contains("NOT"));
+
+        let (line, col, msg) =
+            parse_err("DROP CONSTRAINT IF NOT EXISTS FOR (n:Person) REQUIRE n.email IS UNIQUE");
+        assert_eq!((line, col), (1, 20));
+        assert!(msg.contains("EXISTS"));
+
+        let (line, col, msg) = parse_err("DROP CONSTRAINT FOR (n:Person) FOO");
+        assert_eq!((line, col), (1, 32));
+        assert!(msg.contains("REQUIRE or ON"));
+
+        // FOREACH rejecting CREATE RANGE INDEX & CREATE CONSTRAINT
+        let (line, col, msg) =
+            parse_err("FOREACH (x IN [1] | CREATE RANGE INDEX FOR (n:A) ON (n.b))");
+        assert_eq!((line, col), (1, 21));
+        assert!(msg.contains("CREATE RANGE INDEX is not allowed inside FOREACH"));
+
+        let (line, col, msg) =
+            parse_err("FOREACH (x IN [1] | CREATE CONSTRAINT FOR (n:A) REQUIRE n.b IS UNIQUE)");
+        assert_eq!((line, col), (1, 21));
+        assert!(msg.contains("CREATE CONSTRAINT is not allowed inside FOREACH"));
+
+        // CALL procedure errors
+        let (line, col, msg) = parse_err("CALL");
+        assert_eq!((line, col), (1, 5));
+        assert!(msg.contains("procedure name or '{'"));
+
+        let (line, col, msg) = parse_err("CALL db.labels");
+        assert_eq!((line, col), (1, 15));
+        assert!(msg.contains("expected '('"));
+
+        let (line, col, msg) = parse_err("CALL db.()");
+        assert_eq!((line, col), (1, 9));
+        assert!(msg.contains("procedure name segment"));
+
+        let (line, col, msg) = parse_err("CALL db.stats() YIELD *, a");
+        assert_eq!((line, col), (1, 24));
+        assert!(msg.contains("cannot combine 'YIELD *'"));
+
+        let (line, col, msg) = parse_err("CALL db.stats() YIELD");
+        assert_eq!((line, col), (1, 22));
+        assert!(msg.contains("column name in YIELD"));
+
+        let (line, col, msg) = parse_err("CALL db.stats() YIELD WHERE x > 1");
+        assert_eq!((line, col), (1, 23));
+        assert!(msg.contains("YIELD"));
+
+        let (line, col, msg) = parse_err("CALL db.stats() WHERE x > 1");
+        assert_eq!((line, col), (1, 17));
+        assert!(msg.contains("CALL ... YIELD"));
+
+        // Subquery expression errors (empty, EXPLAIN/PROFILE inside block, invalid shorthand)
+        let (line, col, msg) = parse_err("RETURN EXISTS {}");
+        assert_eq!((line, col), (1, 16));
+        assert!(msg.contains("empty EXISTS subquery"));
+
+        let (line, col, msg) = parse_err("RETURN COUNT {}");
+        assert_eq!((line, col), (1, 15));
+        assert!(msg.contains("empty COUNT subquery"));
+
+        let (line, col, msg) = parse_err("RETURN COLLECT {}");
+        assert_eq!((line, col), (1, 17));
+        assert!(msg.contains("empty COLLECT subquery"));
+
+        let (line, col, msg) = parse_err("RETURN COLLECT { (a)-[:R]->(b) }");
+        assert_eq!((line, col), (1, 18));
+        assert!(msg.contains("expected clause"));
+
+        let (line, col, msg) = parse_err("RETURN EXISTS 1");
+        assert_eq!((line, col), (1, 15));
+        assert!(msg.contains("expected '(' or '{' after EXISTS"));
+
+        let (line, col, msg) = parse_err("RETURN EXISTS { EXPLAIN MATCH (a) RETURN a }");
+        assert_eq!((line, col), (1, 17));
+        assert!(msg.contains("EXPLAIN"));
+
+        let (line, col, msg) = parse_err("RETURN COUNT { PROFILE MATCH (a) RETURN a }");
+        assert_eq!((line, col), (1, 16));
+        assert!(msg.contains("PROFILE"));
+
+        let (line, col, msg) = parse_err("RETURN COLLECT { EXPLAIN MATCH (a) RETURN a }");
+        assert_eq!((line, col), (1, 18));
+        assert!(msg.contains("EXPLAIN"));
+
+        let (line, col, msg) = parse_err("RETURN EXISTS { (a)-[:R]->(b) RETURN b }");
+        assert_eq!((line, col), (1, 31));
+        assert!(msg.contains("expected '}'"));
+
+        let (line, col, msg) = parse_err("RETURN range");
+        assert_eq!((line, col), (1, 8));
+        assert!(msg.contains("RANGE"));
+
+        // Depth guards (MAX_EXPR_DEPTH = 64) across Phase 6 constructs
+        let deep_exists_sub = format!(
+            "RETURN {}true{}",
+            "EXISTS { MATCH (a) WHERE ".repeat(80),
+            " }".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_exists_sub);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_exists_pat_sub = format!(
+            "RETURN {}true{}",
+            "EXISTS { (a) WHERE ".repeat(80),
+            " }".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_exists_pat_sub);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_count_sub = format!(
+            "RETURN {}0{}",
+            "COUNT { (a) WHERE ".repeat(80),
+            " > 0 }".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_count_sub);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_collect_sub = format!(
+            "RETURN {}1{}",
+            "COLLECT { RETURN ".repeat(80),
+            " }".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_collect_sub);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_call_proc_in_sub = format!(
+            "{}CALL db.stats(){}",
+            "CALL { ".repeat(65),
+            " }".repeat(65)
+        );
+        let (_line, _col, msg) = parse_err(&deep_call_proc_in_sub);
+        assert!(msg.contains("maximum depth"));
+
+        let deep_call_proc_args = format!(
+            "CALL db.foo({}1{})",
+            "(".repeat(80),
+            ")".repeat(80)
+        );
+        let (_line, _col, msg) = parse_err(&deep_call_proc_args);
         assert!(msg.contains("maximum depth"));
     }
 }

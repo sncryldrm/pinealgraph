@@ -1,9 +1,10 @@
-//! Local `rust-graph-db` benchmark scenarios covering all 5 scenario families (24 scenarios):
+//! Local `rust-graph-db` benchmark scenarios covering all 6 scenario families (28 scenarios):
 //! 1. Single and batch (`10k`, `100k`) node & edge writes (`ops/sec`, `p50`/`p95`/`p99`)
 //! 2. Property `SET` (update) and `DETACH DELETE` speed
-//! 3. 1-hop, 2-hop, 3-hop, and filtered `MATCH ... WHERE ... RETURN` traversal latency
+//! 3. 1-hop, 2-hop, 3-hop, filtered `MATCH ... WHERE`, range index seek, and prepared 1-hop traversal latency
 //! 4. Advanced Cypher (`OPTIONAL MATCH`+`COALESCE`, `WITH`+aggregation, `UNWIND`+`CASE`, `shortestPath`, `allShortestPaths`, `REDUCE`+map projection, `MERGE` upsert)
-//! 5. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost & WAL compaction
+//! 5. Built-in graph algorithms (`CALL algo.pageRank`, `CALL algo.connectedComponents`)
+//! 6. WAL `fsync=on` (`SyncMode::Fsync`) vs. `fsync=off` (`SyncMode::Buffered`) write cost & WAL compaction
 
 use crate::report::ScenarioRecord;
 use crate::stats::{LatencyCollector, MetricSummary};
@@ -22,6 +23,27 @@ pub const ALL_SHORTEST_PATHS_QUERY: &str = "MATCH (a:Person {uid: $src}), (b:Per
 
 /// Parameterized Phase 5 `REDUCE` + map projection Cypher query shared by `rust-graph-db` and Neo4j 5 CE.
 pub const REDUCE_MAP_PROJECTION_QUERY: &str = "MATCH (a:Person {uid: $uid})-[:KNOWS]->(b:Person) WITH a, collect(b.score) AS scores RETURN a { .uid, .city, total: reduce(s = 0.0, x IN scores | s + x) } AS summary";
+
+/// Phase 6 range-index seek Cypher query shared by `rust-graph-db` and Neo4j 5 CE.
+pub const RANGE_INDEX_SEEK_QUERY: &str =
+    "MATCH (p:Person) WHERE p.age >= 55 AND p.age <= 58 RETURN p.uid LIMIT 100";
+
+/// Parameterized Phase 6 prepared 1-hop Cypher query pre-compiled once via `QueryEngine::prepare`.
+pub const PREPARED_1HOP_QUERY: &str =
+    "MATCH (a:Person {uid: $uid})-[:KNOWS]->(b:Person) RETURN b.uid";
+
+/// Phase 6 PageRank graph algorithm benchmark query (`10` iterations, damping `0.85`).
+pub const ALGO_PAGERANK_QUERY: &str =
+    "CALL algo.pageRank('Person', 'KNOWS', 10, 0.85) YIELD node, score RETURN node.uid, score ORDER BY score DESC LIMIT 10";
+
+/// Phase 6 Connected Components graph algorithm benchmark query.
+pub const ALGO_CONNECTED_COMPONENTS_QUERY: &str =
+    "CALL algo.connectedComponents('Person', 'KNOWS') YIELD componentId RETURN count(DISTINCT componentId)";
+
+/// Pre-builds deterministic `$uid` parameter maps for [`PREPARED_1HOP_QUERY`].
+pub fn prepared_1hop_params(graph: &SyntheticGraph, count: usize) -> Vec<QueryParams> {
+    reduce_map_projection_params(graph, count)
+}
 
 /// Pre-builds deterministic `$src`/`$dst` parameter maps for [`ALL_SHORTEST_PATHS_QUERY`].
 pub fn all_shortest_path_params(graph: &SyntheticGraph, count: usize) -> Vec<QueryParams> {
@@ -149,24 +171,29 @@ pub fn delete_person_by_uid(store: &mut InMemoryGraphStore, uid: i64) -> Result<
     Ok(())
 }
 
-/// Runs all 5 scenario families (24 scenarios total) and merges optional Neo4j metrics by ID.
+/// Runs all 6 scenario families (28 scenarios total) and merges optional Neo4j metrics by ID.
 pub fn run_all_scenarios(
     config: &WorkloadConfig,
     small_graph: &SyntheticGraph,
     large_graph: &SyntheticGraph,
     neo4j_metrics: &BTreeMap<String, MetricSummary>,
 ) -> Result<Vec<ScenarioRecord>, String> {
-    let mut records = Vec::with_capacity(24);
+    let mut records = Vec::with_capacity(28);
 
     // Family 1 & 2: Single/batch writes, SET, DELETE
-    let mut write_and_mut = run_write_and_mutation_scenarios(config, small_graph, large_graph, neo4j_metrics)?;
+    let mut write_and_mut =
+        run_write_and_mutation_scenarios(config, small_graph, large_graph, neo4j_metrics)?;
     records.append(&mut write_and_mut);
 
-    // Family 3 & 4: Traversal/filter queries + Advanced Cypher scenarios via QueryEngine
+    // Family 3 & 4: Traversal/filter/range/prepared queries + Advanced Cypher scenarios via QueryEngine
     let mut query_records = run_traversal_and_query_scenarios(config, small_graph, neo4j_metrics)?;
     records.append(&mut query_records);
 
-    // Family 5: WAL durability fsync=on vs fsync=off (single & batch)
+    // Family 5: Built-in graph algorithms (PageRank, Connected Components)
+    let mut algo_records = run_graph_algorithm_scenarios(config, small_graph)?;
+    records.append(&mut algo_records);
+
+    // Family 6: WAL durability fsync=on vs fsync=off (single & batch) & compaction
     let mut wal_records = run_wal_scenarios(config, small_graph)?;
     records.append(&mut wal_records);
 
@@ -354,6 +381,38 @@ pub fn run_traversal_and_query_scenarios(
     let filtered_metric =
         bench_cypher_queries(&engine, &mut store, &filtered_queries, config.warmup_iters)?;
 
+    // Phase 6: Range index seek on `(Person, age)`.
+    // Registered strictly on this query store for this scenario and dropped immediately after
+    // so neither ingestion benchmarks nor mutating `query_merge_upsert` incur extra index work.
+    store
+        .create_range_index("Person", "age")
+        .map_err(|err| format!("failed to create (Person, age) range index: {err}"))?;
+    let range_plan = engine
+        .explain(&store, RANGE_INDEX_SEEK_QUERY)
+        .map_err(|err| format!("explain range index seek failed: {err}"))?;
+    let range_explain = range_plan.explain();
+    if !range_explain.contains("PropertyRangeSeek") || !range_explain.contains("[limit=100]") {
+        return Err(format!(
+            "expected PropertyRangeSeek and [limit=100] in range index seek plan:\n{range_explain}"
+        ));
+    }
+    let range_queries: Vec<String> = vec![RANGE_INDEX_SEEK_QUERY.to_owned(); config.query_samples];
+    let range_seek_metric =
+        bench_cypher_queries(&engine, &mut store, &range_queries, config.warmup_iters)?;
+    store
+        .drop_range_index("Person", "age")
+        .map_err(|err| format!("failed to drop (Person, age) range index: {err}"))?;
+
+    // Phase 6: Pre-compiled PreparedQuery 1-hop traversal (compiled once outside timed loop).
+    let prepared_params = prepared_1hop_params(graph, config.query_samples);
+    let prepared_1hop_metric = bench_cypher_prepared_queries(
+        &engine,
+        &mut store,
+        PREPARED_1HOP_QUERY,
+        &prepared_params,
+        config.warmup_iters,
+    )?;
+
     // Advanced Cypher read-only scenarios (run before mutating MERGE upsert)
     let optional_match_metric = bench_cypher_queries(
         &engine,
@@ -443,6 +502,24 @@ pub fn run_traversal_and_query_scenarios(
             neo4j_note: None,
         },
         ScenarioRecord {
+            id: "query_range_index_seek".to_owned(),
+            name: format!("Range Index Seek age 55..=58 ({graph_label} graph)"),
+            category: "Traversal & Query".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: range_seek_metric,
+            neo4j: neo4j_metrics.get("query_range_index_seek").cloned(),
+            neo4j_note: None,
+        },
+        ScenarioRecord {
+            id: "query_prepared_1hop".to_owned(),
+            name: format!("Prepared 1-Hop Traversal ({graph_label} graph)"),
+            category: "Traversal & Query".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: prepared_1hop_metric,
+            neo4j: None,
+            neo4j_note: Some("N/A (embedded prepared API)".to_owned()),
+        },
+        ScenarioRecord {
             id: "query_optional_match".to_owned(),
             name: format!("OPTIONAL MATCH + COALESCE ({graph_label} graph)"),
             category: "Cypher Advanced".to_owned(),
@@ -504,6 +581,50 @@ pub fn run_traversal_and_query_scenarios(
             rust_db: reduce_map_proj_metric,
             neo4j: neo4j_metrics.get("query_reduce_map_projection").cloned(),
             neo4j_note: None,
+        },
+    ])
+}
+
+/// Runs built-in graph algorithm scenarios (`algo.pageRank`, `algo.connectedComponents`)
+/// over the populated `Person`/`KNOWS` graph (`10k` full / `1k` quick).
+pub fn run_graph_algorithm_scenarios(
+    config: &WorkloadConfig,
+    graph: &SyntheticGraph,
+) -> Result<Vec<ScenarioRecord>, String> {
+    let mut store = InMemoryGraphStore::new_in_memory();
+    populate_store(&mut store, graph, false)?;
+    let engine = QueryEngine::new();
+
+    let algo_samples = config.query_samples.clamp(1, 10);
+    let warmup = config.warmup_iters.clamp(1, 2);
+
+    let pagerank_queries: Vec<String> = vec![ALGO_PAGERANK_QUERY.to_owned(); algo_samples];
+    let pagerank_metric = bench_cypher_queries(&engine, &mut store, &pagerank_queries, warmup)?;
+
+    let cc_queries: Vec<String> = vec![ALGO_CONNECTED_COMPONENTS_QUERY.to_owned(); algo_samples];
+    let cc_metric = bench_cypher_queries(&engine, &mut store, &cc_queries, warmup)?;
+
+    let graph_label = format_count(graph.nodes.len());
+    let algo_note = Some("N/A (Neo4j CE has no GDS)".to_owned());
+
+    Ok(vec![
+        ScenarioRecord {
+            id: "algo_pagerank_10k".to_owned(),
+            name: format!("PageRank 10 iters ({graph_label} graph)"),
+            category: "Graph Algorithms".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: pagerank_metric,
+            neo4j: None,
+            neo4j_note: algo_note.clone(),
+        },
+        ScenarioRecord {
+            id: "algo_connected_components_10k".to_owned(),
+            name: format!("Connected Components ({graph_label} graph)"),
+            category: "Graph Algorithms".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: cc_metric,
+            neo4j: None,
+            neo4j_note: algo_note,
         },
     ])
 }
@@ -629,6 +750,42 @@ fn bench_cypher_parameterized_queries(
         let res = engine
             .execute_with_params(store, cypher, params)
             .map_err(|err| format!("parameterized query failed (`{cypher}`): {err}"))?;
+        std::hint::black_box(res.rows.len());
+        collector.record_duration(start.elapsed(), 1);
+    }
+
+    Ok(collector.finish())
+}
+
+fn bench_cypher_prepared_queries(
+    engine: &QueryEngine,
+    store: &mut InMemoryGraphStore,
+    cypher: &str,
+    params_list: &[QueryParams],
+    warmup_iters: usize,
+) -> Result<MetricSummary, String> {
+    if params_list.is_empty() {
+        return Ok(MetricSummary::empty());
+    }
+
+    let prepared = engine
+        .prepare(cypher)
+        .map_err(|err| format!("prepare query failed (`{cypher}`): {err}"))?;
+
+    for i in 0..warmup_iters {
+        let params = &params_list[i % params_list.len()];
+        let res = engine
+            .execute_prepared(store, &prepared, params)
+            .map_err(|err| format!("warmup prepared query failed (`{cypher}`): {err}"))?;
+        std::hint::black_box(res.rows.len());
+    }
+
+    let mut collector = LatencyCollector::with_capacity(params_list.len());
+    for params in params_list {
+        let start = Instant::now();
+        let res = engine
+            .execute_prepared(store, &prepared, params)
+            .map_err(|err| format!("prepared query failed (`{cypher}`): {err}"))?;
         std::hint::black_box(res.rows.len());
         collector.record_duration(start.elapsed(), 1);
     }
@@ -1004,7 +1161,7 @@ mod tests {
     use crate::workload::{WorkloadScale, DEFAULT_SEED};
 
     #[test]
-    fn all_four_scenario_families_execute_and_produce_valid_metrics() {
+    fn all_six_scenario_families_execute_and_produce_valid_metrics() {
         let mut cfg = WorkloadConfig::for_scale(WorkloadScale::Quick);
         cfg.small_nodes = 120;
         cfg.large_nodes = 250;
@@ -1021,7 +1178,7 @@ mod tests {
             Err(err) => panic!("run_all_scenarios failed: {err}"),
         };
 
-        assert_eq!(records.len(), 24);
+        assert_eq!(records.len(), 28);
         let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
         for expected in [
             "write_single_node",
@@ -1036,6 +1193,8 @@ mod tests {
             "query_2hop_traversal",
             "query_3hop_traversal",
             "query_filtered_where",
+            "query_range_index_seek",
+            "query_prepared_1hop",
             "query_optional_match",
             "query_with_aggregation",
             "query_unwind_case",
@@ -1043,6 +1202,8 @@ mod tests {
             "query_merge_upsert",
             "query_all_shortest_paths",
             "query_reduce_map_projection",
+            "algo_pagerank_10k",
+            "algo_connected_components_10k",
             "wal_single_fsync_on",
             "wal_single_fsync_off",
             "wal_batch_10k_fsync_on",
@@ -1279,5 +1440,122 @@ mod tests {
             Err(err) => panic!("reopen compacted WAL failed: {err}"),
         };
         assert_eq!(reopened.node_count(), expected_live);
+    }
+
+    #[test]
+    fn phase6_range_seek_prepared_and_algorithms_verify_plans_and_outputs() {
+        let graph = SyntheticGraph::generate(300, 6, DEFAULT_SEED);
+        let mut store = InMemoryGraphStore::new_in_memory();
+        if let Err(err) = populate_store(&mut store, &graph, true) {
+            panic!("populate_store failed: {err}");
+        }
+        if let Err(err) = store.create_range_index("Person", "age") {
+            panic!("create_range_index failed: {err}");
+        }
+
+        let engine = QueryEngine::new();
+
+        // 1. Range index seek selects PropertyRangeSeek + [limit=100] and respects bounds
+        let range_plan = match engine.explain(&store, RANGE_INDEX_SEEK_QUERY) {
+            Ok(p) => p,
+            Err(err) => panic!("explain RANGE_INDEX_SEEK_QUERY failed: {err}"),
+        };
+        let range_text = range_plan.explain();
+        assert!(
+            range_text.contains("PropertyRangeSeek"),
+            "expected PropertyRangeSeek in plan:\n{range_text}"
+        );
+        assert!(
+            range_text.contains("[limit=100]"),
+            "expected [limit=100] pushdown in plan:\n{range_text}"
+        );
+        let range_res = match engine.execute(&mut store, RANGE_INDEX_SEEK_QUERY) {
+            Ok(r) => r,
+            Err(err) => panic!("execute RANGE_INDEX_SEEK_QUERY failed: {err}"),
+        };
+        assert!(!range_res.rows.is_empty());
+        assert!(range_res.rows.len() <= 100);
+        for row in &range_res.rows {
+            let Some(uid) = row[0].as_i64() else {
+                panic!("expected i64 uid, got {:?}", row[0]);
+            };
+            let idx = match usize::try_from(uid) {
+                Ok(i) => i,
+                Err(err) => panic!("invalid uid {uid}: {err}"),
+            };
+            let age = graph.nodes[idx].age;
+            assert!(
+                (55..=58).contains(&age),
+                "returned uid={uid} with out-of-range age={age}"
+            );
+        }
+
+        // Filtered query still prefers exact PropertyIndexSeek over range index on age.
+        let qf = format!(
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.city = '{}' AND a.age >= {} AND b.score >= {} RETURN a.uid, b.uid LIMIT 100",
+            graph.filter_city, graph.filter_min_age, graph.filter_min_score
+        );
+        let qf_plan = match engine.explain(&store, &qf) {
+            Ok(p) => p,
+            Err(err) => panic!("explain filtered query with range index failed: {err}"),
+        };
+        let qf_text = qf_plan.explain();
+        assert!(
+            qf_text.contains("PropertyIndexSeek") && qf_text.contains("[limit=100]"),
+            "expected exact PropertyIndexSeek + [limit=100] to win over range seek:\n{qf_text}"
+        );
+
+        // 2. Prepared 1-hop query uses PropertyIndexSeek and matches ad-hoc execution
+        let prepared = match engine.prepare(PREPARED_1HOP_QUERY) {
+            Ok(p) => p,
+            Err(err) => panic!("prepare PREPARED_1HOP_QUERY failed: {err}"),
+        };
+        let params_list = prepared_1hop_params(&graph, 5);
+        assert_eq!(params_list.len(), 5);
+        for params in &params_list {
+            let prep_plan = match engine.explain_prepared(&store, &prepared, params) {
+                Ok(p) => p,
+                Err(err) => panic!("explain_prepared failed: {err}"),
+            };
+            assert!(
+                prep_plan.explain().contains("PropertyIndexSeek"),
+                "expected PropertyIndexSeek for prepared 1-hop:\n{}",
+                prep_plan.explain()
+            );
+            let prep_res = match engine.execute_prepared(&mut store, &prepared, params) {
+                Ok(r) => r,
+                Err(err) => panic!("execute_prepared failed: {err}"),
+            };
+            let uid = params.get("uid").and_then(PropertyValue::as_i64).unwrap_or(-1);
+            let adhoc_q = format!("MATCH (a:Person {{uid: {uid}}})-[:KNOWS]->(b:Person) RETURN b.uid");
+            let adhoc_res = match engine.execute(&mut store, &adhoc_q) {
+                Ok(r) => r,
+                Err(err) => panic!("ad-hoc 1-hop failed: {err}"),
+            };
+            assert_eq!(prep_res.rows, adhoc_res.rows);
+            assert!(!prep_res.rows.is_empty());
+        }
+
+        // 3. PageRank top-10 descending scores
+        let pr_res = match engine.execute(&mut store, ALGO_PAGERANK_QUERY) {
+            Ok(r) => r,
+            Err(err) => panic!("ALGO_PAGERANK_QUERY failed: {err}"),
+        };
+        assert_eq!(pr_res.rows.len(), 10);
+        let mut prev_score = f64::INFINITY;
+        for row in &pr_res.rows {
+            assert!(row[0].as_i64().is_some());
+            let score = row[1].as_f64().unwrap_or(-1.0);
+            assert!(score > 0.0 && score <= prev_score);
+            prev_score = score;
+        }
+
+        // 4. Connected components returns 1 component (ring backbone guarantees connectivity)
+        let cc_res = match engine.execute(&mut store, ALGO_CONNECTED_COMPONENTS_QUERY) {
+            Ok(r) => r,
+            Err(err) => panic!("ALGO_CONNECTED_COMPONENTS_QUERY failed: {err}"),
+        };
+        assert_eq!(cc_res.rows.len(), 1);
+        assert_eq!(cc_res.rows[0][0].as_i64(), Some(1));
     }
 }

@@ -167,6 +167,18 @@ pub enum TokenKind {
     Types,
     /// `REDUCE`
     Reduce,
+    /// `YIELD`
+    Yield,
+    /// `RANGE`
+    Range,
+    /// `CONSTRAINT`
+    Constraint,
+    /// `CONSTRAINTS`
+    Constraints,
+    /// `REQUIRE`
+    Require,
+    /// `UNIQUE`
+    Unique,
 
     // --- Identifiers, parameters & literals ---
     /// Unquoted or backtick-escaped identifier.
@@ -310,6 +322,12 @@ impl TokenKind {
                 | Self::Relationship
                 | Self::Types
                 | Self::Reduce
+                | Self::Yield
+                | Self::Range
+                | Self::Constraint
+                | Self::Constraints
+                | Self::Require
+                | Self::Unique
         )
     }
 }
@@ -379,6 +397,12 @@ impl fmt::Display for TokenKind {
             Self::Relationship => write!(f, "RELATIONSHIP"),
             Self::Types => write!(f, "TYPES"),
             Self::Reduce => write!(f, "REDUCE"),
+            Self::Yield => write!(f, "YIELD"),
+            Self::Range => write!(f, "RANGE"),
+            Self::Constraint => write!(f, "CONSTRAINT"),
+            Self::Constraints => write!(f, "CONSTRAINTS"),
+            Self::Require => write!(f, "REQUIRE"),
+            Self::Unique => write!(f, "UNIQUE"),
             Self::Ident(name) => write!(f, "identifier '{name}'"),
             Self::Param(name) => write!(f, "parameter '${name}'"),
             Self::Int(v) => write!(f, "integer '{v}'"),
@@ -1056,6 +1080,18 @@ fn match_keyword(text: &str) -> Option<TokenKind> {
         Some(TokenKind::Types)
     } else if text.eq_ignore_ascii_case("REDUCE") {
         Some(TokenKind::Reduce)
+    } else if text.eq_ignore_ascii_case("YIELD") {
+        Some(TokenKind::Yield)
+    } else if text.eq_ignore_ascii_case("RANGE") {
+        Some(TokenKind::Range)
+    } else if text.eq_ignore_ascii_case("CONSTRAINT") {
+        Some(TokenKind::Constraint)
+    } else if text.eq_ignore_ascii_case("CONSTRAINTS") {
+        Some(TokenKind::Constraints)
+    } else if text.eq_ignore_ascii_case("REQUIRE") {
+        Some(TokenKind::Require)
+    } else if text.eq_ignore_ascii_case("UNIQUE") {
+        Some(TokenKind::Unique)
     } else {
         None
     }
@@ -1090,7 +1126,8 @@ mod tests {
                      as DISTINCT order by asc ASCENDING DESC descending skip limit in CONTAINS \
                      starts ends with optional UNWIND merge ON remove UNION all EXPLAIN case WHEN \
                      then ELSE end EXISTS any NONE single INDEX drop FOR if shortestPath \
-                     allShortestPaths PROFILE foreach CALL show INDEXES labels RELATIONSHIP types REDUCE";
+                     allShortestPaths PROFILE foreach CALL show INDEXES labels RELATIONSHIP types REDUCE \
+                     yield RANGE constraint CoNsTrAiNtS require UNIQUE";
         let tokens = lex_ok(input);
         let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
         let expected = vec![
@@ -1156,14 +1193,26 @@ mod tests {
             TokenKind::Relationship,
             TokenKind::Types,
             TokenKind::Reduce,
+            TokenKind::Yield,
+            TokenKind::Range,
+            TokenKind::Constraint,
+            TokenKind::Constraints,
+            TokenKind::Require,
+            TokenKind::Unique,
             TokenKind::Eof,
         ];
-        assert_eq!(expected.len() - 1, 62);
+        assert_eq!(expected.len() - 1, 68);
         assert_eq!(kinds, expected);
         for kind in &kinds[..kinds.len() - 1] {
             assert!(kind.is_keyword(), "expected {kind} to report is_keyword()");
             assert!(!kind.to_string().is_empty());
         }
+        assert_eq!(TokenKind::Yield.to_string(), "YIELD");
+        assert_eq!(TokenKind::Range.to_string(), "RANGE");
+        assert_eq!(TokenKind::Constraint.to_string(), "CONSTRAINT");
+        assert_eq!(TokenKind::Constraints.to_string(), "CONSTRAINTS");
+        assert_eq!(TokenKind::Require.to_string(), "REQUIRE");
+        assert_eq!(TokenKind::Unique.to_string(), "UNIQUE");
         assert!(!TokenKind::Eof.is_keyword());
         assert!(!TokenKind::Caret.is_keyword());
         assert!(!TokenKind::Param("x".to_owned()).is_keyword());

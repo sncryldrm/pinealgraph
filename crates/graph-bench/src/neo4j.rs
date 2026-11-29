@@ -2,7 +2,9 @@
 //! `UNWIND` batch inserts, traversal/filter queries, and graceful fallback when
 //! Docker or Neo4j is unreachable.
 
-use crate::scenarios::{ALL_SHORTEST_PATHS_QUERY, REDUCE_MAP_PROJECTION_QUERY};
+use crate::scenarios::{
+    ALL_SHORTEST_PATHS_QUERY, RANGE_INDEX_SEEK_QUERY, REDUCE_MAP_PROJECTION_QUERY,
+};
 use crate::stats::{LatencyCollector, MetricSummary};
 use crate::workload::{SyntheticGraph, WorkloadConfig};
 use serde::{Deserialize, Serialize};
@@ -194,7 +196,7 @@ impl Neo4jClient {
         Ok(())
     }
 
-    /// Creates supporting lookup indexes matching `rust-graph-db`'s benchmark setup.
+    /// Creates supporting lookup and range indexes matching `rust-graph-db`'s benchmark setup.
     pub fn ensure_indexes(&self) -> Result<(), String> {
         self.execute(
             "CREATE INDEX person_uid_idx IF NOT EXISTS FOR (p:Person) ON (p.uid)",
@@ -202,6 +204,10 @@ impl Neo4jClient {
         )?;
         self.execute(
             "CREATE INDEX person_city_idx IF NOT EXISTS FOR (p:Person) ON (p.city)",
+            json!({}),
+        )?;
+        self.execute(
+            "CREATE INDEX person_age_idx IF NOT EXISTS FOR (p:Person) ON (p.age)",
             json!({}),
         )?;
         // Await index population (best-effort; ignore if unsupported).
@@ -402,6 +408,18 @@ impl Neo4jClient {
             filtered.record_duration(start.elapsed(), 1);
         }
         out.insert("query_filtered_where".to_owned(), filtered.finish());
+
+        // Range Index Seek (`person_age_idx` range index on `:Person(age)`)
+        for _ in 0..query_warm {
+            self.execute(RANGE_INDEX_SEEK_QUERY, json!({}))?;
+        }
+        let mut range_seek = LatencyCollector::with_capacity(config.query_samples);
+        for _ in 0..config.query_samples {
+            let start = Instant::now();
+            self.execute(RANGE_INDEX_SEEK_QUERY, json!({}))?;
+            range_seek.record_duration(start.elapsed(), 1);
+        }
+        out.insert("query_range_index_seek".to_owned(), range_seek.finish());
 
         // 4b. Advanced Cypher scenarios (5 Phase 4 scenarios, each warmed before timing)
         // 4b-1. OPTIONAL MATCH + COALESCE

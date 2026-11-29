@@ -1028,3 +1028,625 @@ fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
 
     server.shutdown();
 }
+
+#[test]
+fn range_index_lifecycle_via_api_and_cypher_ddl() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+
+    let range_query = "MATCH (p:Person) WHERE p.score >= 95.0 RETURN p.name, p.score LIMIT 10";
+
+    // 1. Before range index: EXPLAIN uses LabelScan
+    let explain_before = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/explain")).send_json(json!({ "cypher": range_query })),
+            "EXPLAIN before range index",
+        ),
+        "parse explain before range index",
+    );
+    let plan_before = explain_before["plan"].as_str().unwrap_or("");
+    assert!(plan_before.contains("LabelScan"), "got:\n{plan_before}");
+    assert!(
+        !plan_before.contains("PropertyRangeSeek"),
+        "unexpected PropertyRangeSeek before index:\n{plan_before}"
+    );
+
+    // 2. POST /api/indexes with kind="range"
+    let create_resp = ok(
+        ureq::post(&format!("{base}/api/indexes")).send_json(json!({
+            "label": "Person",
+            "property": "score",
+            "kind": "range"
+        })),
+        "POST /api/indexes kind=range",
+    );
+    assert_eq!(create_resp.status(), 200);
+    let created = read_json_response(create_resp, "parse create range index");
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["kind"], "range");
+    assert_eq!(created["indexes"], json!([]));
+    assert_eq!(
+        created["range_indexes"],
+        json!([{ "label": "Person", "property": "score" }])
+    );
+
+    // 3. GET /api/overview reports range_indexes
+    let overview = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "GET /api/overview after range index",
+        ),
+        "parse overview after range index",
+    );
+    assert_eq!(
+        overview["range_indexes"],
+        json!([{ "label": "Person", "property": "score" }])
+    );
+    assert_eq!(overview["indexes"], json!([]));
+
+    // 4. POST /api/explain now selects PropertyRangeSeek
+    let explain_after = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/explain")).send_json(json!({ "cypher": range_query })),
+            "EXPLAIN after range index",
+        ),
+        "parse explain after range index",
+    );
+    let plan_after = explain_after["plan"].as_str().unwrap_or("");
+    assert!(
+        plan_after.contains("PropertyRangeSeek"),
+        "expected PropertyRangeSeek after range index, got:\n{plan_after}"
+    );
+
+    // 5. Invalid kind rejected with 400 Bad Request
+    let bad_kind = ureq::post(&format!("{base}/api/indexes")).send_json(json!({
+        "label": "Person",
+        "property": "score",
+        "kind": "fulltext"
+    }));
+    match bad_kind {
+        Err(ureq::Error::Status(400, resp)) => {
+            let err_json = read_json_response(resp, "parse 400 invalid index kind");
+            assert_eq!(err_json["ok"], false);
+        }
+        other => panic!("expected 400 for invalid index kind, got: {other:?}"),
+    }
+
+    // 6. DELETE /api/indexes with kind="range" drops range index and reverts EXPLAIN
+    let del_resp = ok(
+        ureq::delete(&format!("{base}/api/indexes")).send_json(json!({
+            "label": "Person",
+            "property": "score",
+            "kind": "range"
+        })),
+        "DELETE /api/indexes kind=range",
+    );
+    assert_eq!(del_resp.status(), 200);
+    let deleted = read_json_response(del_resp, "parse delete range index");
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["kind"], "range");
+    assert_eq!(deleted["removed"], true);
+    assert_eq!(deleted["range_indexes"], json!([]));
+
+    let explain_reverted = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/explain")).send_json(json!({ "cypher": range_query })),
+            "EXPLAIN after drop range index",
+        ),
+        "parse explain reverted",
+    );
+    assert!(
+        explain_reverted["plan"]
+            .as_str()
+            .unwrap_or("")
+            .contains("LabelScan")
+    );
+
+    // 7. Cypher DDL CREATE/DROP RANGE INDEX via POST /api/query sets schema_changed=true
+    let ddl_create = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CREATE RANGE INDEX IF NOT EXISTS FOR (p:Person) ON (p.born)"
+            })),
+            "Cypher CREATE RANGE INDEX",
+        ),
+        "parse CREATE RANGE INDEX",
+    );
+    assert_eq!(ddl_create["ok"], true);
+    assert_eq!(ddl_create["schema_changed"], true);
+
+    let ov_ddl = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "overview after DDL range index",
+        ),
+        "parse overview after DDL",
+    );
+    assert_eq!(
+        ov_ddl["range_indexes"],
+        json!([{ "label": "Person", "property": "born" }])
+    );
+
+    let ddl_drop = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "DROP RANGE INDEX IF EXISTS FOR (p:Person) ON (p.born)"
+            })),
+            "Cypher DROP RANGE INDEX",
+        ),
+        "parse DROP RANGE INDEX",
+    );
+    assert_eq!(ddl_drop["ok"], true);
+    assert_eq!(ddl_drop["schema_changed"], true);
+
+    server.shutdown();
+}
+
+#[test]
+fn unique_constraint_lifecycle_and_conflict_handling() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+
+    // 1. POST /api/constraints on duplicate-containing property (Person, role) -> 409 Conflict
+    let bad_constraint = ureq::post(&format!("{base}/api/constraints")).send_json(json!({
+        "label": "Person",
+        "property": "role"
+    }));
+    match bad_constraint {
+        Err(ureq::Error::Status(409, resp)) => {
+            let err_json = read_json_response(resp, "parse 409 constraint creation");
+            assert_eq!(err_json["ok"], false);
+            assert!(
+                err_json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("uniqueness constraint"),
+                "expected uniqueness constraint message, got: {err_json}"
+            );
+        }
+        other => panic!("expected 409 Conflict for duplicate existing property, got: {other:?}"),
+    }
+
+    // 2. POST /api/constraints on unique property (Person, name) -> 200 OK
+    let create_resp = ok(
+        ureq::post(&format!("{base}/api/constraints")).send_json(json!({
+            "label": "Person",
+            "property": "name"
+        })),
+        "POST /api/constraints (Person, name)",
+    );
+    assert_eq!(create_resp.status(), 200);
+    let created = read_json_response(create_resp, "parse create constraint");
+    assert_eq!(created["ok"], true);
+    assert_eq!(
+        created["constraints"],
+        json!([{ "label": "Person", "property": "name" }])
+    );
+
+    // 3. GET /api/overview reports constraints cleanly
+    let overview = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "GET /api/overview after constraint",
+        ),
+        "parse overview after constraint",
+    );
+    assert_eq!(
+        overview["constraints"],
+        json!([{ "label": "Person", "property": "name" }])
+    );
+
+    // 4. Duplicate node creation via POST /api/query returns 409 Conflict cleanly
+    let dup_node = ureq::post(&format!("{base}/api/query")).send_json(json!({
+        "cypher": "CREATE (p:Person {name: 'Ada Lovelace'}) RETURN p"
+    }));
+    match dup_node {
+        Err(ureq::Error::Status(409, resp)) => {
+            let err_json = read_json_response(resp, "parse 409 duplicate node");
+            assert_eq!(err_json["ok"], false);
+            let msg = err_json["error"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("Ada Lovelace"),
+                "expected duplicate value in error message, got: {msg}"
+            );
+        }
+        other => panic!("expected 409 Conflict for duplicate constrained node, got: {other:?}"),
+    }
+
+    // 5. DELETE /api/constraints drops constraint cleanly
+    let del_resp = ok(
+        ureq::delete(&format!("{base}/api/constraints")).send_json(json!({
+            "label": "Person",
+            "property": "name"
+        })),
+        "DELETE /api/constraints",
+    );
+    assert_eq!(del_resp.status(), 200);
+    let deleted = read_json_response(del_resp, "parse delete constraint");
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["removed"], true);
+    assert_eq!(deleted["constraints"], json!([]));
+
+    // 6. After dropping constraint, duplicate creation succeeds
+    let allowed = ok(
+        ureq::post(&format!("{base}/api/query")).send_json(json!({
+            "cypher": "CREATE (p:Person {name: 'Ada Lovelace'}) RETURN p"
+        })),
+        "create duplicate after constraint drop",
+    );
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(read_json_response(allowed, "parse allowed create")["ok"], true);
+
+    // 7. Cypher CREATE/DROP CONSTRAINT via POST /api/query sets schema_changed=true
+    let cypher_create = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CREATE CONSTRAINT IF NOT EXISTS FOR (c:City) REQUIRE c.name IS UNIQUE"
+            })),
+            "Cypher CREATE CONSTRAINT",
+        ),
+        "parse Cypher CREATE CONSTRAINT",
+    );
+    assert_eq!(cypher_create["ok"], true);
+    assert_eq!(cypher_create["schema_changed"], true);
+
+    let ov_after_ddl = read_json_response(
+        ok(
+            ureq::get(&format!("{base}/api/overview")).call(),
+            "overview after Cypher CREATE CONSTRAINT",
+        ),
+        "parse overview after Cypher constraint",
+    );
+    assert_eq!(
+        ov_after_ddl["constraints"],
+        json!([{ "label": "City", "property": "name" }])
+    );
+
+    let cypher_drop = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "DROP CONSTRAINT IF EXISTS FOR (c:City) REQUIRE c.name IS UNIQUE"
+            })),
+            "Cypher DROP CONSTRAINT",
+        ),
+        "parse Cypher DROP CONSTRAINT",
+    );
+    assert_eq!(cypher_drop["ok"], true);
+    assert_eq!(cypher_drop["schema_changed"], true);
+
+    server.shutdown();
+}
+
+#[test]
+fn executes_all_phase6_analytics_procedures_and_subquery_presets() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
+    assert_eq!(seed_resp.status(), 200);
+
+    // 1. PageRank (Sizing)
+    let pr = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CALL algo.pageRank(null, null, 20, 0.85) YIELD node, score RETURN node, score ORDER BY score DESC"
+            })),
+            "CALL algo.pageRank",
+        ),
+        "parse pageRank",
+    );
+    assert_eq!(pr["ok"], true);
+    assert_eq!(pr["columns"], json!(["node", "score"]));
+    let pr_rows = ok(pr["rows"].as_array().ok_or("missing rows"), "pr rows");
+    assert_eq!(pr_rows.len(), 32);
+    assert_eq!(pr_rows[0][0]["kind"], "node");
+    let score_sum: f64 = pr_rows
+        .iter()
+        .filter_map(|r| r[1]["value"].as_f64())
+        .sum();
+    assert!(
+        (score_sum - 1.0).abs() < 1e-4,
+        "expected PageRank scores to sum to ~1.0, got {score_sum}"
+    );
+    assert_eq!(pr["graph"]["nodes"].as_array().map(Vec::len), Some(32));
+    assert!(
+        pr["graph"]["edges"].as_array().map(Vec::len).unwrap_or(0) > 0,
+        "expected induced edges alongside PageRank nodes"
+    );
+
+    // 2. Communities (WCC)
+    let wcc = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CALL algo.connectedComponents() YIELD node, componentId RETURN node, componentId ORDER BY componentId"
+            })),
+            "CALL algo.connectedComponents",
+        ),
+        "parse connectedComponents",
+    );
+    assert_eq!(wcc["ok"], true);
+    assert_eq!(wcc["columns"], json!(["node", "componentId"]));
+    assert_eq!(wcc["rows"].as_array().map(Vec::len), Some(32));
+    assert_eq!(wcc["rows"][0][0]["kind"], "node");
+    assert!(wcc["rows"][0][1]["value"].is_i64());
+
+    // 3. Weighted Dijkstra
+    let dijkstra = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH (a:Person {name: 'Ada Lovelace'}), (b:Person {name: 'Christopher Nolan'}) CALL algo.dijkstra(a, b, 'weight', 'KNOWS', 'BOTH') YIELD path, totalCost RETURN path, totalCost"
+            })),
+            "CALL algo.dijkstra",
+        ),
+        "parse dijkstra",
+    );
+    assert_eq!(dijkstra["ok"], true);
+    assert_eq!(dijkstra["columns"], json!(["path", "totalCost"]));
+    assert_eq!(dijkstra["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(dijkstra["rows"][0][0]["kind"], "path");
+    assert!(
+        dijkstra["rows"][0][1]["value"].as_f64().unwrap_or(0.0) >= 1.0,
+        "expected positive Dijkstra totalCost"
+    );
+    assert!(
+        dijkstra["graph"]["nodes"].as_array().map(Vec::len).unwrap_or(0) >= 3,
+        "expected Dijkstra path nodes in graph payload"
+    );
+
+    // 4. Triangle Count
+    let tri = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CALL algo.triangleCount() YIELD node, triangles WHERE triangles > 0 RETURN node, triangles ORDER BY triangles DESC"
+            })),
+            "CALL algo.triangleCount",
+        ),
+        "parse triangleCount",
+    );
+    assert_eq!(tri["ok"], true);
+    assert_eq!(tri["columns"], json!(["node", "triangles"]));
+    let tri_rows = ok(tri["rows"].as_array().ok_or("missing tri rows"), "tri rows");
+    assert!(!tri_rows.is_empty(), "expected demo graph to have triangles");
+    assert!(
+        tri_rows
+            .iter()
+            .all(|r| r[1]["value"].as_i64().unwrap_or(0) > 0),
+        "expected all filtered triangle counts > 0"
+    );
+
+    // 5. Range Seek EXPLAIN preset
+    let range_preset = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CREATE RANGE INDEX IF NOT EXISTS FOR (p:Person) ON (p.score); EXPLAIN MATCH (p:Person) WHERE p.score >= 95.0 RETURN p.name, p.score LIMIT 10"
+            })),
+            "Range Seek EXPLAIN preset",
+        ),
+        "parse Range Seek EXPLAIN preset",
+    );
+    assert_eq!(range_preset["ok"], true);
+    assert_eq!(range_preset["schema_changed"], true);
+    assert!(
+        range_preset["plan"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PropertyRangeSeek"),
+        "expected PropertyRangeSeek in plan, got:\n{}",
+        range_preset["plan"]
+    );
+
+    // 6. Subquery COUNT { } preset
+    let count_sub = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH (p:Person) WHERE COUNT { (p)-[:KNOWS]-(:Person) } >= 2 RETURN p.name, COUNT { (p)-[:KNOWS]-(:Person) } AS friends ORDER BY friends DESC"
+            })),
+            "Subquery COUNT { } preset",
+        ),
+        "parse COUNT { } preset",
+    );
+    assert_eq!(count_sub["ok"], true);
+    let count_rows = ok(
+        count_sub["rows"].as_array().ok_or("missing count rows"),
+        "count_sub rows",
+    );
+    assert!(
+        count_rows.len() >= 5,
+        "expected >= 5 people with >= 2 KNOWS neighbors, got {}",
+        count_rows.len()
+    );
+    assert!(
+        count_rows
+            .iter()
+            .all(|r| r[1]["value"].as_i64().unwrap_or(0) >= 2),
+        "expected all projected friend counts >= 2"
+    );
+
+    // 7. DB Stats (CALL) preset (both standalone YIELD * and backtick-escaped RETURN)
+    let stats = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CALL db.stats() YIELD *"
+            })),
+            "CALL db.stats()",
+        ),
+        "parse db.stats",
+    );
+    assert_eq!(stats["ok"], true);
+    assert_eq!(
+        stats["columns"],
+        json!([
+            "nodes",
+            "edges",
+            "labels",
+            "relationshipTypes",
+            "indexes",
+            "rangeIndexes",
+            "constraints"
+        ])
+    );
+    assert_eq!(stats["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(stats["rows"][0][0]["value"], json!(32));
+    assert_eq!(stats["rows"][0][1]["value"], json!(54));
+    assert_eq!(stats["rows"][0][2]["value"], json!(5));
+    assert_eq!(stats["rows"][0][3]["value"], json!(6));
+    assert_eq!(stats["rows"][0][5]["value"], json!(1));
+
+    let stats_projected = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CALL db.stats() YIELD * RETURN nodes, edges, `labels`, relationshipTypes, `indexes`, rangeIndexes, `constraints`"
+            })),
+            "CALL db.stats() with backtick RETURN",
+        ),
+        "parse db.stats projected",
+    );
+    assert_eq!(stats_projected["ok"], true);
+    assert_eq!(stats_projected["rows"].as_array().map(Vec::len), Some(1));
+
+    // 8. Additional Phase 6 procedures, introspection & functions from ? Ref modal
+    let extra_queries = [
+        "CALL algo.degree('Person', 'BOTH') YIELD node, inDegree, outDegree, totalDegree RETURN node.name, inDegree, outDegree, totalDegree ORDER BY totalDegree DESC LIMIT 5",
+        "CALL db.labels() YIELD label, count RETURN label, count ORDER BY count DESC",
+        "CALL db.relationshipTypes() YIELD relationshipType, count RETURN relationshipType, count ORDER BY count DESC",
+        "CALL db.indexes() YIELD label, property, type RETURN label, property, type",
+        "CALL db.constraints() YIELD label, property, type RETURN label, property, type",
+        "SHOW CONSTRAINTS",
+        "MATCH (p:Person) WHERE EXISTS { (p)-[:BUILT]->(:Technology) } RETURN p.name",
+        "RETURN toStringOrNull(42) AS ok, toStringOrNull([1, 2]) AS bad, randomUUID() AS uuid, date() AS today, date('2026-11-29') AS parsed",
+    ];
+    for cypher in extra_queries {
+        let resp = ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({ "cypher": cypher })),
+            cypher,
+        );
+        assert_eq!(resp.status(), 200, "extra Phase 6 query failed: {cypher}");
+        let body = read_json_response(resp, cypher);
+        assert_eq!(body["ok"], true, "extra Phase 6 query ok=false: {cypher}");
+    }
+
+    server.shutdown();
+}
+
+#[test]
+fn verifies_v3_ui_assets_143_cypher_reference_counts_and_zero_cdn() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let html = ok(
+        ok(ureq::get(&format!("{base}/")).call(), "GET /").into_string(),
+        "read v3 index.html",
+    );
+    let css = ok(
+        ok(ureq::get(&format!("{base}/styles.css")).call(), "GET /styles.css").into_string(),
+        "read v3 styles.css",
+    );
+    let js = ok(
+        ok(ureq::get(&format!("{base}/app.js")).call(), "GET /app.js").into_string(),
+        "read v3 app.js",
+    );
+
+    // 1. Strict offline guarantee: 0 external CDN URLs across HTML, CSS, and JS
+    for (asset_name, content) in [("index.html", &html), ("styles.css", &css), ("app.js", &js)] {
+        assert!(
+            !content.contains("http://") && !content.contains("https://"),
+            "external URL found in {asset_name}"
+        );
+    }
+
+    // 2. Verify Phase 6 HTML elements & taller params textarea
+    for token in [
+        "Schema: Indexes &amp; Constraints",
+        "id=\"idx-kind\"",
+        "id=\"analytics-overlay-banner\"",
+        "id=\"btn-clear-overlay\"",
+        "rows=\"4\"",
+        "data-ref-cat=\"procedure\"",
+        "All (143)",
+        "Keywords (68)",
+        "Aggregations (11)",
+        "Functions (54)",
+        "Procedures (10)",
+    ] {
+        assert!(html.contains(token), "missing v3 HTML token `{token}`");
+    }
+
+    // 3. Verify Phase 6 CSS upgrades (taller params, schema badges, overlay banner)
+    for token in [
+        "min-height: 86px",
+        ".index-badge.kind-range",
+        ".index-badge.kind-unique",
+        ".analytics-overlay-banner",
+        ".ref-badge.procedure",
+        ".op-range",
+    ] {
+        assert!(css.contains(token), "missing v3 CSS rule `{token}`");
+    }
+
+    // 4. Verify Phase 6 JS symbols, 4 new benchmark IDs, and Graph Algorithms category
+    for token in [
+        "extractAnalyticsOverlay",
+        "setAnalyticsOverlay",
+        "/api/constraints",
+        "PropertyRangeSeek",
+        "Graph Algorithms",
+        "query_range_index_seek",
+        "query_prepared_1hop",
+        "algo_pagerank_10k",
+        "algo_connected_components_10k",
+        "PageRank (Sizing)",
+        "Communities (WCC)",
+        "Weighted Dijkstra",
+        "Triangle Count",
+        "Range Seek EXPLAIN",
+        "Subquery COUNT { }",
+        "DB Stats (CALL)",
+    ] {
+        assert!(js.contains(token), "missing v3 JS symbol `{token}`");
+    }
+
+    // 5. Verify exact CYPHER_REFERENCE entry counts: 68 keywords + 11 agg + 54 funcs + 10 procs = 143
+    let ref_start = ok(
+        js.find("const CYPHER_REFERENCE = [")
+            .ok_or("CYPHER_REFERENCE start not found"),
+        "locate CYPHER_REFERENCE start",
+    );
+    let ref_tail = &js[ref_start..];
+    let ref_end = ok(
+        ref_tail
+            .find("\n  ];")
+            .ok_or("CYPHER_REFERENCE end not found"),
+        "locate CYPHER_REFERENCE end",
+    );
+    let ref_block = &ref_tail[..ref_end];
+
+    let kw_count = ref_block.matches("kind: \"keyword\"").count();
+    let agg_count = ref_block.matches("kind: \"aggregation\"").count();
+    let fn_count = ref_block.matches("kind: \"function\"").count();
+    let proc_count = ref_block.matches("kind: \"procedure\"").count();
+    let total = kw_count + agg_count + fn_count + proc_count;
+
+    assert_eq!(kw_count, 68, "expected 68 keywords in CYPHER_REFERENCE");
+    assert_eq!(agg_count, 11, "expected 11 aggregations in CYPHER_REFERENCE");
+    assert_eq!(fn_count, 54, "expected 54 functions in CYPHER_REFERENCE");
+    assert_eq!(proc_count, 10, "expected 10 procedures in CYPHER_REFERENCE");
+    assert_eq!(total, 143, "expected 143 total entries in CYPHER_REFERENCE");
+
+    server.shutdown();
+}

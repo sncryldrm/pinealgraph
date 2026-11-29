@@ -77,7 +77,7 @@
           </svg>
           <span id="btn-clear-label">Clear</span>
         </button>
-        <button class="btn btn-secondary btn-sm" id="btn-ref" type="button" title="Searchable Cypher Reference (62 keywords, 11 aggregations, 51 functions)">
+        <button class="btn btn-secondary btn-sm" id="btn-ref" type="button" title="Searchable Cypher Reference (68 keywords, 11 aggregations, 54 functions, 10 procedures)">
           <span>? Ref</span>
         </button>
         <button class="btn btn-icon" id="btn-theme" title="Toggle Dark / Light theme" aria-label="Toggle theme">
@@ -118,16 +118,21 @@
 
         <section class="sidebar-section">
           <div class="section-header">
-            <h2>Secondary Indexes</h2>
+            <h2>Schema: Indexes &amp; Constraints</h2>
             <span class="section-count" id="indexes-count">0</span>
           </div>
           <div class="index-list" id="sidebar-indexes">
-            <span class="muted-hint">No secondary indexes</span>
+            <span class="muted-hint">No indexes or constraints</span>
           </div>
-          <form class="index-form" id="form-create-index">
+          <form class="schema-form" id="form-create-index">
+            <select id="idx-kind" class="schema-kind-select" aria-label="Schema kind" title="Select EXACT index, RANGE index, or UNIQUE constraint">
+              <option value="exact">EXACT</option>
+              <option value="range">RANGE</option>
+              <option value="unique">UNIQUE</option>
+            </select>
             <input type="text" id="idx-label" placeholder="Label" autocomplete="off" required />
             <input type="text" id="idx-prop" placeholder="property" autocomplete="off" required />
-            <button type="submit" class="btn btn-secondary btn-xs" title="Create property equality index">+ Add</button>
+            <button type="submit" class="btn btn-secondary btn-xs" title="Add index or unique constraint">+ Add</button>
           </form>
         </section>
 
@@ -179,7 +184,7 @@
             <textarea
               id="params-input"
               class="params-textarea"
-              rows="2"
+              rows="4"
               spellcheck="false"
               placeholder='{"name": "Ada Lovelace"}'
             >{}</textarea>
@@ -272,8 +277,15 @@
               <div class="graph-stage" id="graph-stage">
                 <canvas id="graph-canvas"></canvas>
 
-                <!-- Label Legend -->
-                <div class="graph-legend" id="graph-legend"></div>
+                <!-- Analytics Overlay Banner & Label Legend -->
+                <div class="graph-hud-top">
+                  <div class="analytics-overlay-banner" id="analytics-overlay-banner" hidden>
+                    <span class="overlay-dot"></span>
+                    <span class="overlay-text" id="analytics-overlay-text"></span>
+                    <button class="overlay-clear-btn" id="btn-clear-overlay" type="button" title="Clear analytics overlay">&times;</button>
+                  </div>
+                  <div class="graph-legend" id="graph-legend"></div>
+                </div>
 
                 <!-- Canvas Controls -->
                 <div class="graph-controls">
@@ -424,20 +436,21 @@
       <div class="modal-header">
         <div class="modal-heading">
           <h3 id="modal-ref-title">Cypher Language Reference</h3>
-          <span class="version-pill">62 Keywords · 11 Aggregations · 51 Functions</span>
+          <span class="version-pill">68 Keywords · 11 Aggregations · 54 Functions · 10 Procedures</span>
         </div>
         <button class="btn-close" id="btn-modal-ref-close" type="button" aria-label="Close reference">&times;</button>
       </div>
       <div class="ref-controls">
         <input type="search" id="ref-search" class="field-input ref-search-input" placeholder="Filter by name, category, syntax, or description…" autocomplete="off" />
         <div class="seg-group" id="ref-filter-bar">
-          <button class="seg-btn active" data-ref-cat="all" type="button">All (124)</button>
-          <button class="seg-btn" data-ref-cat="keyword" type="button">Keywords (62)</button>
+          <button class="seg-btn active" data-ref-cat="all" type="button">All (143)</button>
+          <button class="seg-btn" data-ref-cat="keyword" type="button">Keywords (68)</button>
           <button class="seg-btn" data-ref-cat="aggregation" type="button">Aggregations (11)</button>
-          <button class="seg-btn" data-ref-cat="function" type="button">Functions (51)</button>
+          <button class="seg-btn" data-ref-cat="function" type="button">Functions (54)</button>
+          <button class="seg-btn" data-ref-cat="procedure" type="button">Procedures (10)</button>
         </div>
       </div>
-      <div class="ref-summary" id="ref-summary">Showing 124 entries</div>
+      <div class="ref-summary" id="ref-summary">Showing 143 entries</div>
       <div class="ref-list" id="ref-list"></div>
     </div>
   </div>

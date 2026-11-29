@@ -13,6 +13,10 @@
     "#8b5cf6", "#14b8a6", "#f97316", "#e11d48", "#3b82f6",
     "#84cc16", "#06b6d4", "#d946ef", "#eab308", "#22c55e",
   ];
+  const COMMUNITY_PALETTE = [
+    "#06b6d4", "#8b5cf6", "#10b981", "#f59e0b", "#f43f5e", "#3b82f6",
+    "#ec4899", "#84cc16", "#f97316", "#14b8a6", "#a855f7", "#eab308",
+  ];
 
   function colorForLabel(label) {
     if (!label) return "#64748b";
@@ -22,6 +26,25 @@
       hash = ((hash << 5) - hash + label.charCodeAt(i)) | 0;
     }
     return FALLBACK_PALETTE[Math.abs(hash) % FALLBACK_PALETTE.length];
+  }
+
+  function colorForCluster(clusterId) {
+    const idx = Math.abs(Number(clusterId) || 0) % COMMUNITY_PALETTE.length;
+    return COMMUNITY_PALETTE[idx];
+  }
+
+  function heatColor(t) {
+    const clamped = Math.max(0, Math.min(1, Number(t) || 0));
+    if (clamped < 0.35) return "#f59e0b";
+    if (clamped < 0.7) return "#f97316";
+    return "#f43f5e";
+  }
+
+  function formatCompactNumber(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return String(val);
+    if (Number.isInteger(val)) return String(val);
+    if (Math.abs(val) < 0.1) return val.toFixed(3);
+    return val.toFixed(2);
   }
 
   function escapeHtml(value) {
@@ -131,9 +154,69 @@
     return cell.display || "";
   }
 
-  // --- Quick Cypher Presets (8 Core/Phase 3 + 7 Phase 5 Showcase Presets) ---
+  // --- Quick Cypher Presets (7 Graph Analytics & Phase 6 + 15 Core/Advanced Presets = 22 total) ---
   const CYPHER_PRESETS = [
+    // --- Graph Analytics & Phase 6 ---
     {
+      section: "analytics",
+      title: "PageRank (Sizing)",
+      tag: "PAGERANK",
+      desc: "Scale node radii by iterative PageRank centrality score",
+      mode: "query",
+      cypher: "CALL algo.pageRank(null, null, 20, 0.85) YIELD node, score\nRETURN node, score\nORDER BY score DESC",
+    },
+    {
+      section: "analytics",
+      title: "Communities (WCC)",
+      tag: "WCC",
+      desc: "Color nodes by weakly connected component clusters",
+      mode: "query",
+      cypher: "CALL algo.connectedComponents() YIELD node, componentId\nRETURN node, componentId\nORDER BY componentId",
+    },
+    {
+      section: "analytics",
+      title: "Weighted Dijkstra",
+      tag: "DIJKSTRA",
+      desc: "Highlight weighted shortest KNOWS path with totalCost",
+      mode: "query",
+      cypher: "MATCH (a:Person {name: 'Ada Lovelace'}), (b:Person {name: 'Christopher Nolan'})\nCALL algo.dijkstra(a, b, 'weight', 'KNOWS', 'BOTH') YIELD path, totalCost\nRETURN path, totalCost",
+    },
+    {
+      section: "analytics",
+      title: "Triangle Count",
+      tag: "TRIANGLES",
+      desc: "Detect dense cliques & heat-badge triangles per node",
+      mode: "query",
+      cypher: "CALL algo.triangleCount() YIELD node, triangles\nWHERE triangles > 0\nRETURN node, triangles\nORDER BY triangles DESC",
+    },
+    {
+      section: "analytics",
+      title: "Range Seek EXPLAIN",
+      tag: "RANGE",
+      desc: "Create (Person, score) range index & inspect PropertyRangeSeek",
+      mode: "query",
+      cypher: "CREATE RANGE INDEX IF NOT EXISTS FOR (p:Person) ON (p.score);\nEXPLAIN MATCH (p:Person) WHERE p.score >= 95.0 RETURN p.name, p.score LIMIT 10",
+    },
+    {
+      section: "analytics",
+      title: "Subquery COUNT { }",
+      tag: "SUBQUERY",
+      desc: "Filter & project friend degrees using Neo4j 5 COUNT { }",
+      mode: "query",
+      cypher: "MATCH (p:Person)\nWHERE COUNT { (p)-[:KNOWS]-(:Person) } >= 2\nRETURN p.name, COUNT { (p)-[:KNOWS]-(:Person) } AS friends\nORDER BY friends DESC",
+    },
+    {
+      section: "analytics",
+      title: "DB Stats (CALL)",
+      tag: "STATS",
+      desc: "Live graph, index, range index & constraint counts via db.stats()",
+      mode: "query",
+      cypher: "CALL db.stats() YIELD *",
+    },
+
+    // --- Core & Advanced Cypher (15) ---
+    {
+      section: "core",
       title: "Full Graph",
       tag: "MATCH",
       desc: "Explore all connected entities & relationships",
@@ -241,9 +324,9 @@
     },
   ];
 
-  // --- Searchable Cypher Reference (62 Keywords · 11 Aggregations · 51 Functions) ---
+  // --- Searchable Cypher Reference (68 Keywords · 11 Aggregations · 54 Functions · 10 Procedures = 143) ---
   const CYPHER_REFERENCE = [
-    // --- 62 Cypher Keywords ---
+    // --- 68 Cypher Keywords ---
     { kind: "keyword", name: "MATCH", group: "Read Clause", desc: "Match graph patterns of nodes and relationships.", snippet: "MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN p, f LIMIT 20", readOnly: true },
     { kind: "keyword", name: "OPTIONAL", group: "Read Clause", desc: "Left-outer pattern match preserving unmatched rows as null (OPTIONAL MATCH).", snippet: "MATCH (p:Person) OPTIONAL MATCH (p)-[:DIRECTED]->(m:Movie) RETURN p.name, m.title", readOnly: true },
     { kind: "keyword", name: "WHERE", group: "Filter Clause", desc: "Filter matched patterns, WITH pipelines, or list comprehensions.", snippet: "MATCH (p:Person) WHERE p.score >= 95.0 RETURN p.name, p.score", readOnly: true },
@@ -258,7 +341,7 @@
     { kind: "keyword", name: "DELETE", group: "Write Clause", desc: "Delete relationships or isolated nodes.", snippet: "MATCH (n:Note) DELETE n", readOnly: false },
     { kind: "keyword", name: "DETACH", group: "Write Clause", desc: "Delete a node along with all incident relationships (DETACH DELETE).", snippet: "MATCH (n:Note) DETACH DELETE n", readOnly: false },
     { kind: "keyword", name: "FOREACH", group: "Control / Write", desc: "Run updating clauses for each element of a list.", snippet: "MATCH (p:Person {name: 'Ada Lovelace'}) FOREACH (tag IN ['Systems'] | SET p.tag = tag) RETURN p", readOnly: false },
-    { kind: "keyword", name: "CALL", group: "Subquery", desc: "Execute a correlated or uncorrelated subquery block CALL { ... }.", snippet: "MATCH (p:Person) CALL { WITH p MATCH (p)-[:KNOWS]-(f:Person) RETURN count(f) AS deg } RETURN p.name, deg ORDER BY deg DESC LIMIT 8", readOnly: true },
+    { kind: "keyword", name: "CALL", group: "Subquery / Procedure", desc: "Execute a correlated subquery CALL { ... } or built-in procedure CALL algo.*/db.*.", snippet: "MATCH (p:Person) CALL { WITH p MATCH (p)-[:KNOWS]-(f:Person) RETURN count(f) AS deg } RETURN p.name, deg ORDER BY deg DESC LIMIT 8", readOnly: true },
     { kind: "keyword", name: "UNION", group: "Composition", desc: "Combine and deduplicate results from two queries with identical columns.", snippet: "MATCH (c:City) RETURN c.name AS item UNION MATCH (t:Technology) RETURN t.name AS item", readOnly: true },
     { kind: "keyword", name: "ALL", group: "Logic / Set", desc: "UNION ALL keeps duplicates; ALL(x IN list WHERE pred) tests universal truth.", snippet: "RETURN all(x IN [2, 4, 6] WHERE x % 2 = 0) AS all_even", readOnly: true },
     { kind: "keyword", name: "AS", group: "Projection", desc: "Assign an output column or variable alias.", snippet: "MATCH (m:Movie) RETURN m.title AS film, m.rating AS score", readOnly: true },
@@ -288,7 +371,7 @@
     { kind: "keyword", name: "THEN", group: "Conditional", desc: "Branch result expression inside CASE.", snippet: "RETURN CASE WHEN 10 > 5 THEN 'yes' ELSE 'no' END AS check", readOnly: true },
     { kind: "keyword", name: "ELSE", group: "Conditional", desc: "Default fallback branch inside CASE.", snippet: "RETURN CASE WHEN false THEN 'a' ELSE 'fallback' END AS out", readOnly: true },
     { kind: "keyword", name: "END", group: "Conditional", desc: "Closes a CASE expression.", snippet: "RETURN CASE WHEN true THEN 1 ELSE 0 END AS bit", readOnly: true },
-    { kind: "keyword", name: "EXISTS", group: "Predicate", desc: "Pattern existence probe EXISTS((a)-[:R]->(b)) or non-null check EXISTS(n.prop).", snippet: "MATCH (p:Person) WHERE EXISTS((p)-[:BUILT]->(:Technology)) RETURN p.name", readOnly: true },
+    { kind: "keyword", name: "EXISTS", group: "Predicate", desc: "Pattern probe EXISTS((a)-[:R]->(b)), property check EXISTS(n.prop), or subquery EXISTS { ... }.", snippet: "MATCH (p:Person) WHERE EXISTS { (p)-[:BUILT]->(:Technology) } RETURN p.name", readOnly: true },
     { kind: "keyword", name: "ANY", group: "List Quantifier", desc: "True if at least one list element satisfies the predicate.", snippet: "RETURN any(x IN [1, 3, 4] WHERE x % 2 = 0) AS has_even", readOnly: true },
     { kind: "keyword", name: "NONE", group: "List Quantifier", desc: "True if zero list elements satisfy the predicate.", snippet: "RETURN none(x IN [1, 3, 5] WHERE x % 2 = 0) AS no_evens", readOnly: true },
     { kind: "keyword", name: "SINGLE", group: "List Quantifier", desc: "True if exactly one list element satisfies the predicate.", snippet: "RETURN single(x IN [1, 2, 3] WHERE x = 2) AS exactly_one", readOnly: true },
@@ -301,11 +384,17 @@
     { kind: "keyword", name: "DROP", group: "Index DDL", desc: "Drop an existing secondary property index.", snippet: "DROP INDEX IF EXISTS FOR (p:Person) ON (p.name)", readOnly: false },
     { kind: "keyword", name: "FOR", group: "Index DDL", desc: "Specifies the node pattern target in CREATE/DROP INDEX.", snippet: "CREATE INDEX IF NOT EXISTS FOR (c:City) ON (c.name)", readOnly: false },
     { kind: "keyword", name: "IF", group: "Index DDL", desc: "Conditional DDL guard (IF NOT EXISTS / IF EXISTS).", snippet: "DROP INDEX IF EXISTS FOR (c:City) ON (c.name)", readOnly: false },
-    { kind: "keyword", name: "SHOW", group: "Introspection", desc: "Inspect live schema metadata: SHOW INDEXES | LABELS | RELATIONSHIP TYPES.", snippet: "SHOW LABELS", readOnly: true },
+    { kind: "keyword", name: "SHOW", group: "Introspection", desc: "Inspect live schema metadata: SHOW INDEXES | CONSTRAINTS | LABELS | RELATIONSHIP TYPES.", snippet: "SHOW LABELS", readOnly: true },
     { kind: "keyword", name: "INDEXES", group: "Introspection", desc: "List all active secondary property indexes (SHOW INDEXES).", snippet: "SHOW INDEXES", readOnly: true },
     { kind: "keyword", name: "LABELS", group: "Introspection", desc: "List all live node labels and counts (SHOW LABELS).", snippet: "SHOW LABELS", readOnly: true },
     { kind: "keyword", name: "RELATIONSHIP", group: "Introspection", desc: "Used in SHOW RELATIONSHIP TYPES.", snippet: "SHOW RELATIONSHIP TYPES", readOnly: true },
     { kind: "keyword", name: "TYPES", group: "Introspection", desc: "List all live relationship types and counts (SHOW RELATIONSHIP TYPES).", snippet: "SHOW RELATIONSHIP TYPES", readOnly: true },
+    { kind: "keyword", name: "YIELD", group: "Procedure", desc: "Project output columns from a CALL procedure (YIELD col [AS alias] or YIELD *).", snippet: "CALL algo.pageRank(null, null, 20, 0.85) YIELD node, score RETURN node.name, score ORDER BY score DESC LIMIT 5", readOnly: true },
+    { kind: "keyword", name: "RANGE", group: "Index DDL", desc: "Create or drop an ordered B-tree range index (CREATE/DROP RANGE INDEX).", snippet: "CREATE RANGE INDEX IF NOT EXISTS FOR (p:Person) ON (p.score)", readOnly: false },
+    { kind: "keyword", name: "CONSTRAINT", group: "Constraint DDL", desc: "Create or drop a uniqueness constraint (CREATE/DROP CONSTRAINT FOR (n:L) REQUIRE n.p IS UNIQUE).", snippet: "CREATE CONSTRAINT IF NOT EXISTS FOR (p:Person) REQUIRE p.name IS UNIQUE", readOnly: false },
+    { kind: "keyword", name: "CONSTRAINTS", group: "Introspection", desc: "List all active uniqueness constraints (SHOW CONSTRAINTS).", snippet: "SHOW CONSTRAINTS", readOnly: true },
+    { kind: "keyword", name: "REQUIRE", group: "Constraint DDL", desc: "Specifies the target property in CREATE/DROP CONSTRAINT.", snippet: "CREATE CONSTRAINT IF NOT EXISTS FOR (c:City) REQUIRE c.name IS UNIQUE", readOnly: false },
+    { kind: "keyword", name: "UNIQUE", group: "Constraint DDL", desc: "Enforces O(1) uniqueness for non-null property values (IS UNIQUE).", snippet: "DROP CONSTRAINT IF EXISTS FOR (c:City) REQUIRE c.name IS UNIQUE", readOnly: false },
 
     // --- 11 Aggregations ---
     { kind: "aggregation", name: "COUNT(*)", group: "Aggregate", desc: "Counts all rows in each group including nulls.", snippet: "MATCH (p:Person) RETURN count(*) AS total_people", readOnly: true },
@@ -320,7 +409,7 @@
     { kind: "aggregation", name: "percentileDisc([DISTINCT] expr, p)", group: "Statistics", desc: "Nearest-rank discrete percentile for p in [0.0, 1.0].", snippet: "MATCH (p:Person) RETURN percentileDisc(p.score, 0.5) AS median_disc, percentileDisc(p.score, 0.9) AS p90", readOnly: true },
     { kind: "aggregation", name: "percentileCont([DISTINCT] expr, p)", group: "Statistics", desc: "Linearly interpolated continuous percentile for p in [0.0, 1.0].", snippet: "MATCH (p:Person) RETURN percentileCont(p.score, 0.5) AS median_cont", readOnly: true },
 
-    // --- 51 Built-in Functions ---
+    // --- 54 Built-in Functions ---
     // Entity & Metadata (6)
     { kind: "function", name: "id(entity)", group: "Entity", desc: "Returns the dense u64 numeric ID of a node or relationship.", snippet: "MATCH (p:Person) RETURN id(p) AS id, p.name LIMIT 8", readOnly: true },
     { kind: "function", name: "elementId(entity)", group: "Entity", desc: "Returns canonical string element identifier ('node:N' or 'rel:N').", snippet: "MATCH (p:Person) RETURN elementId(p) AS eid, p.name LIMIT 5", readOnly: true },
@@ -343,12 +432,13 @@
     { kind: "function", name: "range(start, end [, step])", group: "List", desc: "Generates an inclusive integer list from start to end.", snippet: "RETURN range(0, 10, 2) AS evens", readOnly: true },
     { kind: "function", name: "reverse(listOrString)", group: "List", desc: "Reverses a list or Unicode string.", snippet: "RETURN reverse([1, 2, 3]) AS rev_list, reverse('Cypher') AS rev_str", readOnly: true },
     { kind: "function", name: "coalesce(a, b, ...)", group: "Utility", desc: "Returns the first non-null argument.", snippet: "MATCH (p:Person) OPTIONAL MATCH (p)-[:DIRECTED]->(m:Movie) RETURN p.name, coalesce(m.title, 'None') AS film LIMIT 10", readOnly: true },
-    // Type Conversion (7)
+    // Type Conversion (8)
     { kind: "function", name: "toInteger(val)", group: "Conversion", desc: "Converts number, bool, or numeric string to Integer (errors on unsupported types).", snippet: "RETURN toInteger('42') AS i, toInteger(9.8) AS trunc", readOnly: true },
     { kind: "function", name: "toIntegerOrNull(val)", group: "Conversion", desc: "Safely converts any value to Integer, returning null instead of error.", snippet: "RETURN toIntegerOrNull('123') AS ok, toIntegerOrNull('abc') AS bad", readOnly: true },
     { kind: "function", name: "toFloat(val)", group: "Conversion", desc: "Converts Integer or numeric string to Float.", snippet: "RETURN toFloat('3.14159') AS f, toFloat(7) AS from_int", readOnly: true },
     { kind: "function", name: "toFloatOrNull(val)", group: "Conversion", desc: "Safely converts any value to Float, returning null on failure.", snippet: "RETURN toFloatOrNull('98.5') AS ok, toFloatOrNull(true) AS bad", readOnly: true },
     { kind: "function", name: "toString(val)", group: "Conversion", desc: "Converts scalar int, float, bool, or string to String.", snippet: "MATCH (m:Movie) RETURN m.title + ' (' + toString(m.released) + ')' AS label", readOnly: true },
+    { kind: "function", name: "toStringOrNull(val)", group: "Conversion", desc: "Safely converts scalar int, float, bool, or string to String, returning null otherwise.", snippet: "RETURN toStringOrNull(42) AS ok, toStringOrNull([1, 2]) AS bad", readOnly: true },
     { kind: "function", name: "toBoolean(val)", group: "Conversion", desc: "Converts bool, int, or 'true'/'false' string to Boolean.", snippet: "RETURN toBoolean('true') AS t, toBoolean('false') AS f", readOnly: true },
     { kind: "function", name: "toBooleanOrNull(val)", group: "Conversion", desc: "Safely converts any value to Boolean, returning null on failure.", snippet: "RETURN toBooleanOrNull('TRUE') AS ok, toBooleanOrNull('maybe') AS bad", readOnly: true },
     // String (10)
@@ -378,9 +468,23 @@
     { kind: "function", name: "cos(num)", group: "Math", desc: "Cosine of angle in radians.", snippet: "RETURN round(cos(0), 6) AS cos_zero", readOnly: true },
     { kind: "function", name: "tan(num)", group: "Math", desc: "Tangent of angle in radians.", snippet: "RETURN round(tan(pi() / 4), 6) AS tan_quarter_pi", readOnly: true },
     { kind: "function", name: "timestamp()", group: "Time", desc: "Current Unix epoch time in milliseconds.", snippet: "RETURN timestamp() AS now_ms", readOnly: true },
+    { kind: "function", name: "randomUUID()", group: "Utility", desc: "Generates an RFC-4122 version-4 UUID string.", snippet: "RETURN randomUUID() AS uuid", readOnly: true },
+    { kind: "function", name: "date([isoString])", group: "Time", desc: "Returns today's UTC ISO-8601 date (YYYY-MM-DD) or validates a Gregorian date string.", snippet: "RETURN date() AS today, date('2026-11-29') AS parsed", readOnly: true },
+
+    // --- 10 Built-in CALL Procedures ---
+    { kind: "procedure", name: "algo.pageRank([label, relType, iters, damping])", group: "Graph Algorithm", desc: "Iterative PageRank centrality with dangling-node conservation. Yields: node, score.", snippet: "CALL algo.pageRank(null, null, 20, 0.85) YIELD node, score RETURN node, score ORDER BY score DESC", readOnly: true },
+    { kind: "procedure", name: "algo.connectedComponents([label, relType])", group: "Graph Algorithm", desc: "Weakly connected components via union-find with deterministic 0..k cluster IDs. Yields: node, componentId.", snippet: "CALL algo.connectedComponents() YIELD node, componentId RETURN node, componentId ORDER BY componentId", readOnly: true },
+    { kind: "procedure", name: "algo.dijkstra(src, dst [, weight, rel, dir])", group: "Graph Algorithm", desc: "Minimum-cost weighted shortest path via Dijkstra's algorithm. Yields: path, totalCost.", snippet: "MATCH (a:Person {name: 'Ada Lovelace'}), (b:Person {name: 'Christopher Nolan'}) CALL algo.dijkstra(a, b, 'weight', 'KNOWS', 'BOTH') YIELD path, totalCost RETURN path, totalCost", readOnly: true },
+    { kind: "procedure", name: "algo.triangleCount([label, relType])", group: "Graph Algorithm", desc: "Counts undirected triangles per node via degree-oriented intersection. Yields: node, triangles.", snippet: "CALL algo.triangleCount() YIELD node, triangles WHERE triangles > 0 RETURN node, triangles ORDER BY triangles DESC", readOnly: true },
+    { kind: "procedure", name: "algo.degree([label, direction])", group: "Graph Algorithm", desc: "Computes incoming, outgoing, and total degree per node. Yields: node, inDegree, outDegree, totalDegree.", snippet: "CALL algo.degree('Person', 'BOTH') YIELD node, inDegree, outDegree, totalDegree RETURN node.name, inDegree, outDegree, totalDegree ORDER BY totalDegree DESC", readOnly: true },
+    { kind: "procedure", name: "db.stats()", group: "Introspection", desc: "Live store node, edge, label, relationship type, index, range index, and constraint counts.", snippet: "CALL db.stats() YIELD *", readOnly: true },
+    { kind: "procedure", name: "db.labels()", group: "Introspection", desc: "Lists all live node labels with counts. Yields: label, count.", snippet: "CALL db.labels() YIELD label, count RETURN label, count ORDER BY count DESC", readOnly: true },
+    { kind: "procedure", name: "db.relationshipTypes()", group: "Introspection", desc: "Lists all live relationship types with counts. Yields: relationshipType, count.", snippet: "CALL db.relationshipTypes() YIELD relationshipType, count RETURN relationshipType, count ORDER BY count DESC", readOnly: true },
+    { kind: "procedure", name: "db.indexes()", group: "Introspection", desc: "Lists all active EXACT and RANGE secondary property indexes. Yields: label, property, type.", snippet: "CALL db.indexes() YIELD label, property, type RETURN label, property, type", readOnly: true },
+    { kind: "procedure", name: "db.constraints()", group: "Introspection", desc: "Lists all active UNIQUE constraints. Yields: label, property, type.", snippet: "CALL db.constraints() YIELD label, property, type RETURN label, property, type", readOnly: true },
   ];
 
-  // --- Scenario display metadata for Benchmarks view (24 scenarios) ---
+  // --- Scenario display metadata for Benchmarks view (28 scenarios) ---
   const SCENARIO_META = {
     write_single_node: { name: "Single Node Write", category: "Writes" },
     write_single_edge: { name: "Single Edge Write", category: "Writes" },
@@ -394,6 +498,8 @@
     query_2hop_traversal: { name: "2-Hop Traversal (10k graph)", category: "Traversal & Query" },
     query_3hop_traversal: { name: "3-Hop Traversal (10k graph)", category: "Traversal & Query" },
     query_filtered_where: { name: "Filtered MATCH WHERE (10k graph)", category: "Traversal & Query" },
+    query_range_index_seek: { name: "Range Index Seek age 55..=58 (10k graph)", category: "Traversal & Query" },
+    query_prepared_1hop: { name: "Prepared 1-Hop Traversal (10k graph)", category: "Traversal & Query", neo4jNote: "N/A (embedded prepared API)" },
     query_optional_match: { name: "OPTIONAL MATCH + COALESCE (10k graph)", category: "Cypher Advanced" },
     query_with_aggregation: { name: "WITH + Aggregation (10k graph)", category: "Cypher Advanced" },
     query_unwind_case: { name: "UNWIND + CASE (200 items, LIMIT 50)", category: "Cypher Advanced" },
@@ -401,6 +507,8 @@
     query_merge_upsert: { name: "MERGE Upsert ON CREATE/MATCH (10k graph)", category: "Cypher Advanced" },
     query_all_shortest_paths: { name: "allShortestPaths BFS 1..4 (10k graph)", category: "Cypher Advanced" },
     query_reduce_map_projection: { name: "REDUCE + Map Projection (10k graph)", category: "Cypher Advanced" },
+    algo_pagerank_10k: { name: "PageRank 10 iters (10k graph)", category: "Graph Algorithms", neo4jNote: "N/A (Neo4j CE has no GDS)" },
+    algo_connected_components_10k: { name: "Connected Components (10k graph)", category: "Graph Algorithms", neo4jNote: "N/A (Neo4j CE has no GDS)" },
     wal_single_fsync_on: { name: "WAL Single Write (fsync=on)", category: "WAL Durability" },
     wal_single_fsync_off: { name: "WAL Single Write (fsync=off)", category: "WAL Durability" },
     wal_batch_10k_fsync_on: { name: "WAL Batch 10k Nodes (fsync=on)", category: "WAL Durability" },
@@ -412,6 +520,7 @@
     "Updates & Deletes",
     "Traversal & Query",
     "Cypher Advanced",
+    "Graph Algorithms",
     "WAL Durability",
   ];
 
@@ -443,6 +552,7 @@
 
       this.selected = null; // { kind: 'node'|'edge', data }
       this.hovered = null;
+      this.overlay = null; // { kind: 'pagerank'|'community'|'triangles'|'path', ... }
 
       this.dragMode = null; // 'node' | 'pan' | null
       this.dragNode = null;
@@ -454,6 +564,44 @@
 
       this._bindEvents();
       this.resize();
+    }
+
+    setAnalyticsOverlay(overlay) {
+      this.overlay = overlay || null;
+      this.render();
+    }
+
+    _nodeRadius(node) {
+      if (this.overlay && node) {
+        if (
+          (this.overlay.kind === "pagerank" || this.overlay.kind === "triangles") &&
+          this.overlay.radii &&
+          this.overlay.radii.has(node.id)
+        ) {
+          return this.overlay.radii.get(node.id);
+        }
+        if (
+          this.overlay.kind === "path" &&
+          this.overlay.pathNodeIds &&
+          this.overlay.pathNodeIds.has(node.id)
+        ) {
+          return this.nodeRadius + 3;
+        }
+      }
+      return this.nodeRadius;
+    }
+
+    _nodeFillColor(node) {
+      if (this.overlay && node) {
+        if (
+          (this.overlay.kind === "community" || this.overlay.kind === "triangles") &&
+          this.overlay.colors &&
+          this.overlay.colors.has(node.id)
+        ) {
+          return this.overlay.colors.get(node.id);
+        }
+      }
+      return node.color;
     }
 
     resize() {
@@ -479,7 +627,7 @@
       const rawEdges = (graphPayload && graphPayload.edges) ? graphPayload.edges : [];
 
       const count = rawNodes.length;
-      const ringRadius = Math.max(110, Math.sqrt(Math.max(count, 1)) * 58);
+      const ringRadius = Math.max(125, Math.sqrt(Math.max(count, 1)) * 66);
 
       this.nodes = rawNodes.map((n, idx) => {
         const old = prevPositions.get(n.id);
@@ -507,10 +655,10 @@
       this.hovered = null;
       if (this.onSelect) this.onSelect(null);
 
-      // Warm-run a few physics steps synchronously so initial layout looks immediately balanced.
+      // Warm-run physics steps synchronously so initial layout looks immediately balanced.
       this.reheat(1.0);
       if (this.nodes.length > 0 && prevPositions.size === 0) {
-        for (let i = 0; i < 45; i += 1) {
+        for (let i = 0; i < 55; i += 1) {
           this._stepPhysics();
         }
       }
@@ -576,7 +724,7 @@
         }
       }
 
-      const spawnRadius = anchor ? 135 : Math.max(120, Math.sqrt(Math.max(this.nodes.length + newNodes.length, 1)) * 52);
+      const spawnRadius = anchor ? 155 : Math.max(135, Math.sqrt(Math.max(this.nodes.length + newNodes.length, 1)) * 60);
       const cx = anchor ? anchor.x : 0;
       const cy = anchor ? anchor.y : 0;
       const baseAngle = Math.random() * Math.PI * 2;
@@ -798,10 +946,10 @@
       const nCount = nodes.length;
       if (nCount === 0) return 0;
 
-      const repulsion = 15500;
-      const springLength = 140;
-      const springK = 0.042;
-      const centerK = 0.012;
+      const repulsion = 18500;
+      const springLength = 165;
+      const springK = 0.040;
+      const centerK = 0.010;
       const damping = 0.83;
       const maxVel = 22;
 
@@ -880,16 +1028,17 @@
       if (!src || !dst) return null;
 
       if (edge.src === edge.dst) {
+        const srcR = this._nodeRadius(src);
         const loopR = edge.curveOffset || 42;
         return {
           isLoop: true,
           src,
           dst,
           cx: src.x,
-          cy: src.y - this.nodeRadius - loopR * 0.72,
+          cy: src.y - srcR - loopR * 0.72,
           loopR,
           labelX: src.x,
-          labelY: src.y - this.nodeRadius - loopR * 1.48,
+          labelY: src.y - srcR - loopR * 1.48,
         };
       }
 
@@ -923,9 +1072,10 @@
       // Nodes take priority (top-most first)
       for (let i = this.nodes.length - 1; i >= 0; i -= 1) {
         const n = this.nodes[i];
+        const r = this._nodeRadius(n) + 4;
         const dx = worldX - n.x;
         const dy = worldY - n.y;
-        if (dx * dx + dy * dy <= (this.nodeRadius + 4) * (this.nodeRadius + 4)) {
+        if (dx * dx + dy * dy <= r * r) {
           return { kind: "node", data: n };
         }
       }
@@ -976,33 +1126,55 @@
 
       const edgeStroke = isDark ? "rgba(148, 163, 184, 0.42)" : "rgba(71, 85, 105, 0.40)";
       const edgeHighlight = "#818cf8";
+      const pathGlow = isDark ? "rgba(34, 211, 238, 0.36)" : "rgba(6, 182, 212, 0.34)";
+      const pathStroke = isDark ? "#facc15" : "#d97706";
       const labelBg = isDark ? "rgba(13, 17, 26, 0.78)" : "rgba(255, 255, 255, 0.86)";
       const labelBorder = isDark ? "rgba(148, 163, 184, 0.22)" : "rgba(15, 23, 42, 0.14)";
       const labelText = isDark ? "#cbd5e1" : "#334155";
       const nodeLabelColor = isDark ? "#e2e8f0" : "#0f172a";
 
-      // 1. Draw Edges (render hovered/selected edges last so active pills stay crisp on top)
+      const isPathOverlay = Boolean(this.overlay && this.overlay.kind === "path");
+      const pathNodeIds = isPathOverlay ? this.overlay.pathNodeIds : null;
+      const pathEdgeIds = isPathOverlay ? this.overlay.pathEdgeIds : null;
+
+      // 1. Draw Edges (regular -> highlighted path -> selected/hovered on top)
       const regularEdges = [];
+      const highlightedPathEdges = [];
       const activeEdges = [];
       for (let i = 0; i < this.edges.length; i += 1) {
         const edge = this.edges[i];
         const isSelected = this.selected && this.selected.kind === "edge" && this.selected.data.id === edge.id;
         const isHovered = this.hovered && this.hovered.kind === "edge" && this.hovered.data.id === edge.id;
-        if (isSelected || isHovered) activeEdges.push(edge);
+        const isPathEdge = Boolean(pathEdgeIds && pathEdgeIds.has(edge.id));
+        if (isSelected || isHovered) activeEdges.push({ edge, isPathEdge });
+        else if (isPathEdge) highlightedPathEdges.push(edge);
         else regularEdges.push(edge);
       }
 
-      const drawEdge = (edge, active) => {
+      const drawEdge = (edge, active, isPathEdge) => {
         const geom = this._edgeGeometry(edge);
         if (!geom) return;
 
         ctx.save();
-        ctx.strokeStyle = active ? edgeHighlight : edgeStroke;
-        ctx.fillStyle = active ? edgeHighlight : edgeStroke;
-        ctx.lineWidth = active ? 2.4 : 1.5;
+        if (isPathOverlay && !isPathEdge && !active) {
+          ctx.globalAlpha = 0.26;
+        }
+
+        const dstR = this._nodeRadius(geom.dst);
+        const primaryStroke = active ? edgeHighlight : (isPathEdge ? pathStroke : edgeStroke);
 
         if (geom.isLoop) {
           const r = geom.loopR * 0.72;
+          if (isPathEdge) {
+            ctx.strokeStyle = pathGlow;
+            ctx.lineWidth = 8;
+            ctx.beginPath();
+            ctx.arc(geom.cx, geom.cy, r, 0.35 * Math.PI, 2.15 * Math.PI);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = primaryStroke;
+          ctx.fillStyle = primaryStroke;
+          ctx.lineWidth = active ? 2.6 : (isPathEdge ? 3.8 : 1.5);
           ctx.beginPath();
           ctx.arc(geom.cx, geom.cy, r, 0.35 * Math.PI, 2.15 * Math.PI);
           ctx.stroke();
@@ -1011,29 +1183,42 @@
           const endAngle = 2.15 * Math.PI;
           const ax = geom.cx + Math.cos(endAngle) * r;
           const ay = geom.cy + Math.sin(endAngle) * r;
-          this._drawArrowhead(ctx, ax, ay, endAngle + Math.PI / 2, 7.5);
+          this._drawArrowhead(ctx, ax, ay, endAngle + Math.PI / 2, isPathEdge ? 9.5 : 7.5);
         } else {
           // Stop line cleanly at destination node circle border
           const endDx = geom.dst.x - geom.ctrlX;
           const endDy = geom.dst.y - geom.ctrlY;
           const endLen = Math.hypot(endDx, endDy) || 1;
-          const targetX = geom.dst.x - (endDx / endLen) * (this.nodeRadius + 4);
-          const targetY = geom.dst.y - (endDy / endLen) * (this.nodeRadius + 4);
+          const targetX = geom.dst.x - (endDx / endLen) * (dstR + 4);
+          const targetY = geom.dst.y - (endDy / endLen) * (dstR + 4);
 
+          if (isPathEdge) {
+            ctx.strokeStyle = pathGlow;
+            ctx.lineWidth = 8.5;
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(geom.src.x, geom.src.y);
+            ctx.quadraticCurveTo(geom.ctrlX, geom.ctrlY, targetX, targetY);
+            ctx.stroke();
+          }
+
+          ctx.strokeStyle = primaryStroke;
+          ctx.fillStyle = primaryStroke;
+          ctx.lineWidth = active ? 2.6 : (isPathEdge ? 3.8 : 1.5);
           ctx.beginPath();
           ctx.moveTo(geom.src.x, geom.src.y);
           ctx.quadraticCurveTo(geom.ctrlX, geom.ctrlY, targetX, targetY);
           ctx.stroke();
 
           const angle = Math.atan2(endDy, endDx);
-          this._drawArrowhead(ctx, targetX, targetY, angle, 8);
+          this._drawArrowhead(ctx, targetX, targetY, angle, isPathEdge ? 10 : 8);
         }
 
         // Relationship type pill at edge midpoint:
-        // Hide tiny edge labels when zoomed out (scale < 0.52), while always showing hovered/selected edges.
-        if (active || this.scale >= 0.52) {
-          const pillAlpha = active ? 1 : Math.min(1, 0.35 + ((this.scale - 0.52) / 0.18) * 0.65);
-          ctx.globalAlpha = pillAlpha;
+        // Hide tiny edge labels when zoomed out (scale < 0.52), while always showing hovered/selected/path edges.
+        if (active || isPathEdge || this.scale >= 0.52) {
+          const pillAlpha = (active || isPathEdge) ? 1 : Math.min(1, 0.35 + ((this.scale - 0.52) / 0.18) * 0.65);
+          ctx.globalAlpha = (isPathOverlay && !isPathEdge && !active) ? pillAlpha * 0.32 : pillAlpha;
           ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
           const text = edge.rel_type;
           const tw = ctx.measureText(text).width;
@@ -1042,14 +1227,14 @@
           const rx = geom.labelX - pw / 2;
           const ry = geom.labelY - ph / 2;
 
-          ctx.fillStyle = active ? "#6366f1" : labelBg;
-          ctx.strokeStyle = active ? "#818cf8" : labelBorder;
-          ctx.lineWidth = 1;
+          ctx.fillStyle = active ? "#6366f1" : (isPathEdge ? (isDark ? "#083344" : "#fef3c7") : labelBg);
+          ctx.strokeStyle = active ? "#818cf8" : (isPathEdge ? pathStroke : labelBorder);
+          ctx.lineWidth = isPathEdge ? 1.4 : 1;
           this._roundRect(ctx, rx, ry, pw, ph, 7);
           ctx.fill();
           ctx.stroke();
 
-          ctx.fillStyle = active ? "#ffffff" : labelText;
+          ctx.fillStyle = active ? "#ffffff" : (isPathEdge ? (isDark ? "#fde047" : "#92400e") : labelText);
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.fillText(text, geom.labelX, geom.labelY + 0.5);
@@ -1058,10 +1243,13 @@
       };
 
       for (let i = 0; i < regularEdges.length; i += 1) {
-        drawEdge(regularEdges[i], false);
+        drawEdge(regularEdges[i], false, false);
+      }
+      for (let i = 0; i < highlightedPathEdges.length; i += 1) {
+        drawEdge(highlightedPathEdges[i], false, true);
       }
       for (let i = 0; i < activeEdges.length; i += 1) {
-        drawEdge(activeEdges[i], true);
+        drawEdge(activeEdges[i].edge, true, activeEdges[i].isPathEdge);
       }
 
       // 2. Draw Nodes
@@ -1069,45 +1257,76 @@
         const node = this.nodes[i];
         const isSelected = this.selected && this.selected.kind === "node" && this.selected.data.id === node.id;
         const isHovered = this.hovered && this.hovered.kind === "node" && this.hovered.data.id === node.id;
+        const isPathNode = Boolean(pathNodeIds && pathNodeIds.has(node.id));
+        const r = this._nodeRadius(node);
+        const fill = this._nodeFillColor(node);
 
         ctx.save();
+        if (isPathOverlay && !isPathNode && !isSelected && !isHovered) {
+          ctx.globalAlpha = 0.42;
+        }
+
+        // Glowing cyan/gold halo for highlighted path nodes
+        if (isPathNode) {
+          ctx.beginPath();
+          ctx.arc(node.x, node.y, r + 9, 0, Math.PI * 2);
+          ctx.fillStyle = pathGlow;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(node.x, node.y, r + 4.5, 0, Math.PI * 2);
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = pathStroke;
+          ctx.stroke();
+        }
+
+        // Subtle cyan aura on prominent PageRank nodes
+        if (this.overlay && this.overlay.kind === "pagerank" && r >= 27) {
+          ctx.beginPath();
+          ctx.arc(node.x, node.y, r + 5, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(6, 182, 212, 0.22)";
+          ctx.fill();
+        }
 
         // Selection / hover halo
         if (isSelected || isHovered) {
           ctx.beginPath();
-          ctx.arc(node.x, node.y, this.nodeRadius + 7, 0, Math.PI * 2);
+          ctx.arc(node.x, node.y, r + 7, 0, Math.PI * 2);
           ctx.fillStyle = isSelected ? "rgba(99, 102, 241, 0.28)" : "rgba(148, 163, 184, 0.18)";
           ctx.fill();
         }
 
         // Main node circle
         ctx.beginPath();
-        ctx.arc(node.x, node.y, this.nodeRadius, 0, Math.PI * 2);
-        ctx.fillStyle = node.color;
+        ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = fill;
         ctx.fill();
 
         // Crisp border ring
-        ctx.lineWidth = isSelected ? 3 : 2;
-        ctx.strokeStyle = isSelected ? "#ffffff" : (isDark ? "rgba(255,255,255,0.28)" : "rgba(15,23,42,0.18)");
+        ctx.lineWidth = isSelected ? 3 : (isPathNode ? 2.5 : 2);
+        ctx.strokeStyle = isSelected
+          ? "#ffffff"
+          : (isPathNode ? "#22d3ee" : (isDark ? "rgba(255,255,255,0.28)" : "rgba(15,23,42,0.18)"));
         ctx.stroke();
 
         // Inner badge text (primary label initial / short tag)
         const primaryLabel = (node.labels && node.labels[0]) ? node.labels[0] : "N";
         const monogram = primaryLabel.slice(0, 1).toUpperCase();
+        const fontPx = Math.round(Math.max(10, Math.min(16, r * 0.55)));
         ctx.fillStyle = "#ffffff";
-        ctx.font = "700 12px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(monogram, node.x, node.y + 0.5);
 
-        // Node caption below circle
+        // Node caption + optional analytics mini badge below circle
         if (this.scale >= 0.35) {
           const title = node.displayTitle.length > 22
             ? `${node.displayTitle.slice(0, 20)}…`
             : node.displayTitle;
           ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
           const tw = ctx.measureText(title).width;
-          const py = node.y + this.nodeRadius + 13;
+          const py = node.y + r + 13;
 
           ctx.fillStyle = isDark ? "rgba(9, 12, 18, 0.74)" : "rgba(248, 250, 252, 0.86)";
           this._roundRect(ctx, node.x - tw / 2 - 5, py - 8, tw + 10, 16, 4);
@@ -1117,6 +1336,30 @@
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.fillText(title, node.x, py);
+
+          const badgeText = this.overlay && this.overlay.badges && this.overlay.badges.get(node.id);
+          if (badgeText) {
+            ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+            const bw = ctx.measureText(badgeText).width + 10;
+            const bh = 14;
+            const by = py + 15;
+            const isTri = this.overlay.kind === "triangles";
+            ctx.fillStyle = isTri
+              ? (isDark ? "rgba(249, 115, 22, 0.24)" : "rgba(249, 115, 22, 0.16)")
+              : (isDark ? "rgba(6, 182, 212, 0.24)" : "rgba(6, 182, 212, 0.16)");
+            ctx.strokeStyle = isTri
+              ? (isDark ? "rgba(251, 146, 60, 0.75)" : "rgba(234, 88, 12, 0.55)")
+              : (isDark ? "rgba(34, 211, 238, 0.75)" : "rgba(8, 145, 178, 0.55)");
+            ctx.lineWidth = 1;
+            this._roundRect(ctx, node.x - bw / 2, by - bh / 2, bw, bh, 7);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = isTri
+              ? (isDark ? "#fdba74" : "#c2410c")
+              : (isDark ? "#67e8f9" : "#0e7490");
+            ctx.fillText(badgeText, node.x, by + 0.5);
+          }
         }
 
         ctx.restore();
@@ -1259,6 +1502,7 @@
   // =========================================================================
   const state = {
     overview: null,
+    schema: { indexes: [], range_indexes: [], constraints: [] },
     lastQueryResp: null,
     lastRawJson: {},
     lastPlan: "",
@@ -1270,6 +1514,8 @@
     clearArmedTimer: null,
     inspectDeleteTimer: null,
     queryInFlight: false,
+    uiBound: false,
+    lastPresetTrigger: { idx: -1, ts: 0 },
     paramsOpen: false,
     refCategory: "all",
     refQuery: "",
@@ -1301,6 +1547,7 @@
     indexesCount: document.getElementById("indexes-count"),
     sidebarIndexes: document.getElementById("sidebar-indexes"),
     formCreateIndex: document.getElementById("form-create-index"),
+    idxKind: document.getElementById("idx-kind"),
     idxLabel: document.getElementById("idx-label"),
     idxProp: document.getElementById("idx-prop"),
     sidebarPresets: document.getElementById("sidebar-presets"),
@@ -1323,6 +1570,9 @@
     badgeGraph: document.getElementById("badge-graph"),
     badgeTable: document.getElementById("badge-table"),
     graphCanvas: document.getElementById("graph-canvas"),
+    analyticsOverlayBanner: document.getElementById("analytics-overlay-banner"),
+    analyticsOverlayText: document.getElementById("analytics-overlay-text"),
+    btnClearOverlay: document.getElementById("btn-clear-overlay"),
     graphLegend: document.getElementById("graph-legend"),
     graphEmpty: document.getElementById("graph-empty"),
     btnZoomIn: document.getElementById("btn-zoom-in"),
@@ -1544,38 +1794,285 @@
       `).join("");
     }
 
-    // Indexes
-    renderIndexes(overview.indexes || []);
+    // Schema: Exact Indexes, Range Indexes & Unique Constraints
+    state.schema = {
+      indexes: overview.indexes || [],
+      range_indexes: overview.range_indexes || [],
+      constraints: overview.constraints || [],
+    };
+    renderSchema();
 
     if (updateGraphCanvas && overview.graph) {
-      renderGraphPayload(overview.graph);
+      renderGraphPayload(overview.graph, null);
     }
   }
 
-  function renderIndexes(indexes) {
-    el.indexesCount.textContent = String(indexes.length);
-    if (indexes.length === 0) {
-      el.sidebarIndexes.innerHTML = `<span class="muted-hint">No secondary indexes</span>`;
+  function renderSchema() {
+    const exact = state.schema.indexes || [];
+    const range = state.schema.range_indexes || [];
+    const constraints = state.schema.constraints || [];
+    const total = exact.length + range.length + constraints.length;
+    el.indexesCount.textContent = String(total);
+    if (total === 0) {
+      el.sidebarIndexes.innerHTML = `<span class="muted-hint">No indexes or constraints</span>`;
       return;
     }
-    el.sidebarIndexes.innerHTML = indexes.map((idx) => `
-      <div class="index-badge">
-        <span class="index-badge-text">(:${escapeHtml(idx.label)} {${escapeHtml(idx.property)}})</span>
-        <button class="index-del-btn" data-drop-label="${escapeHtml(idx.label)}" data-drop-prop="${escapeHtml(idx.property)}" title="Drop index" type="button">&times;</button>
+
+    const items = [
+      ...exact.map((idx) => ({ kind: "exact", badge: "EXACT", label: idx.label, property: idx.property })),
+      ...range.map((idx) => ({ kind: "range", badge: "RANGE", label: idx.label, property: idx.property })),
+      ...constraints.map((c) => ({ kind: "unique", badge: "UNIQUE", label: c.label, property: c.property })),
+    ];
+
+    el.sidebarIndexes.innerHTML = items.map((item) => `
+      <div class="index-badge kind-${item.kind}">
+        <div class="index-badge-main">
+          <span class="schema-kind-pill ${item.kind}">${item.badge}</span>
+          <span class="index-badge-text" title="(:${escapeHtml(item.label)} {${escapeHtml(item.property)}})">(:${escapeHtml(item.label)} {${escapeHtml(item.property)}})</span>
+        </div>
+        <button class="index-del-btn" data-schema-kind="${item.kind}" data-drop-label="${escapeHtml(item.label)}" data-drop-prop="${escapeHtml(item.property)}" title="Drop ${item.badge.toLowerCase()}" type="button">&times;</button>
       </div>
     `).join("");
   }
 
   function renderPresets() {
-    el.sidebarPresets.innerHTML = CYPHER_PRESETS.map((p, i) => `
-      <button class="preset-btn" data-preset="${i}" type="button">
-        <div class="preset-top">
-          <span class="preset-title">${escapeHtml(p.title)}</span>
-          <span class="preset-tag">${escapeHtml(p.tag)}</span>
-        </div>
-        <span class="preset-desc">${escapeHtml(p.desc)}</span>
-      </button>
-    `).join("");
+    const analyticsHtml = [];
+    const coreHtml = [];
+    CYPHER_PRESETS.forEach((p, i) => {
+      const isAnalytics = p.section === "analytics";
+      const card = `
+        <button class="preset-btn${isAnalytics ? " analytics" : ""}" data-preset="${i}" type="button">
+          <div class="preset-top">
+            <span class="preset-title">${escapeHtml(p.title)}</span>
+            <span class="preset-tag${isAnalytics ? " analytics" : ""}">${escapeHtml(p.tag)}</span>
+          </div>
+          <span class="preset-desc">${escapeHtml(p.desc)}</span>
+        </button>
+      `;
+      if (isAnalytics) analyticsHtml.push(card);
+      else coreHtml.push(card);
+    });
+
+    el.sidebarPresets.innerHTML = `
+      <div class="preset-group-header analytics">
+        <span>Graph Analytics</span>
+        <span>${analyticsHtml.length}</span>
+      </div>
+      ${analyticsHtml.join("")}
+      <div class="preset-group-header">
+        <span>Core &amp; Advanced Cypher</span>
+        <span>${coreHtml.length}</span>
+      </div>
+      ${coreHtml.join("")}
+    `;
+  }
+
+  // --- Visual Analytics Overlay Detection from Query Results ---
+  function extractAnalyticsOverlay(queryResp) {
+    if (!queryResp || !Array.isArray(queryResp.columns) || !Array.isArray(queryResp.rows) || queryResp.rows.length === 0) {
+      return null;
+    }
+
+    const cols = queryResp.columns;
+    const rows = queryResp.rows;
+    const lowerCols = cols.map((c) => String(c || "").trim().toLowerCase());
+
+    // Locate first column containing Node cells
+    let nodeColIdx = -1;
+    for (let c = 0; c < cols.length; c += 1) {
+      const hasNode = rows.some((r) => r && r[c] && r[c].kind === "node" && r[c].value && typeof r[c].value.id === "number");
+      if (hasNode) {
+        nodeColIdx = c;
+        break;
+      }
+    }
+
+    // 1. PageRank Dynamic Node Sizing: node column + numeric score / pr / pagerank column
+    if (nodeColIdx >= 0) {
+      const scoreColIdx = lowerCols.findIndex((name, idx) =>
+        idx !== nodeColIdx && (name === "score" || name === "pr" || name === "pagerank")
+      );
+      if (scoreColIdx >= 0) {
+        const scores = new Map();
+        let min = Infinity;
+        let max = -Infinity;
+        for (let i = 0; i < rows.length; i += 1) {
+          const nCell = rows[i][nodeColIdx];
+          const sCell = rows[i][scoreColIdx];
+          if (
+            nCell && nCell.kind === "node" && nCell.value && typeof nCell.value.id === "number" &&
+            sCell && sCell.kind === "scalar" && typeof sCell.value === "number" && Number.isFinite(sCell.value)
+          ) {
+            const nid = nCell.value.id;
+            const sc = sCell.value;
+            scores.set(nid, sc);
+            if (sc < min) min = sc;
+            if (sc > max) max = sc;
+          }
+        }
+        if (scores.size > 0) {
+          const radii = new Map();
+          const badges = new Map();
+          const span = max - min;
+          scores.forEach((sc, nid) => {
+            const t = span > 1e-12 ? (sc - min) / span : 0.5;
+            radii.set(nid, 15 + t * 19); // 15px .. 34px
+            badges.set(nid, formatCompactNumber(sc));
+          });
+          return {
+            kind: "pagerank",
+            radii,
+            badges,
+            scores,
+            min,
+            max,
+            bannerText: `Analytics Overlay: PageRank Sizing (${scores.size} nodes · ${formatCompactNumber(min)}–${formatCompactNumber(max)})`,
+          };
+        }
+      }
+
+      // 2. Connected Components Community Coloring: node column + componentId column
+      const compColIdx = lowerCols.findIndex((name, idx) =>
+        idx !== nodeColIdx && (name === "componentid" || name === "component_id" || name === "cluster")
+      );
+      if (compColIdx >= 0) {
+        const clusters = new Map();
+        const colors = new Map();
+        const clusterCounts = new Map();
+        for (let i = 0; i < rows.length; i += 1) {
+          const nCell = rows[i][nodeColIdx];
+          const cCell = rows[i][compColIdx];
+          if (
+            nCell && nCell.kind === "node" && nCell.value && typeof nCell.value.id === "number" &&
+            cCell && cCell.kind === "scalar" && cCell.value !== null && cCell.value !== undefined
+          ) {
+            const nid = nCell.value.id;
+            const cid = Number(cCell.value);
+            if (!clusters.has(nid)) {
+              clusters.set(nid, cid);
+              colors.set(nid, colorForCluster(cid));
+              clusterCounts.set(cid, (clusterCounts.get(cid) || 0) + 1);
+            }
+          }
+        }
+        if (clusters.size > 0) {
+          const k = clusterCounts.size;
+          return {
+            kind: "community",
+            clusters,
+            colors,
+            clusterCounts,
+            bannerText: `Analytics Overlay: Community Coloring (${k} cluster${k === 1 ? "" : "s"} · ${clusters.size} nodes)`,
+          };
+        }
+      }
+
+      // 3. Triangle Count Heat Overlay: node column + triangles column
+      const triColIdx = lowerCols.findIndex((name, idx) =>
+        idx !== nodeColIdx && (name === "triangles" || name === "trianglecount")
+      );
+      if (triColIdx >= 0) {
+        const counts = new Map();
+        let min = Infinity;
+        let max = -Infinity;
+        for (let i = 0; i < rows.length; i += 1) {
+          const nCell = rows[i][nodeColIdx];
+          const tCell = rows[i][triColIdx];
+          if (
+            nCell && nCell.kind === "node" && nCell.value && typeof nCell.value.id === "number" &&
+            tCell && tCell.kind === "scalar" && typeof tCell.value === "number" && Number.isFinite(tCell.value)
+          ) {
+            const nid = nCell.value.id;
+            const cnt = tCell.value;
+            counts.set(nid, cnt);
+            if (cnt < min) min = cnt;
+            if (cnt > max) max = cnt;
+          }
+        }
+        if (counts.size > 0) {
+          const radii = new Map();
+          const colors = new Map();
+          const badges = new Map();
+          const span = max - min;
+          counts.forEach((cnt, nid) => {
+            const t = span > 0 ? (cnt - min) / span : 0.7;
+            radii.set(nid, 18 + t * 12); // 18px .. 30px
+            colors.set(nid, heatColor(t));
+            badges.set(nid, `▲ ${cnt}`);
+          });
+          return {
+            kind: "triangles",
+            radii,
+            colors,
+            badges,
+            counts,
+            min,
+            max,
+            bannerText: `Analytics Overlay: Triangle Heat (${counts.size} nodes · max ▲ ${max})`,
+          };
+        }
+      }
+    }
+
+    // 4. Shortest / Dijkstra Path Highlighting: any column containing Path cells
+    const pathNodeIds = new Set();
+    const pathEdgeIds = new Set();
+    let pathCount = 0;
+    let firstHops = null;
+    for (let r = 0; r < rows.length; r += 1) {
+      const row = rows[r];
+      if (!row) continue;
+      for (let c = 0; c < row.length; c += 1) {
+        const cell = row[c];
+        if (cell && cell.kind === "path" && cell.value) {
+          pathCount += 1;
+          const p = cell.value;
+          if (firstHops === null && typeof p.length === "number") {
+            firstHops = p.length;
+          }
+          if (Array.isArray(p.nodes)) {
+            p.nodes.forEach((n) => {
+              if (n && typeof n.id === "number") pathNodeIds.add(n.id);
+            });
+          }
+          if (Array.isArray(p.edges)) {
+            p.edges.forEach((e) => {
+              if (e && typeof e.id === "number") pathEdgeIds.add(e.id);
+            });
+          }
+        }
+      }
+    }
+
+    if (pathNodeIds.size > 0) {
+      const costColIdx = lowerCols.findIndex((name) => name === "totalcost" || name === "cost");
+      let totalCost = null;
+      if (costColIdx >= 0 && rows[0] && rows[0][costColIdx] && typeof rows[0][costColIdx].value === "number") {
+        totalCost = rows[0][costColIdx].value;
+      }
+      const parts = [];
+      if (firstHops !== null) {
+        parts.push(`${firstHops} hop${firstHops === 1 ? "" : "s"}`);
+      }
+      if (pathCount > 1) {
+        parts.push(`${pathCount} paths`);
+      }
+      if (totalCost !== null) {
+        parts.push(`totalCost: ${formatCompactNumber(totalCost)}`);
+      }
+      const detail = parts.length > 0 ? ` (${parts.join(" · ")})` : "";
+      return {
+        kind: "path",
+        pathNodeIds,
+        pathEdgeIds,
+        totalCost,
+        pathCount,
+        hops: firstHops,
+        bannerText: `Analytics Overlay: Path Highlight${detail}`,
+      };
+    }
+
+    return null;
   }
 
   // --- Graph Payload + Legend + Smooth Expand ---
@@ -1585,7 +2082,39 @@
     el.badgeGraph.textContent = `${nodes.length}N · ${edges.length}E`;
     el.graphEmpty.hidden = nodes.length > 0;
 
-    // Build legend of active labels in current graph
+    const overlay = viewport.overlay;
+    if (overlay && overlay.bannerText && nodes.length > 0) {
+      el.analyticsOverlayBanner.hidden = false;
+      el.analyticsOverlayBanner.className = `analytics-overlay-banner mode-${overlay.kind}`;
+      el.analyticsOverlayText.textContent = overlay.bannerText;
+    } else {
+      el.analyticsOverlayBanner.hidden = true;
+      el.analyticsOverlayText.textContent = "";
+    }
+
+    // Build legend: Cluster legend in Community overlay, otherwise Label legend
+    if (overlay && overlay.kind === "community" && overlay.clusterCounts && overlay.clusterCounts.size > 0) {
+      el.graphLegend.innerHTML = Array.from(overlay.clusterCounts.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([cid, cnt]) => `
+          <span class="legend-pill">
+            <span class="chip-dot" style="background:${colorForCluster(cid)}"></span>
+            <span>Cluster ${escapeHtml(cid)}</span>
+            <span class="chip-count">${cnt}</span>
+          </span>
+        `).join("");
+      return;
+    }
+
+    if (overlay && overlay.kind === "triangles" && overlay.counts && overlay.counts.size > 0) {
+      el.graphLegend.innerHTML = `
+        <span class="legend-pill"><span class="chip-dot" style="background:#f59e0b"></span><span>Low ▲</span></span>
+        <span class="legend-pill"><span class="chip-dot" style="background:#f97316"></span><span>Mid ▲</span></span>
+        <span class="legend-pill"><span class="chip-dot" style="background:#f43f5e"></span><span>High ▲ (${escapeHtml(overlay.max)})</span></span>
+      `;
+      return;
+    }
+
     const counts = new Map();
     for (const n of nodes) {
       const lbl = (n.labels && n.labels[0]) ? n.labels[0] : "Unlabeled";
@@ -1602,9 +2131,10 @@
       `).join("");
   }
 
-  function renderGraphPayload(graphPayload) {
+  function renderGraphPayload(graphPayload, overlay = null) {
     const nodes = (graphPayload && graphPayload.nodes) ? graphPayload.nodes : [];
     const edges = (graphPayload && graphPayload.edges) ? graphPayload.edges : [];
+    viewport.setAnalyticsOverlay(overlay);
     viewport.setGraph({ nodes, edges });
     syncGraphHud();
   }
@@ -2003,6 +2533,8 @@
   // --- EXPLAIN / PROFILE Plan Highlighting ---
   function classifyPlanOp(opName) {
     if (opName === "PropertyIndexSeek") return "op-index";
+    if (opName === "PropertyRangeSeek") return "op-range";
+    if (opName === "CallProcedure") return "op-algo";
     if (opName === "LabelScan" || opName === "AllNodesScan" || opName === "SingleRow" || opName === "Argument") return "op-scan";
     if (
       opName.includes("Expand") ||
@@ -2030,7 +2562,9 @@
       opName === "RemoveOp" ||
       opName === "DeleteOp" ||
       opName === "CreateIndexOp" ||
-      opName === "DropIndexOp"
+      opName === "DropIndexOp" ||
+      opName === "CreateConstraintOp" ||
+      opName === "DropConstraintOp"
     ) return "op-write";
     return "op-other";
   }
@@ -2046,18 +2580,24 @@
 
     const hasProfileMetrics = isProfile || /\[rows=\d+,\s*elapsed_us=\d+\]/.test(planText);
     const usesIndex = planText.includes("PropertyIndexSeek");
+    const usesRangeIndex = planText.includes("PropertyRangeSeek");
     const usesLabelScan = planText.includes("LabelScan");
     el.explainCallout.hidden = false;
     if (hasProfileMetrics) {
       el.explainCallout.className = "explain-callout profiled";
-      const idxNote = usesIndex ? " · Accelerated by <code>PropertyIndexSeek</code>" : "";
+      const idxNote = usesRangeIndex
+        ? " · Accelerated by <code>PropertyRangeSeek</code>"
+        : (usesIndex ? " · Accelerated by <code>PropertyIndexSeek</code>" : "");
       el.explainCallout.innerHTML = `<strong>Live Execution Profile:</strong> Per-operator actual row counts (<code>rows=N</code>) and self timings (<code>elapsed_us=T</code>) collected during execution${idxNote}.`;
+    } else if (usesRangeIndex) {
+      el.explainCallout.className = "explain-callout indexed";
+      el.explainCallout.innerHTML = `<strong>Range Index Accelerated:</strong> Planner selected <code>PropertyRangeSeek</code> for O(log N + K) ordered range scan.`;
     } else if (usesIndex) {
       el.explainCallout.className = "explain-callout indexed";
       el.explainCallout.innerHTML = `<strong>Index Accelerated:</strong> Planner selected <code>PropertyIndexSeek</code> for O(1) secondary property lookup.`;
     } else if (usesLabelScan) {
       el.explainCallout.className = "explain-callout";
-      el.explainCallout.innerHTML = `<strong>Tip:</strong> Plan uses <code>LabelScan</code>. Create a secondary index in the left sidebar (e.g. <code>Person</code> + <code>name</code>) and click <strong>Explain</strong> again to see <code>PropertyIndexSeek</code>.`;
+      el.explainCallout.innerHTML = `<strong>Tip:</strong> Plan uses <code>LabelScan</code>. Create an <code>EXACT</code> or <code>RANGE</code> index in the left sidebar (e.g. <code>Person</code> + <code>name</code> or <code>score</code>) and click <strong>Explain</strong> again.`;
     } else {
       el.explainCallout.className = "explain-callout";
       el.explainCallout.innerHTML = `<strong>Physical Execution Plan:</strong> Compiled against live store cardinality metadata.`;
@@ -2158,6 +2698,7 @@
       grouped.get(meta.category).push({
         id,
         name: meta.name,
+        neo4jNote: meta.neo4jNote || null,
         rust: rustMetrics,
         neo4j: neo.scenarios ? neo.scenarios[id] : null,
       });
@@ -2242,10 +2783,12 @@
             <div class="bar-track"><div class="bar-fill neo4j" style="width:${logWidth(neoVal).toFixed(1)}%"></div></div>
             <span class="bar-metric">${escapeHtml(neoMetricStr)}</span>
           </div>`;
-        } else if (category === "WAL Durability") {
+        } else if (item.neo4jNote || category === "WAL Durability" || category === "Graph Algorithms") {
+          const note = item.neo4jNote
+            || (category === "Graph Algorithms" ? "N/A (Neo4j CE has no GDS)" : "N/A (embedded WAL durability scenario)");
           html += `<div class="bar-line">
             <span class="bar-label">Neo4j 5 CE (HTTP)</span>
-            <span style="color:var(--text-muted);font-size:11.5px;font-style:italic;">N/A (embedded WAL durability scenario)</span>
+            <span style="color:var(--text-muted);font-size:11.5px;font-style:italic;">${escapeHtml(note)}</span>
             <span class="bar-metric">—</span>
           </div>`;
         }
@@ -2369,6 +2912,9 @@
     el.btnRun.disabled = disabled;
     el.btnExplain.disabled = disabled;
     el.btnProfile.disabled = disabled;
+    el.sidebarPresets.querySelectorAll(".preset-btn").forEach((btn) => {
+      btn.disabled = disabled;
+    });
   }
 
   function buildCypherPayload(cypher, overrideParams) {
@@ -2434,30 +2980,38 @@
       const mutated = Boolean(
         s.nodes_created || s.edges_created || s.nodes_deleted || s.edges_deleted || s.labels_added || s.properties_set
       );
-      const indexChanged = /\b(CREATE|DROP)\s+INDEX\b/i.test(cypher);
+      const schemaChanged = Boolean(res.data.schema_changed)
+        || /\b(CREATE|DROP)\s+(?:RANGE\s+)?(?:INDEX|CONSTRAINT)\b/i.test(cypher);
+      const isExplainResult = !hasProfile
+        && Array.isArray(res.data.columns)
+        && res.data.columns.length === 1
+        && res.data.columns[0] === "plan"
+        && Array.isArray(res.data.rows)
+        && res.data.rows.length === 1;
       const hasGraph = Boolean(res.data.graph && (res.data.graph.nodes || []).length > 0);
+      const overlay = hasGraph ? extractAnalyticsOverlay(res.data) : null;
 
       if (hasGraph) {
-        renderGraphPayload(res.data.graph);
-        if (hasProfile) {
+        renderGraphPayload(res.data.graph, overlay);
+        if (hasProfile || isExplainResult) {
           switchTab("explain");
-        } else if (state.activeTab === "explain" || state.activeTab === "benchmarks") {
+        } else if (state.activeTab === "explain" || state.activeTab === "benchmarks" || overlay) {
           switchTab("graph");
         }
       } else {
         // Clear stale graph badge & canvas when a scalar/aggregate query returns 0 entities
-        if (!mutated) {
-          renderGraphPayload({ nodes: [], edges: [] });
+        if (!mutated && !isExplainResult) {
+          renderGraphPayload({ nodes: [], edges: [] }, null);
         }
-        if (hasProfile) {
+        if (hasProfile || isExplainResult) {
           switchTab("explain");
         } else if (state.activeTab === "graph" && (res.data.columns || []).length > 0) {
           switchTab("table");
         }
       }
 
-      // Only fetch /api/overview when the query actually mutated graph data or indexes
-      if (mutated || indexChanged) {
+      // Refresh /api/overview when the query mutated graph data, indexes, range indexes, or constraints
+      if (mutated || schemaChanged) {
         await refreshOverview(mutated && !hasGraph);
       }
     } catch (err) {
@@ -2549,17 +3103,18 @@
       const mutated = Boolean(
         s.nodes_created || s.edges_created || s.nodes_deleted || s.edges_deleted || s.labels_added || s.properties_set
       );
-      const indexChanged = /\b(CREATE|DROP)\s+INDEX\b/i.test(cypher);
+      const schemaChanged = Boolean(res.data.schema_changed)
+        || /\b(CREATE|DROP)\s+(?:RANGE\s+)?(?:INDEX|CONSTRAINT)\b/i.test(cypher);
       const hasGraph = Boolean(res.data.graph && (res.data.graph.nodes || []).length > 0);
       if (hasGraph) {
-        renderGraphPayload(res.data.graph);
+        renderGraphPayload(res.data.graph, extractAnalyticsOverlay(res.data));
       } else if (!mutated) {
-        renderGraphPayload({ nodes: [], edges: [] });
+        renderGraphPayload({ nodes: [], edges: [] }, null);
       }
 
       switchTab("explain");
 
-      if (mutated || indexChanged) {
+      if (mutated || schemaChanged) {
         await refreshOverview(mutated && !hasGraph);
       }
     } catch (err) {
@@ -2862,9 +3417,9 @@
       );
     });
 
-    el.refSummary.textContent = `Showing ${filtered.length} of ${CYPHER_REFERENCE.length} entries · 62 Keywords · 11 Aggregations · 51 Built-in Functions`;
+    el.refSummary.textContent = `Showing ${filtered.length} of ${CYPHER_REFERENCE.length} entries · 68 Keywords · 11 Aggregations · 54 Functions · 10 Procedures`;
     if (filtered.length === 0) {
-      el.refList.innerHTML = `<div class="panel-placeholder" style="grid-column:1/-1;">No matching Cypher keywords, aggregations, or functions for &ldquo;${escapeHtml(q)}&rdquo;.</div>`;
+      el.refList.innerHTML = `<div class="panel-placeholder" style="grid-column:1/-1;">No matching Cypher keywords, aggregations, functions, or procedures for &ldquo;${escapeHtml(q)}&rdquo;.</div>`;
       return;
     }
 
@@ -2943,6 +3498,9 @@
 
   // --- Wire UI Event Listeners ---
   function bindUi() {
+    if (state.uiBound) return;
+    state.uiBound = true;
+
     // Tabs
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -3029,12 +3587,28 @@
     el.sidebarIndexes.addEventListener("click", async (evt) => {
       const btn = evt.target.closest("[data-drop-label]");
       if (!btn) return;
+      const kind = btn.getAttribute("data-schema-kind") || "exact";
       const label = btn.getAttribute("data-drop-label");
       const property = btn.getAttribute("data-drop-prop");
-      const res = await apiRequest("DELETE", "/api/indexes", { label, property });
+      if (kind === "unique") {
+        const res = await apiRequest("DELETE", "/api/constraints", { label, property });
+        renderJsonView(res.data, `DELETE /api/constraints · HTTP ${res.status}`);
+        if (res.ok) {
+          state.schema.constraints = res.data.constraints || [];
+          renderSchema();
+          toast(`Dropped UNIQUE constraint (:${label} {${property}})`);
+        } else {
+          toast(res.data.error || "Failed to drop constraint", "err");
+        }
+        return;
+      }
+      const res = await apiRequest("DELETE", "/api/indexes", { label, property, kind });
+      renderJsonView(res.data, `DELETE /api/indexes (${kind}) · HTTP ${res.status}`);
       if (res.ok) {
-        renderIndexes(res.data.indexes || []);
-        toast(`Dropped index (:${label} {${property}})`);
+        state.schema.indexes = res.data.indexes || [];
+        state.schema.range_indexes = res.data.range_indexes || [];
+        renderSchema();
+        toast(`Dropped ${kind.toUpperCase()} index (:${label} {${property}})`);
       } else {
         toast(res.data.error || "Failed to drop index", "err");
       }
@@ -3042,15 +3616,35 @@
 
     el.formCreateIndex.addEventListener("submit", async (evt) => {
       evt.preventDefault();
+      const kind = (el.idxKind && el.idxKind.value) || "exact";
       const label = el.idxLabel.value.trim();
       const property = el.idxProp.value.trim();
       if (!label || !property) return;
-      const res = await apiRequest("POST", "/api/indexes", { label, property });
+
+      if (kind === "unique") {
+        const res = await apiRequest("POST", "/api/constraints", { label, property });
+        renderJsonView(res.data, `POST /api/constraints · HTTP ${res.status}`);
+        if (res.ok) {
+          el.idxLabel.value = "";
+          el.idxProp.value = "";
+          state.schema.constraints = res.data.constraints || [];
+          renderSchema();
+          toast(`Created UNIQUE constraint (:${label} {${property}})`);
+        } else {
+          toast(res.data.error || "Failed to create unique constraint", "err");
+        }
+        return;
+      }
+
+      const res = await apiRequest("POST", "/api/indexes", { label, property, kind });
+      renderJsonView(res.data, `POST /api/indexes (${kind}) · HTTP ${res.status}`);
       if (res.ok) {
         el.idxLabel.value = "";
         el.idxProp.value = "";
-        renderIndexes(res.data.indexes || []);
-        toast(`Created index (:${label} {${property}})`);
+        state.schema.indexes = res.data.indexes || [];
+        state.schema.range_indexes = res.data.range_indexes || [];
+        renderSchema();
+        toast(`Created ${kind.toUpperCase()} index (:${label} {${property}})`);
       } else {
         toast(res.data.error || "Failed to create index", "err");
       }
@@ -3058,9 +3652,19 @@
 
     el.sidebarPresets.addEventListener("click", (evt) => {
       const btn = evt.target.closest("[data-preset]");
-      if (!btn) return;
-      const preset = CYPHER_PRESETS[Number(btn.getAttribute("data-preset"))];
+      if (!btn || btn.disabled || state.queryInFlight) return;
+      evt.preventDefault();
+      const idx = Number(btn.getAttribute("data-preset"));
+      const preset = CYPHER_PRESETS[idx];
       if (!preset) return;
+
+      // Prevent accidental double-click / duplicate synthetic firing on the same preset
+      const now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+      if (state.lastPresetTrigger.idx === idx && (now - state.lastPresetTrigger.ts) < 300) {
+        return;
+      }
+      state.lastPresetTrigger = { idx, ts: now };
+
       if (preset.mode === "explain") {
         runExplain(preset.cypher, preset.params);
       } else if (preset.mode === "profile") {
@@ -3069,6 +3673,13 @@
         runCypher(preset.cypher, preset.params);
       }
     });
+
+    if (el.btnClearOverlay) {
+      el.btnClearOverlay.addEventListener("click", () => {
+        viewport.setAnalyticsOverlay(null);
+        syncGraphHud();
+      });
+    }
 
     // Graph toolbar controls
     el.btnZoomIn.addEventListener("click", () => viewport.zoomBy(1.2));

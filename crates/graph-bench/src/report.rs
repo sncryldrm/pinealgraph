@@ -47,7 +47,7 @@ pub struct ScenarioRecord {
     pub id: String,
     /// Human-readable scenario name for tables.
     pub name: String,
-    /// Logical scenario group (`"Writes"`, `"Updates & Deletes"`, `"Traversal & Query"`, `"Cypher Advanced"`, `"WAL Durability"`).
+    /// Logical scenario group (`"Writes"`, `"Updates & Deletes"`, `"Traversal & Query"`, `"Cypher Advanced"`, `"Graph Algorithms"`, `"WAL Durability"`).
     pub category: String,
     /// Unit descriptor for latency samples (e.g., `"op"`, `"batch"`).
     pub unit_label: String,
@@ -741,5 +741,99 @@ mod tests {
         assert!(md.contains("REDUCE + Map Projection (10k graph)"));
         assert!(md.contains("WAL Compaction 10k (80% deleted)"));
         assert!(md.contains("`0 PASS`, `2 IMPROVED`, `0 REGRESSION`, `3 NEW BASELINE`"));
+    }
+
+    #[test]
+    fn phase6_upgrade_evaluates_range_seek_prepared_and_algorithms_cleanly() {
+        let mut prior_map = BTreeMap::new();
+        prior_map.insert(
+            "query_1hop_traversal".to_owned(),
+            sample_metric(5.6, 169_087.0),
+        );
+        let prior = BaselineFile {
+            schema_version: BASELINE_SCHEMA_VERSION,
+            recorded_at_utc: "2026-11-27T06:02:16Z".to_owned(),
+            scale: "full".to_owned(),
+            hardware: sample_hardware(),
+            scenarios: prior_map,
+        };
+
+        let records = vec![
+            ScenarioRecord {
+                id: "query_1hop_traversal".to_owned(),
+                name: "1-Hop Traversal (10k graph)".to_owned(),
+                category: "Traversal & Query".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(5.5, 172_000.0),
+                neo4j: Some(sample_metric(1_350.0, 640.0)),
+                neo4j_note: None,
+            },
+            ScenarioRecord {
+                id: "query_range_index_seek".to_owned(),
+                name: "Range Index Seek age 55..=58 (10k graph)".to_owned(),
+                category: "Traversal & Query".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(12.0, 83_000.0),
+                neo4j: Some(sample_metric(1_600.0, 600.0)),
+                neo4j_note: None,
+            },
+            ScenarioRecord {
+                id: "query_prepared_1hop".to_owned(),
+                name: "Prepared 1-Hop Traversal (10k graph)".to_owned(),
+                category: "Traversal & Query".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(2.1, 470_000.0),
+                neo4j: None,
+                neo4j_note: Some("N/A (embedded prepared API)".to_owned()),
+            },
+            ScenarioRecord {
+                id: "algo_pagerank_10k".to_owned(),
+                name: "PageRank 10 iters (10k graph)".to_owned(),
+                category: "Graph Algorithms".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(4_500.0, 220.0),
+                neo4j: None,
+                neo4j_note: Some("N/A (Neo4j CE has no GDS)".to_owned()),
+            },
+            ScenarioRecord {
+                id: "algo_connected_components_10k".to_owned(),
+                name: "Connected Components (10k graph)".to_owned(),
+                category: "Graph Algorithms".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(3_200.0, 310.0),
+                neo4j: None,
+                neo4j_note: Some("N/A (Neo4j CE has no GDS)".to_owned()),
+            },
+        ];
+
+        let evaluated =
+            evaluate_scenarios(records, Some(&prior), "full", REGRESSION_THRESHOLD_PCT);
+        assert_eq!(evaluated.len(), 5);
+        assert_eq!(evaluated[0].gate, GateStatus::Pass);
+        assert_eq!(evaluated[1].gate, GateStatus::NewBaseline);
+        assert_eq!(evaluated[2].gate, GateStatus::NewBaseline);
+        assert_eq!(evaluated[3].gate, GateStatus::NewBaseline);
+        assert_eq!(evaluated[4].gate, GateStatus::NewBaseline);
+
+        let report = BenchmarkReport {
+            timestamp_utc: "2026-11-29T21:00:00Z".to_owned(),
+            run_label: "full (10k / 100k)".to_owned(),
+            hardware: sample_hardware(),
+            neo4j_status: Neo4jStatus::Available {
+                url: "http://127.0.0.1:7474".to_owned(),
+                version: Some("5.26.33".to_owned()),
+            },
+            baseline_note: None,
+            scenarios: evaluated,
+            regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
+        };
+        assert!(!report.has_regressions());
+        let md = report.render_markdown_section();
+        assert!(md.contains("Range Index Seek age 55..=58 (10k graph)"));
+        assert!(md.contains("Prepared 1-Hop Traversal (10k graph)"));
+        assert!(md.contains("N/A (embedded prepared API)"));
+        assert!(md.contains("Graph Algorithms"));
+        assert!(md.contains("N/A (Neo4j CE has no GDS)"));
+        assert!(md.contains("`1 PASS`, `0 IMPROVED`, `0 REGRESSION`, `4 NEW BASELINE`"));
     }
 }

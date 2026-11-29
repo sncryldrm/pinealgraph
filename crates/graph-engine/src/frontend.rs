@@ -16,6 +16,42 @@ use graph_cypher::ast::{
 };
 use graph_cypher::parse_query;
 
+/// Immutable, lock-free pre-parsed and pre-translated Cypher query reusable across
+/// repeated executions with different [`QueryParams`] bindings without re-lexing or re-parsing.
+#[derive(Debug, Clone)]
+pub struct PreparedQuery {
+    ast: Query,
+    logical: LogicalPlan,
+    explain: bool,
+    profile: bool,
+}
+
+impl PreparedQuery {
+    /// Returns the pre-parsed Cypher AST.
+    #[inline]
+    pub const fn ast(&self) -> &Query {
+        &self.ast
+    }
+
+    /// Returns the pre-translated `LogicalPlan`.
+    #[inline]
+    pub const fn logical_plan(&self) -> &LogicalPlan {
+        &self.logical
+    }
+
+    /// Returns `true` if the query was prefixed with `EXPLAIN`.
+    #[inline]
+    pub const fn is_explain(&self) -> bool {
+        self.explain
+    }
+
+    /// Returns `true` if the query was prefixed with `PROFILE`.
+    #[inline]
+    pub const fn is_profile(&self) -> bool {
+        self.profile
+    }
+}
+
 /// High-level Cypher query engine combining parsing, cardinality-aware planning, and execution
 /// strictly over any `graph_core::GraphStore`.
 #[derive(Debug, Clone, Default)]
@@ -49,6 +85,77 @@ impl QueryEngine {
         self.executor.config()
     }
 
+    /// Parses and translates a Cypher query once into an immutable, reusable [`PreparedQuery`],
+    /// avoiding lexing, parsing, and AST-lowering overhead on repeated invocations.
+    pub fn prepare(&self, cypher: &str) -> Result<PreparedQuery> {
+        let ast = parse_query(cypher)?;
+        let logical = query_to_logical(&ast)?;
+        let explain = ast.explain;
+        let profile = ast.profile;
+        Ok(PreparedQuery {
+            ast,
+            logical,
+            explain,
+            profile,
+        })
+    }
+
+    /// Compiles a [`PreparedQuery`] into an optimized [`PhysicalPlan`] against `store`
+    /// using live cardinality statistics, secondary/range index metadata, and `params`.
+    pub fn explain_prepared<S: GraphStore>(
+        &self,
+        store: &S,
+        prepared: &PreparedQuery,
+        params: &QueryParams,
+    ) -> Result<PhysicalPlan> {
+        self.planner
+            .plan_with_params(store, &prepared.logical, params)
+    }
+
+    /// Plans and executes a [`PreparedQuery`] against `store` with the supplied `params`.
+    ///
+    /// Preserves `EXPLAIN` (returns `"plan"` column without executing mutations) and `PROFILE`
+    /// prefixes embedded in the prepared query.
+    pub fn execute_prepared<S: GraphStore>(
+        &self,
+        store: &mut S,
+        prepared: &PreparedQuery,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        let plan = self
+            .planner
+            .plan_with_params(store, &prepared.logical, params)?;
+
+        if prepared.explain {
+            return Ok(QueryResult {
+                columns: vec!["plan".to_owned()],
+                rows: vec![vec![EvalValue::from(plan.explain())]],
+                stats: ExecutionStats::default(),
+                profile: None,
+            });
+        }
+
+        if prepared.profile {
+            return self.executor.profile_with_params(store, &plan, params);
+        }
+
+        self.executor.execute_with_params(store, &plan, params)
+    }
+
+    /// Plans and executes a [`PreparedQuery`] against `store` with per-operator profiling enabled,
+    /// regardless of whether the query string began with `PROFILE`.
+    pub fn profile_prepared<S: GraphStore>(
+        &self,
+        store: &mut S,
+        prepared: &PreparedQuery,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        let plan = self
+            .planner
+            .plan_with_params(store, &prepared.logical, params)?;
+        self.executor.profile_with_params(store, &plan, params)
+    }
+
     /// Parses a Cypher query string and translates it into a `LogicalPlan`.
     pub fn parse_to_logical(&self, cypher: &str) -> Result<LogicalPlan> {
         let ast = parse_query(cypher)?;
@@ -65,7 +172,7 @@ impl QueryEngine {
     }
 
     /// Parses and compiles a parameterized Cypher query into an optimized `PhysicalPlan`,
-    /// folding known `$param` values into `PropertyIndexSeek` and `LIMIT` pushdown where applicable.
+    /// folding known `$param` values into `PropertyIndexSeek`, `PropertyRangeSeek`, and `LIMIT` pushdown.
     pub fn explain_with_params<S: GraphStore>(
         &self,
         store: &S,
@@ -113,24 +220,8 @@ impl QueryEngine {
         cypher: &str,
         params: &QueryParams,
     ) -> Result<QueryResult> {
-        let ast = parse_query(cypher)?;
-        let logical = query_to_logical(&ast)?;
-        let plan = self.planner.plan_with_params(store, &logical, params)?;
-
-        if ast.explain {
-            return Ok(QueryResult {
-                columns: vec!["plan".to_owned()],
-                rows: vec![vec![EvalValue::from(plan.explain())]],
-                stats: ExecutionStats::default(),
-                profile: None,
-            });
-        }
-
-        if ast.profile {
-            return self.executor.profile_with_params(store, &plan, params);
-        }
-
-        self.executor.execute_with_params(store, &plan, params)
+        let prepared = self.prepare(cypher)?;
+        self.execute_prepared(store, &prepared, params)
     }
 
     /// Parses, plans, and executes a Cypher query with per-operator profiling enabled,
@@ -147,10 +238,8 @@ impl QueryEngine {
         cypher: &str,
         params: &QueryParams,
     ) -> Result<QueryResult> {
-        let ast = parse_query(cypher)?;
-        let logical = query_to_logical(&ast)?;
-        let plan = self.planner.plan_with_params(store, &logical, params)?;
-        self.executor.profile_with_params(store, &plan, params)
+        let prepared = self.prepare(cypher)?;
+        self.profile_prepared(store, &prepared, params)
     }
 }
 
@@ -208,6 +297,7 @@ fn clauses_to_logical_over(
 
         match clause {
             Clause::CreateIndex {
+                kind,
                 label,
                 property,
                 if_not_exists,
@@ -218,12 +308,14 @@ fn clauses_to_logical_over(
                     ));
                 }
                 return Ok(LogicalPlan::CreateIndex {
+                    kind: *kind,
                     label: label.clone(),
                     property: property.clone(),
                     if_not_exists: *if_not_exists,
                 });
             }
             Clause::DropIndex {
+                kind,
                 label,
                 property,
                 if_exists,
@@ -234,6 +326,39 @@ fn clauses_to_logical_over(
                     ));
                 }
                 return Ok(LogicalPlan::DropIndex {
+                    kind: *kind,
+                    label: label.clone(),
+                    property: property.clone(),
+                    if_exists: *if_exists,
+                });
+            }
+            Clause::CreateConstraint {
+                label,
+                property,
+                if_not_exists,
+            } => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "CREATE CONSTRAINT cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::CreateConstraint {
+                    label: label.clone(),
+                    property: property.clone(),
+                    if_not_exists: *if_not_exists,
+                });
+            }
+            Clause::DropConstraint {
+                label,
+                property,
+                if_exists,
+            } => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "DROP CONSTRAINT cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::DropConstraint {
                     label: label.clone(),
                     property: property.clone(),
                     if_exists: *if_exists,
@@ -385,6 +510,37 @@ fn clauses_to_logical_over(
                 plan = LogicalPlan::CallSubquery {
                     input: Box::new(plan),
                     subquery: Box::new(sub_plan),
+                };
+            }
+            Clause::CallProcedure {
+                name,
+                args,
+                yield_items,
+                yield_all,
+                where_clause,
+            } => {
+                let mut converted_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    let pe = convert_expr(arg)?;
+                    reject_agg_and_wildcard(&pe, "CALL procedure arguments")?;
+                    converted_args.push(pe);
+                }
+                let converted_where = match where_clause {
+                    Some(expr) => {
+                        let pe = convert_expr(expr)?;
+                        reject_agg_and_wildcard(&pe, "CALL WHERE clauses")?;
+                        Some(pe)
+                    }
+                    None => None,
+                };
+                plan = LogicalPlan::CallProcedure {
+                    input: Box::new(plan),
+                    name: name.clone(),
+                    args: converted_args,
+                    yield_items: yield_items.clone(),
+                    yield_all: *yield_all,
+                    where_clause: converted_where,
+                    project_output: idx + 1 == total,
                 };
             }
             Clause::Return(ret) => {
@@ -840,6 +996,21 @@ fn convert_expr(expr: &Expr) -> Result<PlanExpr> {
         }
         Expr::ExistsPattern(pat) => Ok(PlanExpr::ExistsPattern(Box::new(convert_pattern(pat)?))),
         Expr::ExistsExpr(inner) => Ok(PlanExpr::ExistsExpr(Box::new(convert_expr(inner)?))),
+        Expr::ExistsSubquery(subquery) => {
+            let lp = query_to_logical(subquery)?;
+            reject_subquery_mutations(&lp, "EXISTS")?;
+            Ok(PlanExpr::ExistsSubquery(Box::new(lp)))
+        }
+        Expr::CountSubquery(subquery) => {
+            let lp = query_to_logical(subquery)?;
+            reject_subquery_mutations(&lp, "COUNT")?;
+            Ok(PlanExpr::CountSubquery(Box::new(lp)))
+        }
+        Expr::CollectSubquery(subquery) => {
+            let lp = query_to_logical(subquery)?;
+            reject_subquery_mutations(&lp, "COLLECT")?;
+            Ok(PlanExpr::CollectSubquery(Box::new(lp)))
+        }
         Expr::FunctionCall {
             name,
             distinct,
@@ -856,5 +1027,45 @@ fn convert_expr(expr: &Expr) -> Result<PlanExpr> {
             })
         }
         Expr::CountStar => Ok(PlanExpr::CountStar),
+    }
+}
+
+fn reject_subquery_mutations(plan: &LogicalPlan, kind: &str) -> Result<()> {
+    if logical_plan_has_mutations(plan) {
+        return Err(GraphError::Planning(format!(
+            "updating clauses are not allowed inside {kind} {{ ... }} subquery expressions"
+        )));
+    }
+    Ok(())
+}
+
+fn logical_plan_has_mutations(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Create { .. }
+        | LogicalPlan::Merge { .. }
+        | LogicalPlan::Set { .. }
+        | LogicalPlan::Remove { .. }
+        | LogicalPlan::Delete { .. }
+        | LogicalPlan::Foreach { .. }
+        | LogicalPlan::CreateIndex { .. }
+        | LogicalPlan::DropIndex { .. }
+        | LogicalPlan::CreateConstraint { .. }
+        | LogicalPlan::DropConstraint { .. } => true,
+
+        LogicalPlan::SingleRow | LogicalPlan::Argument | LogicalPlan::Show(_) => false,
+
+        LogicalPlan::Match { input, .. }
+        | LogicalPlan::OptionalMatch { input, .. }
+        | LogicalPlan::With { input, .. }
+        | LogicalPlan::Unwind { input, .. }
+        | LogicalPlan::CallProcedure { input, .. }
+        | LogicalPlan::Project { input, .. } => logical_plan_has_mutations(input),
+
+        LogicalPlan::CallSubquery { input, subquery } => {
+            logical_plan_has_mutations(input) || logical_plan_has_mutations(subquery)
+        }
+        LogicalPlan::Union { left, right, .. } => {
+            logical_plan_has_mutations(left) || logical_plan_has_mutations(right)
+        }
     }
 }
