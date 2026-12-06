@@ -179,6 +179,14 @@ pub enum TokenKind {
     Require,
     /// `UNIQUE`
     Unique,
+    /// `BEGIN`
+    Begin,
+    /// `COMMIT`
+    Commit,
+    /// `ROLLBACK`
+    Rollback,
+    /// `TRANSACTION`
+    Transaction,
 
     // --- Identifiers, parameters & literals ---
     /// Unquoted or backtick-escaped identifier.
@@ -328,6 +336,10 @@ impl TokenKind {
                 | Self::Constraints
                 | Self::Require
                 | Self::Unique
+                | Self::Begin
+                | Self::Commit
+                | Self::Rollback
+                | Self::Transaction
         )
     }
 }
@@ -403,6 +415,10 @@ impl fmt::Display for TokenKind {
             Self::Constraints => write!(f, "CONSTRAINTS"),
             Self::Require => write!(f, "REQUIRE"),
             Self::Unique => write!(f, "UNIQUE"),
+            Self::Begin => write!(f, "BEGIN"),
+            Self::Commit => write!(f, "COMMIT"),
+            Self::Rollback => write!(f, "ROLLBACK"),
+            Self::Transaction => write!(f, "TRANSACTION"),
             Self::Ident(name) => write!(f, "identifier '{name}'"),
             Self::Param(name) => write!(f, "parameter '${name}'"),
             Self::Int(v) => write!(f, "integer '{v}'"),
@@ -1092,6 +1108,14 @@ fn match_keyword(text: &str) -> Option<TokenKind> {
         Some(TokenKind::Require)
     } else if text.eq_ignore_ascii_case("UNIQUE") {
         Some(TokenKind::Unique)
+    } else if text.eq_ignore_ascii_case("BEGIN") {
+        Some(TokenKind::Begin)
+    } else if text.eq_ignore_ascii_case("COMMIT") {
+        Some(TokenKind::Commit)
+    } else if text.eq_ignore_ascii_case("ROLLBACK") {
+        Some(TokenKind::Rollback)
+    } else if text.eq_ignore_ascii_case("TRANSACTION") {
+        Some(TokenKind::Transaction)
     } else {
         None
     }
@@ -1442,5 +1466,33 @@ mod tests {
         let (line, col, msg) = lex_err("RETURN $`unclosed");
         assert_eq!((line, col), (1, 9));
         assert!(msg.contains("unterminated backtick"));
+    }
+
+    #[test]
+    fn lexes_phase7_transaction_keywords_case_insensitively() {
+        let tokens = lex_ok("begin BEGIN Commit cOmMiT rollback ROLLBACK transaction TrAnSaCtIoN");
+        let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Begin,
+                TokenKind::Begin,
+                TokenKind::Commit,
+                TokenKind::Commit,
+                TokenKind::Rollback,
+                TokenKind::Rollback,
+                TokenKind::Transaction,
+                TokenKind::Transaction,
+                TokenKind::Eof,
+            ]
+        );
+        assert!(TokenKind::Begin.is_keyword());
+        assert!(TokenKind::Commit.is_keyword());
+        assert!(TokenKind::Rollback.is_keyword());
+        assert!(TokenKind::Transaction.is_keyword());
+        assert_eq!(TokenKind::Begin.to_string(), "BEGIN");
+        assert_eq!(TokenKind::Commit.to_string(), "COMMIT");
+        assert_eq!(TokenKind::Rollback.to_string(), "ROLLBACK");
+        assert_eq!(TokenKind::Transaction.to_string(), "TRANSACTION");
     }
 }

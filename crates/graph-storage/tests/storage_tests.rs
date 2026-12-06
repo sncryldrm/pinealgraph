@@ -2267,3 +2267,383 @@ fn wal_rejects_corrupted_unique_constraint_replay() {
         Err(GraphError::WalCorruption { offset, .. }) if offset == constraint_offset
     ));
 }
+
+// ===========================================================================
+// Phase 7 — Explicit ACID Transactions (Undo Log + Deferred WAL Buffer)
+// ===========================================================================
+
+#[test]
+fn tx_rollback_restores_exact_state_and_writes_zero_wal_bytes() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("tx_rollback.wal");
+    let cfg = StorageConfig::persistent(&wal_path, SyncMode::Fsync);
+
+    let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+
+    // Seed pre-transaction state: nodes, edges (including self-loop), exact index, range index, unique constraint.
+    let n0 = ok(store.create_node(
+        vec!["User".to_owned(), "Member".to_owned()],
+        props(&[
+            ("email", PropertyValue::from("alice@example.com")),
+            ("age", PropertyValue::Int(30)),
+            ("bio", PropertyValue::from("original")),
+        ]),
+    ));
+    let n1 = ok(store.create_node(
+        vec!["User".to_owned()],
+        props(&[
+            ("email", PropertyValue::from("bob@example.com")),
+            ("age", PropertyValue::Int(40)),
+        ]),
+    ));
+    let n2 = ok(store.create_node(
+        vec!["Temp".to_owned()],
+        props(&[("tag", PropertyValue::from("keep"))]),
+    ));
+    let e0 = ok(store.create_edge(
+        n0,
+        n1,
+        "KNOWS".to_owned(),
+        props(&[("since", PropertyValue::Int(2020))]),
+    ));
+    let e1 = ok(store.create_edge(
+        n0,
+        n0,
+        "SELF".to_owned(),
+        props(&[("loop", PropertyValue::Bool(true))]),
+    ));
+    ok(GraphStore::create_property_index(&mut store, "User", "bio"));
+    ok(GraphStore::create_range_index(&mut store, "User", "age"));
+    ok(GraphStore::create_unique_constraint(
+        &mut store, "User", "email",
+    ));
+
+    let wal_size_before = ok(std::fs::metadata(&wal_path)).len();
+    assert!(!store.in_transaction());
+
+    // Begin transaction and perform EVERY mutation type!
+    ok(store.begin_transaction());
+    assert!(store.in_transaction());
+
+    // 1. create_node & create_nodes_batch
+    let tx_n3 = ok(store.create_node(
+        vec!["User".to_owned()],
+        props(&[
+            ("email", PropertyValue::from("carol@example.com")),
+            ("age", PropertyValue::Int(35)),
+        ]),
+    ));
+    assert_eq!(tx_n3, NodeId::new(3));
+    let batch_nodes = ok(store.create_nodes_batch(vec![
+        (
+            vec!["User".to_owned()],
+            props(&[
+                ("email", PropertyValue::from("dave@example.com")),
+                ("age", PropertyValue::Int(45)),
+            ]),
+        ),
+        (
+            vec!["Temp".to_owned()],
+            props(&[("tag", PropertyValue::from("tx-batch"))]),
+        ),
+    ]));
+    assert_eq!(batch_nodes, vec![NodeId::new(4), NodeId::new(5)]);
+
+    // 2. create_edge & create_edges_batch
+    let tx_e2 = ok(store.create_edge(
+        n1,
+        tx_n3,
+        "KNOWS".to_owned(),
+        props(&[("since", PropertyValue::Int(2025))]),
+    ));
+    let batch_edges = ok(store.create_edges_batch(vec![
+        (tx_n3, batch_nodes[0], "FOLLOWS".to_owned(), PropertyMap::new()),
+        (batch_nodes[0], n0, "FOLLOWS".to_owned(), PropertyMap::new()),
+    ]));
+    assert_eq!(batch_edges.len(), 2);
+
+    // 3. Node property & label updates
+    ok(store.set_node_property(n0, "age".to_owned(), PropertyValue::Int(99)));
+    ok(store.set_node_properties(
+        n1,
+        vec![
+            ("age".to_owned(), PropertyValue::Int(41)),
+            ("extra".to_owned(), PropertyValue::from("yes")),
+        ],
+    ));
+    ok(store.remove_node_property(n0, "bio"));
+    ok(store.add_node_label(n1, "Admin".to_owned()));
+    ok(store.remove_node_label(n0, "Member"));
+
+    // 4. Edge property updates
+    ok(store.set_edge_property(e0, "since".to_owned(), PropertyValue::Int(1999)));
+    ok(store.set_edge_properties(
+        tx_e2,
+        vec![
+            ("since".to_owned(), PropertyValue::Int(2026)),
+            ("weight".to_owned(), PropertyValue::Float(2.5)),
+        ],
+    ));
+    ok(store.remove_edge_property(e0, "since"));
+
+    // 5. Deletions: delete_edge, delete_node, detach_delete_node (with self-loop!)
+    ok(store.delete_edge(batch_edges[1]));
+    ok(store.delete_node(n2));
+    ok(store.detach_delete_node(n0));
+
+    // 6. DDL inside transaction: create/drop exact index, range index, unique constraint
+    assert!(ok(GraphStore::drop_property_index(&mut store, "User", "bio")));
+    ok(GraphStore::create_property_index(&mut store, "Temp", "tag"));
+    assert!(ok(GraphStore::drop_range_index(&mut store, "User", "age")));
+    ok(GraphStore::create_range_index(&mut store, "User", "extra"));
+    assert!(ok(GraphStore::drop_unique_constraint(
+        &mut store, "User", "email"
+    )));
+    ok(GraphStore::create_unique_constraint(
+        &mut store, "Temp", "tag",
+    ));
+
+    // Read-your-own-writes inside the transaction sees all uncommitted mutations!
+    assert!(store.get_node(n0).is_none());
+    assert!(store.get_node(n2).is_none());
+    assert!(store.get_node(tx_n3).is_some());
+    assert!(store.has_property_index("Temp", "tag"));
+    assert!(!store.has_property_index("User", "bio"));
+    assert!(!store.has_range_index("User", "age"));
+    assert!(store.has_unique_constraint("Temp", "tag"));
+    assert!(!store.has_unique_constraint("User", "email"));
+
+    // ZERO uncommitted bytes may have touched the WAL file!
+    assert_eq!(ok(std::fs::metadata(&wal_path)).len(), wal_size_before);
+
+    // Rollback!
+    ok(store.rollback_transaction());
+    assert!(!store.in_transaction());
+
+    // WAL file STILL has exact pre-transaction byte length.
+    assert_eq!(ok(std::fs::metadata(&wal_path)).len(), wal_size_before);
+
+    // Verify 100% identical in-memory state!
+    assert_eq!(store.node_count(), 3);
+    assert_eq!(store.edge_count(), 2);
+    assert!(store.get_node(tx_n3).is_none());
+    assert!(store.get_node(batch_nodes[0]).is_none());
+    assert!(store.get_node(batch_nodes[1]).is_none());
+    assert!(store.get_edge(tx_e2).is_none());
+
+    let restored_n0 = match store.get_node(n0) {
+        Some(n) => n,
+        None => panic!("n0 should be restored after rollback"),
+    };
+    assert_eq!(
+        restored_n0.labels,
+        vec!["User".to_owned(), "Member".to_owned()]
+    );
+    assert_eq!(
+        restored_n0.property("email"),
+        Some(&PropertyValue::from("alice@example.com"))
+    );
+    assert_eq!(restored_n0.property("age"), Some(&PropertyValue::Int(30)));
+    assert_eq!(
+        restored_n0.property("bio"),
+        Some(&PropertyValue::from("original"))
+    );
+
+    let restored_n1 = match store.get_node(n1) {
+        Some(n) => n,
+        None => panic!("n1 should exist after rollback"),
+    };
+    assert_eq!(restored_n1.labels, vec!["User".to_owned()]);
+    assert_eq!(restored_n1.property("age"), Some(&PropertyValue::Int(40)));
+    assert_eq!(restored_n1.property("extra"), None);
+
+    assert!(store.get_node(n2).is_some());
+    assert_eq!(
+        store.get_edge(e0).and_then(|e| e.property("since")),
+        Some(&PropertyValue::Int(2020))
+    );
+    assert_eq!(
+        store.get_edge(e1).and_then(|e| e.property("loop")),
+        Some(&PropertyValue::Bool(true))
+    );
+    assert_eq!(store.degree(n0, Direction::Outgoing), 2);
+    assert_eq!(store.degree(n0, Direction::Incoming), 1);
+    assert_eq!(store.degree(n0, Direction::Both), 2); // self-loop counted once!
+    assert_eq!(store.degree(n1, Direction::Incoming), 1);
+
+    // Indexes & constraints restored cleanly!
+    assert!(store.has_property_index("User", "bio"));
+    assert!(!store.has_property_index("Temp", "tag"));
+    assert!(store.has_range_index("User", "age"));
+    assert!(!store.has_range_index("User", "extra"));
+    assert!(store.has_unique_constraint("User", "email"));
+    assert!(!store.has_unique_constraint("Temp", "tag"));
+
+    assert_eq!(
+        collect_by_property(&store, "User", "bio", &PropertyValue::from("original")),
+        BTreeSet::from([n0])
+    );
+    assert_eq!(
+        collect_by_range(
+            &store,
+            "User",
+            "age",
+            Bound::Included(&PropertyValue::Int(25)),
+            Bound::Included(&PropertyValue::Int(45)),
+        ),
+        BTreeSet::from([n0, n1])
+    );
+    // Restored uniqueness constraint still rejects duplicate emails!
+    assert!(matches!(
+        store.create_node(
+            vec!["User".to_owned()],
+            props(&[("email", PropertyValue::from("alice@example.com"))]),
+        ),
+        Err(GraphError::ConstraintViolation { .. })
+    ));
+
+    // Monotonic IDs reverted cleanly to pre-tx high-water marks (3 and 2) AND WAL replay matches!
+    let post_n = ok(store.create_node(
+        vec!["User".to_owned()],
+        props(&[
+            ("email", PropertyValue::from("fresh@example.com")),
+            ("age", PropertyValue::Int(28)),
+        ]),
+    ));
+    assert_eq!(post_n, NodeId::new(3));
+    let post_e = ok(store.create_edge(post_n, n0, "KNOWS".to_owned(), PropertyMap::new()));
+    assert_eq!(post_e, EdgeId::new(2));
+    drop(store);
+
+    let reopened = ok(InMemoryGraphStore::open(cfg));
+    assert_eq!(reopened.node_count(), 4);
+    assert_eq!(reopened.edge_count(), 3);
+    assert!(reopened.get_node(post_n).is_some());
+    assert!(reopened.get_edge(post_e).is_some());
+    assert!(reopened.has_property_index("User", "bio"));
+    assert!(reopened.has_range_index("User", "age"));
+    assert!(reopened.has_unique_constraint("User", "email"));
+}
+
+#[test]
+fn tx_commit_persists_atomically_in_fsync_and_buffered_modes() {
+    for mode in [SyncMode::Fsync, SyncMode::Buffered] {
+        let dir = ok(TempDir::new());
+        let wal_path = dir.path().join(format!("tx_commit_{mode:?}.wal"));
+        let cfg = StorageConfig::persistent(&wal_path, mode);
+
+        let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+        let base_wal_size = ok(std::fs::metadata(&wal_path)).len();
+
+        ok(store.begin_transaction());
+        let n0 = ok(store.create_node(
+            vec!["Item".to_owned()],
+            props(&[
+                ("sku", PropertyValue::from("SKU-1")),
+                ("price", PropertyValue::Int(100)),
+            ]),
+        ));
+        let n1 = ok(store.create_node(
+            vec!["Item".to_owned()],
+            props(&[
+                ("sku", PropertyValue::from("SKU-2")),
+                ("price", PropertyValue::Int(200)),
+            ]),
+        ));
+        let e0 = ok(store.create_edge(
+            n0,
+            n1,
+            "RELATED".to_owned(),
+            props(&[("w", PropertyValue::Float(0.75))]),
+        ));
+        ok(store.set_node_property(n0, "price".to_owned(), PropertyValue::Int(125)));
+        ok(GraphStore::create_property_index(&mut store, "Item", "sku"));
+        ok(GraphStore::create_range_index(&mut store, "Item", "price"));
+        ok(GraphStore::create_unique_constraint(
+            &mut store, "Item", "sku",
+        ));
+
+        // Still zero bytes written before COMMIT!
+        assert_eq!(ok(std::fs::metadata(&wal_path)).len(), base_wal_size);
+
+        ok(store.commit_transaction());
+        assert!(!store.in_transaction());
+        if mode == SyncMode::Buffered {
+            ok(store.flush());
+        }
+        assert!(ok(std::fs::metadata(&wal_path)).len() > base_wal_size);
+        drop(store);
+
+        let reopened = ok(InMemoryGraphStore::open(cfg));
+        assert_eq!(reopened.node_count(), 2);
+        assert_eq!(reopened.edge_count(), 1);
+        assert_eq!(
+            reopened.get_node(n0).and_then(|n| n.property("price")),
+            Some(&PropertyValue::Int(125))
+        );
+        assert_eq!(
+            reopened.get_edge(e0).and_then(|e| e.property("w")),
+            Some(&PropertyValue::Float(0.75))
+        );
+        assert!(reopened.has_property_index("Item", "sku"));
+        assert!(reopened.has_range_index("Item", "price"));
+        assert!(reopened.has_unique_constraint("Item", "sku"));
+        assert_eq!(
+            collect_by_range(
+                &reopened,
+                "Item",
+                "price",
+                Bound::Included(&PropertyValue::Int(120)),
+                Bound::Included(&PropertyValue::Int(250)),
+            ),
+            BTreeSet::from([n0, n1])
+        );
+    }
+}
+
+#[test]
+fn tx_lifecycle_errors_and_compact_wal_guard() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("tx_errors.wal");
+    let mut store = ok(InMemoryGraphStore::open(StorageConfig::persistent(
+        &wal_path,
+        SyncMode::Fsync,
+    )));
+
+    // COMMIT / ROLLBACK without active transaction -> TransactionError.
+    assert!(matches!(
+        store.commit_transaction(),
+        Err(GraphError::TransactionError(_))
+    ));
+    assert!(matches!(
+        store.rollback_transaction(),
+        Err(GraphError::TransactionError(_))
+    ));
+
+    // Nested BEGIN -> TransactionError while preserving active transaction.
+    ok(store.begin_transaction());
+    assert!(matches!(
+        store.begin_transaction(),
+        Err(GraphError::TransactionError(_))
+    ));
+    assert!(store.in_transaction());
+
+    // compact_wal() while in_transaction() -> TransactionError (persistent AND in-memory).
+    assert!(matches!(
+        store.compact_wal(),
+        Err(GraphError::TransactionError(_))
+    ));
+
+    let mut mem = InMemoryGraphStore::new_in_memory();
+    ok(mem.begin_transaction());
+    assert!(matches!(
+        mem.compact_wal(),
+        Err(GraphError::TransactionError(_))
+    ));
+    ok(mem.rollback_transaction());
+
+    // After commit/rollback, compact_wal() works normally again.
+    ok(store.rollback_transaction());
+    assert!(!store.in_transaction());
+    let _ = ok(store.compact_wal());
+}

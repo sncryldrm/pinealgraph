@@ -154,9 +154,9 @@
     return cell.display || "";
   }
 
-  // --- Quick Cypher Presets (7 Graph Analytics & Phase 6 + 15 Core/Advanced Presets = 22 total) ---
+  // --- Quick Cypher Presets (9 Graph Analytics & Phase 6/7 + 15 Core/Advanced Presets = 24 total) ---
   const CYPHER_PRESETS = [
-    // --- Graph Analytics & Phase 6 ---
+    // --- Graph Analytics & Phase 6/7 ---
     {
       section: "analytics",
       title: "PageRank (Sizing)",
@@ -212,6 +212,22 @@
       desc: "Live graph, index, range index & constraint counts via db.stats()",
       mode: "query",
       cypher: "CALL db.stats() YIELD *",
+    },
+    {
+      section: "analytics",
+      title: "Vector Similarity",
+      tag: "VECTOR",
+      desc: "Score people with cosineSimilarity & euclideanDistance on 2D feature vectors",
+      mode: "query",
+      cypher: "MATCH (p:Person)\nWITH p, [toFloat(coalesce(p.born, 1980)) / 2000.0, coalesce(p.score, 85.0) / 100.0] AS vec\nRETURN p.name, round(cosineSimilarity(vec, [0.98, 0.96]), 4) AS cos_sim,\n       round(euclideanDistance(vec, [0.98, 0.96]), 4) AS dist\nORDER BY cos_sim DESC\nLIMIT 6",
+    },
+    {
+      section: "analytics",
+      title: "ACID Rollback",
+      tag: "ACID",
+      desc: "Atomic BEGIN / CREATE / ROLLBACK leaves zero ghost nodes on disk or memory",
+      mode: "query",
+      cypher: "BEGIN;\nCREATE (tmp:Person {name: 'TxGhost', score: 99.0});\nROLLBACK;\nMATCH (p:Person {name: 'TxGhost'}) RETURN count(p) AS ghosts_after_rollback",
     },
 
     // --- Core & Advanced Cypher (15) ---
@@ -324,9 +340,9 @@
     },
   ];
 
-  // --- Searchable Cypher Reference (68 Keywords · 11 Aggregations · 54 Functions · 10 Procedures = 143) ---
+  // --- Searchable Cypher Reference (72 Keywords · 11 Aggregations · 57 Functions · 11 Procedures = 151) ---
   const CYPHER_REFERENCE = [
-    // --- 68 Cypher Keywords ---
+    // --- 72 Cypher Keywords ---
     { kind: "keyword", name: "MATCH", group: "Read Clause", desc: "Match graph patterns of nodes and relationships.", snippet: "MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN p, f LIMIT 20", readOnly: true },
     { kind: "keyword", name: "OPTIONAL", group: "Read Clause", desc: "Left-outer pattern match preserving unmatched rows as null (OPTIONAL MATCH).", snippet: "MATCH (p:Person) OPTIONAL MATCH (p)-[:DIRECTED]->(m:Movie) RETURN p.name, m.title", readOnly: true },
     { kind: "keyword", name: "WHERE", group: "Filter Clause", desc: "Filter matched patterns, WITH pipelines, or list comprehensions.", snippet: "MATCH (p:Person) WHERE p.score >= 95.0 RETURN p.name, p.score", readOnly: true },
@@ -395,6 +411,10 @@
     { kind: "keyword", name: "CONSTRAINTS", group: "Introspection", desc: "List all active uniqueness constraints (SHOW CONSTRAINTS).", snippet: "SHOW CONSTRAINTS", readOnly: true },
     { kind: "keyword", name: "REQUIRE", group: "Constraint DDL", desc: "Specifies the target property in CREATE/DROP CONSTRAINT.", snippet: "CREATE CONSTRAINT IF NOT EXISTS FOR (c:City) REQUIRE c.name IS UNIQUE", readOnly: false },
     { kind: "keyword", name: "UNIQUE", group: "Constraint DDL", desc: "Enforces O(1) uniqueness for non-null property values (IS UNIQUE).", snippet: "DROP CONSTRAINT IF EXISTS FOR (c:City) REQUIRE c.name IS UNIQUE", readOnly: false },
+    { kind: "keyword", name: "BEGIN", group: "Transaction", desc: "Starts an explicit ACID transaction with undo logging and deferred WAL writes.", snippet: "BEGIN;\nCREATE (tmp:Note {title: 'tx'});\nROLLBACK", readOnly: false },
+    { kind: "keyword", name: "COMMIT", group: "Transaction", desc: "Atomically flushes all deferred transaction mutations to WAL and clears the undo log.", snippet: "BEGIN;\nCREATE (n:Note {title: 'committed'});\nCOMMIT", readOnly: false },
+    { kind: "keyword", name: "ROLLBACK", group: "Transaction", desc: "Reverts all mutations in the active transaction and writes zero WAL bytes.", snippet: "BEGIN;\nCREATE (tmp:Note {title: 'reverted'});\nROLLBACK", readOnly: false },
+    { kind: "keyword", name: "TRANSACTION", group: "Transaction", desc: "Optional keyword accepted after BEGIN, COMMIT, or ROLLBACK.", snippet: "BEGIN TRANSACTION;\nROLLBACK TRANSACTION", readOnly: false },
 
     // --- 11 Aggregations ---
     { kind: "aggregation", name: "COUNT(*)", group: "Aggregate", desc: "Counts all rows in each group including nulls.", snippet: "MATCH (p:Person) RETURN count(*) AS total_people", readOnly: true },
@@ -409,7 +429,7 @@
     { kind: "aggregation", name: "percentileDisc([DISTINCT] expr, p)", group: "Statistics", desc: "Nearest-rank discrete percentile for p in [0.0, 1.0].", snippet: "MATCH (p:Person) RETURN percentileDisc(p.score, 0.5) AS median_disc, percentileDisc(p.score, 0.9) AS p90", readOnly: true },
     { kind: "aggregation", name: "percentileCont([DISTINCT] expr, p)", group: "Statistics", desc: "Linearly interpolated continuous percentile for p in [0.0, 1.0].", snippet: "MATCH (p:Person) RETURN percentileCont(p.score, 0.5) AS median_cont", readOnly: true },
 
-    // --- 54 Built-in Functions ---
+    // --- 57 Built-in Functions ---
     // Entity & Metadata (6)
     { kind: "function", name: "id(entity)", group: "Entity", desc: "Returns the dense u64 numeric ID of a node or relationship.", snippet: "MATCH (p:Person) RETURN id(p) AS id, p.name LIMIT 8", readOnly: true },
     { kind: "function", name: "elementId(entity)", group: "Entity", desc: "Returns canonical string element identifier ('node:N' or 'rel:N').", snippet: "MATCH (p:Person) RETURN elementId(p) AS eid, p.name LIMIT 5", readOnly: true },
@@ -470,13 +490,18 @@
     { kind: "function", name: "timestamp()", group: "Time", desc: "Current Unix epoch time in milliseconds.", snippet: "RETURN timestamp() AS now_ms", readOnly: true },
     { kind: "function", name: "randomUUID()", group: "Utility", desc: "Generates an RFC-4122 version-4 UUID string.", snippet: "RETURN randomUUID() AS uuid", readOnly: true },
     { kind: "function", name: "date([isoString])", group: "Time", desc: "Returns today's UTC ISO-8601 date (YYYY-MM-DD) or validates a Gregorian date string.", snippet: "RETURN date() AS today, date('2026-11-29') AS parsed", readOnly: true },
+    // Vector Similarity (3)
+    { kind: "function", name: "cosineSimilarity(v1, v2)", group: "Vector", desc: "Cosine similarity between two equal-length numeric vectors (returns 0.0 for zero vectors).", snippet: "RETURN round(cosineSimilarity([1.0, 0.0], [0.8, 0.6]), 4) AS cos_sim", readOnly: true },
+    { kind: "function", name: "euclideanDistance(v1, v2)", group: "Vector", desc: "Euclidean (L2) distance between two equal-length numeric vectors.", snippet: "RETURN euclideanDistance([0, 0], [3, 4]) AS l2_dist", readOnly: true },
+    { kind: "function", name: "dotProduct(v1, v2)", group: "Vector", desc: "Inner (dot) product of two equal-length numeric vectors.", snippet: "RETURN dotProduct([1, 2, 3], [4, 5, 6]) AS dot", readOnly: true },
 
-    // --- 10 Built-in CALL Procedures ---
+    // --- 11 Built-in CALL Procedures ---
     { kind: "procedure", name: "algo.pageRank([label, relType, iters, damping])", group: "Graph Algorithm", desc: "Iterative PageRank centrality with dangling-node conservation. Yields: node, score.", snippet: "CALL algo.pageRank(null, null, 20, 0.85) YIELD node, score RETURN node, score ORDER BY score DESC", readOnly: true },
     { kind: "procedure", name: "algo.connectedComponents([label, relType])", group: "Graph Algorithm", desc: "Weakly connected components via union-find with deterministic 0..k cluster IDs. Yields: node, componentId.", snippet: "CALL algo.connectedComponents() YIELD node, componentId RETURN node, componentId ORDER BY componentId", readOnly: true },
     { kind: "procedure", name: "algo.dijkstra(src, dst [, weight, rel, dir])", group: "Graph Algorithm", desc: "Minimum-cost weighted shortest path via Dijkstra's algorithm. Yields: path, totalCost.", snippet: "MATCH (a:Person {name: 'Ada Lovelace'}), (b:Person {name: 'Christopher Nolan'}) CALL algo.dijkstra(a, b, 'weight', 'KNOWS', 'BOTH') YIELD path, totalCost RETURN path, totalCost", readOnly: true },
     { kind: "procedure", name: "algo.triangleCount([label, relType])", group: "Graph Algorithm", desc: "Counts undirected triangles per node via degree-oriented intersection. Yields: node, triangles.", snippet: "CALL algo.triangleCount() YIELD node, triangles WHERE triangles > 0 RETURN node, triangles ORDER BY triangles DESC", readOnly: true },
     { kind: "procedure", name: "algo.degree([label, direction])", group: "Graph Algorithm", desc: "Computes incoming, outgoing, and total degree per node. Yields: node, inDegree, outDegree, totalDegree.", snippet: "CALL algo.degree('Person', 'BOTH') YIELD node, inDegree, outDegree, totalDegree RETURN node.name, inDegree, outDegree, totalDegree ORDER BY totalDegree DESC", readOnly: true },
+    { kind: "procedure", name: "algo.knn(label, embeddingProp, queryVec, k [, metric])", group: "Graph Algorithm", desc: "Exact top-k nearest neighbors over numeric list embeddings ('cosine' or 'euclidean'). Yields: node, score.", snippet: "CALL algo.knn('Doc', 'embedding', [1.0, 0.0, 0.0], 5, 'cosine') YIELD node, score RETURN node, score", readOnly: true },
     { kind: "procedure", name: "db.stats()", group: "Introspection", desc: "Live store node, edge, label, relationship type, index, range index, and constraint counts.", snippet: "CALL db.stats() YIELD *", readOnly: true },
     { kind: "procedure", name: "db.labels()", group: "Introspection", desc: "Lists all live node labels with counts. Yields: label, count.", snippet: "CALL db.labels() YIELD label, count RETURN label, count ORDER BY count DESC", readOnly: true },
     { kind: "procedure", name: "db.relationshipTypes()", group: "Introspection", desc: "Lists all live relationship types with counts. Yields: relationshipType, count.", snippet: "CALL db.relationshipTypes() YIELD relationshipType, count RETURN relationshipType, count ORDER BY count DESC", readOnly: true },
@@ -3417,7 +3442,7 @@
       );
     });
 
-    el.refSummary.textContent = `Showing ${filtered.length} of ${CYPHER_REFERENCE.length} entries · 68 Keywords · 11 Aggregations · 54 Functions · 10 Procedures`;
+    el.refSummary.textContent = `Showing ${filtered.length} of ${CYPHER_REFERENCE.length} entries · 72 Keywords · 11 Aggregations · 57 Functions · 11 Procedures`;
     if (filtered.length === 0) {
       el.refList.innerHTML = `<div class="panel-placeholder" style="grid-column:1/-1;">No matching Cypher keywords, aggregations, functions, or procedures for &ldquo;${escapeHtml(q)}&rdquo;.</div>`;
       return;

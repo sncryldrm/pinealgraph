@@ -70,6 +70,10 @@ pub enum GraphError {
     /// Expression or property type mismatch.
     #[error("type error: {0}")]
     TypeError(String),
+
+    /// Explicit transaction lifecycle or state error.
+    #[error("transaction error: {0}")]
+    TransactionError(String),
 }
 
 /// Convenience `Result` alias parameterized by `GraphError`.

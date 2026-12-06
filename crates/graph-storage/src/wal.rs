@@ -769,7 +769,34 @@ impl WalWriter {
         Ok(())
     }
 
+    /// Writes a batch of owned [`WalRecord`]s in order into the WAL, flushing and syncing once
+    /// at the end when `SyncMode::Fsync` is enabled.
+    pub(crate) fn append_records_atomic(&mut self, records: &[WalRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for record in records {
+            self.encode_buf.clear();
+            encode_record(record, &mut self.encode_buf)?;
+            self.write_encoded_frame_nosync()?;
+        }
+        if self.sync_mode == SyncMode::Fsync {
+            self.writer.flush()?;
+            self.writer.get_ref().sync_data()?;
+        }
+        Ok(())
+    }
+
     fn write_encoded_frame(&mut self) -> Result<()> {
+        self.write_encoded_frame_nosync()?;
+        if self.sync_mode == SyncMode::Fsync {
+            self.writer.flush()?;
+            self.writer.get_ref().sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn write_encoded_frame_nosync(&mut self) -> Result<()> {
         let payload_len = u32::try_from(self.encode_buf.len()).map_err(|_| {
             GraphError::Serialization("WAL payload exceeds u32 length limit".to_owned())
         })?;
@@ -786,11 +813,6 @@ impl WalWriter {
 
         self.writer.write_all(&frame_hdr)?;
         self.writer.write_all(&self.encode_buf)?;
-
-        if self.sync_mode == SyncMode::Fsync {
-            self.writer.flush()?;
-            self.writer.get_ref().sync_data()?;
-        }
         Ok(())
     }
 }

@@ -8,7 +8,10 @@ use graph_bench::report::{
     append_markdown_log, evaluate_scenarios, load_baseline, save_baseline,
     select_matching_baseline, should_save_baseline, BaselineSaveDecision, BenchmarkReport,
 };
-use graph_bench::scenarios::run_all_scenarios;
+use graph_bench::rust_http::{
+    RustHttpClient, RustHttpConfig, RustHttpStatus, RUST_HTTP_DEFAULT_URL,
+};
+use graph_bench::scenarios::{attach_rust_http_metrics, run_all_scenarios};
 use graph_bench::stats::REGRESSION_THRESHOLD_PCT;
 use graph_bench::workload::{SyntheticGraph, WorkloadConfig, WorkloadScale};
 use std::collections::BTreeMap;
@@ -37,6 +40,14 @@ struct Cli {
     /// Neo4j password for HTTP Basic authentication.
     #[arg(long, default_value = "benchmarkpass")]
     neo4j_pass: String,
+
+    /// Run apples-to-apples Docker HTTP comparison against containerized `rust-graph-db` (`graph-studio`, durable WAL `fsync=on`).
+    #[arg(long)]
+    compare_docker_http: bool,
+
+    /// Containerized `rust-graph-db` HTTP endpoint URL.
+    #[arg(long, default_value = RUST_HTTP_DEFAULT_URL)]
+    rust_http_url: String,
 
     /// Run scaled-down smoke suite (1k / 5k) instead of the full 10k / 100k suite.
     #[arg(long)]
@@ -90,6 +101,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         large_graph.edges.len()
     );
 
+    let (rust_http_status, rust_http_metrics) = if cli.compare_docker_http {
+        let http_cfg = RustHttpConfig {
+            url: cli.rust_http_url.clone(),
+            ..RustHttpConfig::default()
+        };
+        let client = RustHttpClient::new(http_cfg);
+        client.run_suite(&workload_cfg, &small_graph, &large_graph)
+    } else {
+        (RustHttpStatus::NotRequested, BTreeMap::new())
+    };
+
     let (neo4j_status, neo4j_metrics) = if cli.compare_neo4j {
         let neo_cfg = Neo4jConfig {
             url: cli.neo4j_url.clone(),
@@ -103,7 +125,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         (Neo4jStatus::NotRequested, BTreeMap::new())
     };
 
-    let records = run_all_scenarios(&workload_cfg, &small_graph, &large_graph, &neo4j_metrics)?;
+    let mut records =
+        run_all_scenarios(&workload_cfg, &small_graph, &large_graph, &neo4j_metrics)?;
+    if cli.compare_docker_http {
+        attach_rust_http_metrics(&mut records, &rust_http_metrics);
+    }
     let prior_baseline = load_baseline(&cli.baseline_path)?;
     let (_, mismatch_notice) = select_matching_baseline(prior_baseline.as_ref(), scale.key());
     if let Some(note) = &mismatch_notice {
@@ -122,6 +148,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         run_label: scale.label().to_owned(),
         hardware,
         neo4j_status,
+        rust_http_status,
         baseline_note: mismatch_notice,
         scenarios: evaluated,
         regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
@@ -180,6 +207,8 @@ mod tests {
             assert_eq!(cli.neo4j_url, "http://127.0.0.1:7474");
             assert_eq!(cli.neo4j_user, "neo4j");
             assert_eq!(cli.neo4j_pass, "benchmarkpass");
+            assert!(!cli.compare_docker_http);
+            assert_eq!(cli.rust_http_url, "http://127.0.0.1:7476");
             assert!(!cli.quick);
             assert_eq!(cli.baseline_path, PathBuf::from("benchmarks/baseline.json"));
             assert_eq!(cli.log_path, PathBuf::from("benchmarks/BENCHMARK_LOG.md"));
@@ -196,6 +225,9 @@ mod tests {
             "admin",
             "--neo4j-pass",
             "secret",
+            "--compare-docker-http",
+            "--rust-http-url",
+            "http://localhost:17476",
             "--quick",
             "--baseline-path",
             "tmp/base.json",
@@ -210,6 +242,8 @@ mod tests {
             assert_eq!(cli.neo4j_url, "http://localhost:17474");
             assert_eq!(cli.neo4j_user, "admin");
             assert_eq!(cli.neo4j_pass, "secret");
+            assert!(cli.compare_docker_http);
+            assert_eq!(cli.rust_http_url, "http://localhost:17476");
             assert!(cli.quick);
             assert_eq!(cli.baseline_path, PathBuf::from("tmp/base.json"));
             assert_eq!(cli.log_path, PathBuf::from("tmp/log.md"));

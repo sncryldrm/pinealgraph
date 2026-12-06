@@ -1530,6 +1530,8 @@ fn executes_all_phase6_analytics_procedures_and_subquery_presets() {
         "SHOW CONSTRAINTS",
         "MATCH (p:Person) WHERE EXISTS { (p)-[:BUILT]->(:Technology) } RETURN p.name",
         "RETURN toStringOrNull(42) AS ok, toStringOrNull([1, 2]) AS bad, randomUUID() AS uuid, date() AS today, date('2026-11-29') AS parsed",
+        "MATCH (p:Person) WITH p, [toFloat(coalesce(p.born, 1980)) / 2000.0, coalesce(p.score, 85.0) / 100.0] AS vec RETURN p.name, round(cosineSimilarity(vec, [0.98, 0.96]), 4) AS cos_sim, round(euclideanDistance(vec, [0.98, 0.96]), 4) AS dist, dotProduct([1, 2], [3, 4]) AS dp ORDER BY cos_sim DESC LIMIT 6",
+        "BEGIN; CREATE (tmp:Person {name: 'TxGhost', score: 99.0}); ROLLBACK; MATCH (p:Person {name: 'TxGhost'}) RETURN count(p) AS ghosts_after_rollback",
     ];
     for cypher in extra_queries {
         let resp = ok(
@@ -1545,7 +1547,7 @@ fn executes_all_phase6_analytics_procedures_and_subquery_presets() {
 }
 
 #[test]
-fn verifies_v3_ui_assets_143_cypher_reference_counts_and_zero_cdn() {
+fn verifies_v3_ui_assets_151_cypher_reference_counts_and_zero_cdn() {
     let server = spawn_test_server(workspace_baseline_path());
     let base = server.base_url();
 
@@ -1578,11 +1580,11 @@ fn verifies_v3_ui_assets_143_cypher_reference_counts_and_zero_cdn() {
         "id=\"btn-clear-overlay\"",
         "rows=\"4\"",
         "data-ref-cat=\"procedure\"",
-        "All (143)",
-        "Keywords (68)",
+        "All (151)",
+        "Keywords (72)",
         "Aggregations (11)",
-        "Functions (54)",
-        "Procedures (10)",
+        "Functions (57)",
+        "Procedures (11)",
     ] {
         assert!(html.contains(token), "missing v3 HTML token `{token}`");
     }
@@ -1617,11 +1619,15 @@ fn verifies_v3_ui_assets_143_cypher_reference_counts_and_zero_cdn() {
         "Range Seek EXPLAIN",
         "Subquery COUNT { }",
         "DB Stats (CALL)",
+        "Vector Similarity",
+        "ACID Rollback",
+        "algo.knn",
+        "72 Keywords · 11 Aggregations · 57 Functions · 11 Procedures",
     ] {
         assert!(js.contains(token), "missing v3 JS symbol `{token}`");
     }
 
-    // 5. Verify exact CYPHER_REFERENCE entry counts: 68 keywords + 11 agg + 54 funcs + 10 procs = 143
+    // 5. Verify exact CYPHER_REFERENCE entry counts: 72 keywords + 11 agg + 57 funcs + 11 procs = 151
     let ref_start = ok(
         js.find("const CYPHER_REFERENCE = [")
             .ok_or("CYPHER_REFERENCE start not found"),
@@ -1642,11 +1648,11 @@ fn verifies_v3_ui_assets_143_cypher_reference_counts_and_zero_cdn() {
     let proc_count = ref_block.matches("kind: \"procedure\"").count();
     let total = kw_count + agg_count + fn_count + proc_count;
 
-    assert_eq!(kw_count, 68, "expected 68 keywords in CYPHER_REFERENCE");
+    assert_eq!(kw_count, 72, "expected 72 keywords in CYPHER_REFERENCE");
     assert_eq!(agg_count, 11, "expected 11 aggregations in CYPHER_REFERENCE");
-    assert_eq!(fn_count, 54, "expected 54 functions in CYPHER_REFERENCE");
-    assert_eq!(proc_count, 10, "expected 10 procedures in CYPHER_REFERENCE");
-    assert_eq!(total, 143, "expected 143 total entries in CYPHER_REFERENCE");
+    assert_eq!(fn_count, 57, "expected 57 functions in CYPHER_REFERENCE");
+    assert_eq!(proc_count, 11, "expected 11 procedures in CYPHER_REFERENCE");
+    assert_eq!(total, 151, "expected 151 total entries in CYPHER_REFERENCE");
 
     server.shutdown();
 }

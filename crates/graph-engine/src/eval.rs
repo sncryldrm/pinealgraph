@@ -3043,6 +3043,47 @@ fn eval_function<S: GraphStore>(
             }
         }
 
+        // --- Vector Similarity Functions ---
+        "cosinesimilarity" => {
+            expect_arity("cosineSimilarity", args, 2)?;
+            eval_vector_binary(store, row, &args[0], &args[1], "cosineSimilarity", ctx, |a, b| {
+                let mut dot = 0.0_f64;
+                let mut norm_a_sq = 0.0_f64;
+                let mut norm_b_sq = 0.0_f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    dot += x * y;
+                    norm_a_sq += x * x;
+                    norm_b_sq += y * y;
+                }
+                if norm_a_sq == 0.0 || norm_b_sq == 0.0 {
+                    0.0_f64
+                } else {
+                    dot / (norm_a_sq.sqrt() * norm_b_sq.sqrt())
+                }
+            })
+        }
+        "euclideandistance" => {
+            expect_arity("euclideanDistance", args, 2)?;
+            eval_vector_binary(store, row, &args[0], &args[1], "euclideanDistance", ctx, |a, b| {
+                let mut sum_sq = 0.0_f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    let diff = x - y;
+                    sum_sq += diff * diff;
+                }
+                sum_sq.sqrt()
+            })
+        }
+        "dotproduct" => {
+            expect_arity("dotProduct", args, 2)?;
+            eval_vector_binary(store, row, &args[0], &args[1], "dotProduct", ctx, |a, b| {
+                let mut dot = 0.0_f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    dot += x * y;
+                }
+                dot
+            })
+        }
+
         _ => Err(GraphError::Execution(format!(
             "unknown function `{name}`"
         ))),
@@ -3233,4 +3274,81 @@ fn expect_arity_range(name: &str, args: &[PlanExpr], min: usize, max: usize) -> 
         )));
     }
     Ok(())
+}
+
+fn extract_numeric_vector(val: &EvalValue, fn_name: &str) -> Result<Vec<f64>> {
+    match val {
+        EvalValue::Scalar(PropertyValue::List(items)) => {
+            if items.is_empty() {
+                return Err(GraphError::TypeError(format!(
+                    "{fn_name}() requires non-empty numeric lists"
+                )));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    PropertyValue::Int(i) => out.push(*i as f64),
+                    PropertyValue::Float(f) => out.push(*f),
+                    other => {
+                        return Err(GraphError::TypeError(format!(
+                            "{fn_name}() expects numeric list elements, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        EvalValue::List(items) => {
+            if items.is_empty() {
+                return Err(GraphError::TypeError(format!(
+                    "{fn_name}() requires non-empty numeric lists"
+                )));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    EvalValue::Scalar(PropertyValue::Int(i)) => out.push(*i as f64),
+                    EvalValue::Scalar(PropertyValue::Float(f)) => out.push(*f),
+                    other => {
+                        return Err(GraphError::TypeError(format!(
+                            "{fn_name}() expects numeric list elements, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(GraphError::TypeError(format!(
+            "{fn_name}() expects List of Numbers, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn eval_vector_binary<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    lhs_expr: &PlanExpr,
+    rhs_expr: &PlanExpr,
+    fn_name: &str,
+    ctx: &mut ExecCtx<'_>,
+    op: impl FnOnce(&[f64], &[f64]) -> f64,
+) -> Result<EvalValue> {
+    let lhs = eval_expr(store, row, lhs_expr, ctx)?;
+    let rhs = eval_expr(store, row, rhs_expr, ctx)?;
+    if lhs.is_null() || rhs.is_null() {
+        return Ok(EvalValue::null());
+    }
+    let v1 = extract_numeric_vector(&lhs, fn_name)?;
+    let v2 = extract_numeric_vector(&rhs, fn_name)?;
+    if v1.len() != v2.len() {
+        return Err(GraphError::TypeError(format!(
+            "{fn_name}() vector dimension mismatch: {} vs {}",
+            v1.len(),
+            v2.len()
+        )));
+    }
+    Ok(EvalValue::from(op(&v1, &v2)))
 }

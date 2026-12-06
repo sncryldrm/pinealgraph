@@ -148,7 +148,24 @@ impl<'a> Parser<'a> {
             && !self.check(&TokenKind::Union)
             && !(stop_on_rbrace && self.check(&TokenKind::RBrace))
         {
+            let clause_span = self.current_span();
             let clause = self.parse_clause()?;
+            if let Some(ctx) = block_context {
+                if matches!(
+                    clause,
+                    Clause::BeginTransaction
+                        | Clause::CommitTransaction
+                        | Clause::RollbackTransaction
+                ) {
+                    return Err(GraphError::Parse {
+                        line: clause_span.line,
+                        column: clause_span.column,
+                        message: format!(
+                            "transaction control clauses are not allowed inside {ctx} subqueries"
+                        ),
+                    });
+                }
+            }
             let is_return = matches!(clause, Clause::Return(_));
             clauses.push(clause);
             if is_return {
@@ -194,9 +211,18 @@ impl<'a> Parser<'a> {
             TokenKind::Foreach => self.parse_foreach_clause(),
             TokenKind::Call => self.parse_call_clause(),
             TokenKind::Show => self.parse_show_clause(),
+            TokenKind::Begin => self.parse_transaction_clause(Clause::BeginTransaction),
+            TokenKind::Commit => self.parse_transaction_clause(Clause::CommitTransaction),
+            TokenKind::Rollback => self.parse_transaction_clause(Clause::RollbackTransaction),
             TokenKind::Return => self.parse_return_clause(),
             _ => self.unexpected_clause_err(),
         }
+    }
+
+    fn parse_transaction_clause(&mut self, clause: Clause) -> Result<Clause> {
+        self.advance();
+        let _ = self.eat(&TokenKind::Transaction);
+        Ok(clause)
     }
 
     fn unexpected_clause_err(&self) -> Result<Clause> {
@@ -216,8 +242,8 @@ impl<'a> Parser<'a> {
                 format!(
                     "expected clause (CREATE, CREATE [RANGE] INDEX, DROP [RANGE] INDEX, \
                      CREATE CONSTRAINT, DROP CONSTRAINT, MATCH, OPTIONAL MATCH, WITH, UNWIND, \
-                     MERGE, SET, REMOVE, DELETE, DETACH DELETE, FOREACH, CALL, SHOW, or RETURN), \
-                     found {found}"
+                     MERGE, SET, REMOVE, DELETE, DETACH DELETE, FOREACH, CALL, SHOW, BEGIN, \
+                     COMMIT, ROLLBACK, or RETURN), found {found}"
                 )
             }
         };
@@ -5150,5 +5176,72 @@ mod tests {
         );
         let (_line, _col, msg) = parse_err(&deep_call_proc_args);
         assert!(msg.contains("maximum depth"));
+    }
+
+    #[test]
+    fn parses_phase7_transaction_clauses_and_contextual_keyword_casing() {
+        assert_eq!(parse_ok("BEGIN").clauses, vec![Clause::BeginTransaction]);
+        assert_eq!(
+            parse_ok("begin transaction;").clauses,
+            vec![Clause::BeginTransaction]
+        );
+        assert_eq!(parse_ok("COMMIT").clauses, vec![Clause::CommitTransaction]);
+        assert_eq!(
+            parse_ok("COMMIT TRANSACTION").clauses,
+            vec![Clause::CommitTransaction]
+        );
+        assert_eq!(
+            parse_ok("ROLLBACK").clauses,
+            vec![Clause::RollbackTransaction]
+        );
+        assert_eq!(
+            parse_ok("rollback Transaction;").clauses,
+            vec![Clause::RollbackTransaction]
+        );
+
+        // Contextual keyword property names preserve exact casing.
+        let q = parse_ok(
+            "MATCH (n:Transaction) RETURN n.begin, n.Commit, n.rollback, n.transaction",
+        );
+        assert_eq!(q.clauses.len(), 2);
+        match &q.clauses[0] {
+            Clause::Match { patterns, .. } => {
+                assert_eq!(patterns[0].start.labels, vec!["Transaction".to_owned()]);
+            }
+            other => panic!("expected Match clause, got {other:?}"),
+        }
+        match &q.clauses[1] {
+            Clause::Return(ret) => {
+                let keys: Vec<&str> = ret
+                    .items
+                    .iter()
+                    .map(|item| match &item.expr {
+                        Expr::Property { key, .. } => key.as_str(),
+                        other => panic!("expected property expr, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(keys, vec!["begin", "Commit", "rollback", "transaction"]);
+            }
+            other => panic!("expected Return clause, got {other:?}"),
+        }
+
+        // Reject transaction control inside FOREACH and inside EXISTS/COUNT/COLLECT/CALL subqueries.
+        for bad in [
+            "FOREACH (x IN [1] | BEGIN)",
+            "FOREACH (x IN [1] | COMMIT)",
+            "FOREACH (x IN [1] | ROLLBACK)",
+            "RETURN EXISTS { BEGIN }",
+            "RETURN EXISTS { COMMIT TRANSACTION }",
+            "RETURN COUNT { ROLLBACK }",
+            "RETURN COLLECT { BEGIN TRANSACTION }",
+            "CALL { BEGIN }",
+            "CALL { ROLLBACK TRANSACTION }",
+        ] {
+            let (_line, _col, msg) = parse_err(bad);
+            assert!(
+                msg.contains("FOREACH") || msg.contains("transaction control"),
+                "unexpected error for {bad:?}: {msg}"
+            );
+        }
     }
 }

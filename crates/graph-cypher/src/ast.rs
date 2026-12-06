@@ -137,6 +137,12 @@ pub enum Clause {
     },
     /// `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW LABELS`, or `SHOW RELATIONSHIP TYPES`
     Show(ShowKind),
+    /// `BEGIN [TRANSACTION]`
+    BeginTransaction,
+    /// `COMMIT [TRANSACTION]`
+    CommitTransaction,
+    /// `ROLLBACK [TRANSACTION]`
+    RollbackTransaction,
 }
 
 /// Kind of secondary property index.

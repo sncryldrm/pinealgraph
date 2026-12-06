@@ -207,7 +207,7 @@ impl ReplSession {
         let range_indexes = self.store.list_range_indexes().len();
         let unique_constraints = self.store.list_unique_constraints().len();
 
-        format!(
+        let mut stats = format!(
             "Nodes:       {}\nEdges:       {}\nIndexes:     {} exact, {} range\nConstraints: {} unique\nPersistence: {}\nSync mode:   {}",
             self.store.node_count(),
             self.store.edge_count(),
@@ -216,7 +216,11 @@ impl ReplSession {
             unique_constraints,
             persistence,
             sync_mode
-        )
+        );
+        if self.store.in_transaction() {
+            stats.push_str("\nTransaction: active");
+        }
+        stats
     }
 
     /// Returns static help text covering supported Cypher syntax and REPL meta-commands.
@@ -244,8 +248,9 @@ impl ReplSession {
             "  SET / REMOVE / DELETE     Update/remove properties & labels, [DETACH] DELETE\n",
             "  FOREACH                   List mutation loops: FOREACH (x IN list | ...)\n",
             "  CALL algo.*               CALL algo.pageRank | connectedComponents | dijkstra |\n",
-            "                            triangleCount | degree(...) [YIELD ... [WHERE ...]]\n",
+            "                            triangleCount | degree | knn(...) [YIELD ... [WHERE ...]]\n",
             "  CALL db.*                 CALL db.stats | labels | relationshipTypes | indexes | constraints()\n",
+            "  Transactions              BEGIN [TRANSACTION] | COMMIT [TRANSACTION] | ROLLBACK [TRANSACTION]\n",
             "  INDEX                     CREATE INDEX / CREATE RANGE INDEX / DROP [RANGE] INDEX\n",
             "                            FOR (n:Label) ON (n.prop)\n",
             "  CONSTRAINT                CREATE CONSTRAINT [IF NOT EXISTS] FOR (n:Label) REQUIRE n.prop IS UNIQUE\n",
@@ -254,7 +259,7 @@ impl ReplSession {
             "  RETURN                    [DISTINCT] expr [AS alias], ORDER BY, SKIP, LIMIT,\n",
             "                            CASE, map projections, list comprehensions, reduce(...)\n",
             "  Aggs & Funcs              count, sum, avg, min, max, collect, stDev, percentileDisc/Cont,\n",
-            "                            id, labels, type, properties, keys, size, length, nodes, ...\n",
+            "                            cosineSimilarity, euclideanDistance, dotProduct, id, labels, ...\n",
             "\n",
             "Multi-line input: end multi-line queries with ';' (or an empty line)."
         )

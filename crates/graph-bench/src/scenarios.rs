@@ -171,6 +171,24 @@ pub fn delete_person_by_uid(store: &mut InMemoryGraphStore, uid: i64) -> Result<
     Ok(())
 }
 
+/// Attaches containerized `rust-graph-db` Docker HTTP metrics (and N/A notes for
+/// embedded-only WAL / prepared API scenarios) onto collected [`ScenarioRecord`] rows.
+pub fn attach_rust_http_metrics(
+    records: &mut [ScenarioRecord],
+    rust_http_metrics: &BTreeMap<String, MetricSummary>,
+) {
+    for record in records.iter_mut() {
+        if let Some(metric) = rust_http_metrics.get(&record.id) {
+            record.rust_docker_http = Some(metric.clone());
+            record.rust_docker_http_note = None;
+        } else if record.id == "query_prepared_1hop" {
+            record.rust_docker_http_note = Some("N/A (embedded prepared API)".to_owned());
+        } else if record.category == "WAL Durability" {
+            record.rust_docker_http_note = Some("N/A (embedded WAL)".to_owned());
+        }
+    }
+}
+
 /// Runs all 6 scenario families (28 scenarios total) and merges optional Neo4j metrics by ID.
 pub fn run_all_scenarios(
     config: &WorkloadConfig,
@@ -217,6 +235,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Writes".to_owned(),
         unit_label: "op".to_owned(),
         rust_db: single_node,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("write_single_node").cloned(),
         neo4j_note: None,
     });
@@ -229,6 +249,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Writes".to_owned(),
         unit_label: "op".to_owned(),
         rust_db: single_edge,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("write_single_edge").cloned(),
         neo4j_note: None,
     });
@@ -242,6 +264,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_small_nodes,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("write_batch_nodes_10k").cloned(),
         neo4j_note: None,
     });
@@ -251,6 +275,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_small_edges,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("write_batch_edges_10k").cloned(),
         neo4j_note: None,
     });
@@ -264,6 +290,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_large_nodes,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("write_batch_nodes_100k").cloned(),
         neo4j_note: None,
     });
@@ -273,6 +301,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_large_edges,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("write_batch_edges_100k").cloned(),
         neo4j_note: None,
     });
@@ -285,6 +315,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Updates & Deletes".to_owned(),
         unit_label: "op".to_owned(),
         rust_db: prop_set,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("property_set_node").cloned(),
         neo4j_note: None,
     });
@@ -294,6 +326,8 @@ pub fn run_write_and_mutation_scenarios(
         category: "Updates & Deletes".to_owned(),
         unit_label: "op".to_owned(),
         rust_db: detach_del,
+        rust_docker_http: None,
+        rust_docker_http_note: None,
         neo4j: neo4j_metrics.get("delete_node_detach").cloned(),
         neo4j_note: None,
     });
@@ -471,6 +505,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Traversal & Query".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: hop1_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_1hop_traversal").cloned(),
             neo4j_note: None,
         },
@@ -480,6 +516,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Traversal & Query".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: hop2_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_2hop_traversal").cloned(),
             neo4j_note: None,
         },
@@ -489,6 +527,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Traversal & Query".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: hop3_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_3hop_traversal").cloned(),
             neo4j_note: None,
         },
@@ -498,6 +538,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Traversal & Query".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: filtered_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_filtered_where").cloned(),
             neo4j_note: None,
         },
@@ -507,6 +549,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Traversal & Query".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: range_seek_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_range_index_seek").cloned(),
             neo4j_note: None,
         },
@@ -516,6 +560,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Traversal & Query".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: prepared_1hop_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: Some("N/A (embedded prepared API)".to_owned()),
         },
@@ -525,6 +571,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Cypher Advanced".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: optional_match_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_optional_match").cloned(),
             neo4j_note: None,
         },
@@ -534,6 +582,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Cypher Advanced".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: with_agg_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_with_aggregation").cloned(),
             neo4j_note: None,
         },
@@ -543,6 +593,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Cypher Advanced".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: unwind_case_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_unwind_case").cloned(),
             neo4j_note: None,
         },
@@ -552,6 +604,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Cypher Advanced".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: shortest_path_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_shortest_path").cloned(),
             neo4j_note: None,
         },
@@ -561,6 +615,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Cypher Advanced".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: merge_upsert_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_merge_upsert").cloned(),
             neo4j_note: None,
         },
@@ -570,6 +626,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Cypher Advanced".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: all_shortest_paths_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_all_shortest_paths").cloned(),
             neo4j_note: None,
         },
@@ -579,6 +637,8 @@ pub fn run_traversal_and_query_scenarios(
             category: "Cypher Advanced".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: reduce_map_proj_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: neo4j_metrics.get("query_reduce_map_projection").cloned(),
             neo4j_note: None,
         },
@@ -614,6 +674,8 @@ pub fn run_graph_algorithm_scenarios(
             category: "Graph Algorithms".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: pagerank_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: algo_note.clone(),
         },
@@ -623,6 +685,8 @@ pub fn run_graph_algorithm_scenarios(
             category: "Graph Algorithms".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: cc_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: algo_note,
         },
@@ -651,6 +715,8 @@ pub fn run_wal_scenarios(
             category: "WAL Durability".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: wal_single_fsync,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: wal_note.clone(),
         },
@@ -660,6 +726,8 @@ pub fn run_wal_scenarios(
             category: "WAL Durability".to_owned(),
             unit_label: "op".to_owned(),
             rust_db: wal_single_buffered,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: wal_note.clone(),
         },
@@ -669,6 +737,8 @@ pub fn run_wal_scenarios(
             category: "WAL Durability".to_owned(),
             unit_label: "batch".to_owned(),
             rust_db: wal_batch_fsync,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: wal_note.clone(),
         },
@@ -678,6 +748,8 @@ pub fn run_wal_scenarios(
             category: "WAL Durability".to_owned(),
             unit_label: "batch".to_owned(),
             rust_db: wal_batch_buffered,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: wal_note.clone(),
         },
@@ -687,6 +759,8 @@ pub fn run_wal_scenarios(
             category: "WAL Durability".to_owned(),
             unit_label: "batch".to_owned(),
             rust_db: wal_compaction,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: wal_note,
         },

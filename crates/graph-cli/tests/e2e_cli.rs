@@ -1320,3 +1320,120 @@ fn repl_phase6_help_stats_and_multiline_ddl_call_subqueries() {
         "stdout:\n{stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 13. Phase 7: Explicit ACID Transactions (BEGIN/COMMIT/ROLLBACK) & Vector k-NN
+// ---------------------------------------------------------------------------
+
+#[test]
+fn phase7_cli_transactions_rollback_commit_stats_help_and_vector_knn() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("phase7_tx_cli.wal");
+    let wal = path_str(&wal_path);
+
+    // 1. BEGIN; CREATE ...; ROLLBACK leaves ZERO persisted rows on reopen!
+    let rb_out = run_bin(&[
+        "--db",
+        wal,
+        "--fsync",
+        "on",
+        "--exec",
+        "BEGIN; CREATE (n:Ghost {name: 'Phantom', emb: [1.0, 0.0]}); ROLLBACK",
+    ]);
+    assert!(
+        rb_out.status.success(),
+        "BEGIN/ROLLBACK script failed: {}",
+        stderr_str(&rb_out)
+    );
+
+    let check_empty = run_bin(&[
+        "--db",
+        wal,
+        "--exec",
+        "MATCH (n) RETURN count(n) AS cnt",
+    ]);
+    assert!(
+        check_empty.status.success(),
+        "post-rollback check failed: {}",
+        stderr_str(&check_empty)
+    );
+    assert!(
+        stdout_str(&check_empty).contains("| 0   |"),
+        "expected 0 persisted nodes after ROLLBACK, stdout:\n{}",
+        stdout_str(&check_empty)
+    );
+
+    // 2. BEGIN; CREATE ...; COMMIT persists cleanly across fresh process reopen!
+    let commit_out = run_bin(&[
+        "--db",
+        wal,
+        "--fsync",
+        "on",
+        "--exec",
+        "BEGIN TRANSACTION; \
+         CREATE (a:Doc {name: 'VecA', emb: [1.0, 0.0]}), \
+                (b:Doc {name: 'VecB', emb: [0.0, 1.0]}); \
+         COMMIT TRANSACTION",
+    ]);
+    assert!(
+        commit_out.status.success(),
+        "BEGIN/COMMIT script failed: {}",
+        stderr_str(&commit_out)
+    );
+
+    // 3. Fresh process verifies persisted nodes, vector functions, and CALL algo.knn(...)!
+    let vec_out = run_bin(&[
+        "--db",
+        wal,
+        "--exec",
+        "RETURN cosineSimilarity([1, 0], [1, 0]) AS cos, dotProduct([2, 3], [4, 5]) AS dp; \
+         CALL algo.knn('Doc', 'emb', [0.9, 0.1], 1, 'cosine') YIELD node, score \
+         RETURN node.name AS best, score",
+    ]);
+    assert!(
+        vec_out.status.success(),
+        "post-commit vector query failed: {}",
+        stderr_str(&vec_out)
+    );
+    let vec_stdout = stdout_str(&vec_out);
+    assert!(vec_stdout.contains("\"VecA\""), "stdout:\n{vec_stdout}");
+    assert!(vec_stdout.contains("23"), "stdout:\n{vec_stdout}");
+
+    // 4. Piped REPL: `:help` lists BEGIN/COMMIT/ROLLBACK & algo.knn, and `:stats` shows `Transaction: active`!
+    let repl_input = "\
+        :help\n\
+        BEGIN\n\
+        :stats\n\
+        ROLLBACK\n\
+        :stats\n\
+        :quit\n\
+    ";
+    let repl_out = run_bin_piped(&["--db", wal], repl_input);
+    assert!(
+        repl_out.status.success(),
+        "Phase 7 REPL session failed: {}",
+        stderr_str(&repl_out)
+    );
+    let repl_stdout = stdout_str(&repl_out);
+    assert!(
+        stderr_str(&repl_out).is_empty(),
+        "unexpected stderr:\n{}",
+        stderr_str(&repl_out)
+    );
+    assert!(
+        repl_stdout.contains("BEGIN [TRANSACTION]")
+            && repl_stdout.contains("COMMIT [TRANSACTION]")
+            && repl_stdout.contains("ROLLBACK [TRANSACTION]"),
+        "stdout:\n{repl_stdout}"
+    );
+    assert!(repl_stdout.contains("knn"), "stdout:\n{repl_stdout}");
+    assert!(
+        repl_stdout.contains("cosineSimilarity"),
+        "stdout:\n{repl_stdout}"
+    );
+    assert_eq!(
+        repl_stdout.matches("Transaction: active").count(),
+        1,
+        "expected Transaction: active exactly once (only while tx active), stdout:\n{repl_stdout}"
+    );
+}

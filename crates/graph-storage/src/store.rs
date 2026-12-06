@@ -22,6 +22,71 @@ struct AdjRecord {
     rel_type_id: u32,
 }
 
+/// Exact inverse operation recorded in the transaction undo log for `ROLLBACK`.
+#[derive(Debug)]
+enum UndoOp {
+    UndoCreateNode(NodeId),
+    UndoCreateEdge(EdgeId),
+    RestoreNodeProperty {
+        id: NodeId,
+        key: String,
+        old_value: Option<PropertyValue>,
+    },
+    UndoAddNodeLabel {
+        id: NodeId,
+        label: String,
+    },
+    RestoreNodeLabel {
+        id: NodeId,
+        label: String,
+        pos: usize,
+    },
+    RestoreEdgeProperty {
+        id: EdgeId,
+        key: String,
+        old_value: Option<PropertyValue>,
+    },
+    RestoreDeletedEdge(Edge),
+    RestoreDeletedNode(Node),
+    RestoreDetachDeletedNode {
+        node: Node,
+        edges: Vec<Edge>,
+    },
+    UndoCreatePropertyIndex {
+        label: String,
+        key: String,
+    },
+    RestoreDroppedPropertyIndex {
+        label: String,
+        key: String,
+    },
+    UndoCreateRangeIndex {
+        label: String,
+        key: String,
+    },
+    RestoreDroppedRangeIndex {
+        label: String,
+        key: String,
+    },
+    UndoCreateUniqueConstraint {
+        label: String,
+        key: String,
+    },
+    RestoreDroppedUniqueConstraint {
+        label: String,
+        key: String,
+    },
+}
+
+/// Active explicit ACID transaction state: in-memory undo log + deferred WAL buffer.
+#[derive(Debug)]
+struct ActiveTransaction {
+    undo: Vec<UndoOp>,
+    pending_wal: Vec<WalRecord>,
+    start_node_len: usize,
+    start_edge_len: usize,
+}
+
 /// Embedded in-memory property graph store backed by dense arenas, directed/undirected adjacency
 /// indexes, O(1) label index, optional secondary `(label, property)` equality & ordered range
 /// indexes, optional uniqueness constraints, and an optional CRC32-protected binary write-ahead
@@ -41,6 +106,7 @@ pub struct InMemoryGraphStore {
     range_index: RangeIndex,
     constraint_index: PropertyIndex,
     wal: Option<WalWriter>,
+    active_tx: Option<Box<ActiveTransaction>>,
 }
 
 impl Default for InMemoryGraphStore {
@@ -67,6 +133,7 @@ impl InMemoryGraphStore {
             range_index: RangeIndex::default(),
             constraint_index: PropertyIndex::default(),
             wal: None,
+            active_tx: None,
         }
     }
 
@@ -99,6 +166,7 @@ impl InMemoryGraphStore {
             range_index: RangeIndex::default(),
             constraint_index: PropertyIndex::default(),
             wal: None,
+            active_tx: None,
         };
 
         for recovered in records {
@@ -115,6 +183,209 @@ impl InMemoryGraphStore {
         &self.config
     }
 
+    // --- Explicit ACID Transaction Lifecycle ---
+
+    /// Returns `true` if an explicit transaction is currently active.
+    #[inline]
+    pub fn in_transaction(&self) -> bool {
+        self.active_tx.is_some()
+    }
+
+    /// Begins an explicit ACID transaction with read-your-own-writes isolation and deferred WAL
+    /// durability until [`Self::commit_transaction`].
+    pub fn begin_transaction(&mut self) -> Result<()> {
+        if self.active_tx.is_some() {
+            return Err(GraphError::TransactionError(
+                "transaction already active (nested transactions are not supported)".to_owned(),
+            ));
+        }
+        self.active_tx = Some(Box::new(ActiveTransaction {
+            undo: Vec::new(),
+            pending_wal: Vec::new(),
+            start_node_len: self.nodes.len(),
+            start_edge_len: self.edges.len(),
+        }));
+        Ok(())
+    }
+
+    /// Commits the active transaction, writing all buffered WAL records atomically with a single
+    /// `sync_data()` (in `SyncMode::Fsync`) and clearing the undo log.
+    pub fn commit_transaction(&mut self) -> Result<()> {
+        if self.active_tx.is_none() {
+            return Err(GraphError::TransactionError(
+                "no active transaction to commit".to_owned(),
+            ));
+        }
+        if let (Some(wal), Some(tx)) = (&mut self.wal, &self.active_tx) {
+            wal.append_records_atomic(&tx.pending_wal)?;
+        }
+        self.active_tx = None;
+        Ok(())
+    }
+
+    /// Rolls back the active transaction, replaying the undo log in reverse order to restore the
+    /// exact pre-transaction in-memory state (including monotonic ID high-water marks) while
+    /// discarding all buffered WAL records so zero uncommitted bytes ever touch disk.
+    pub fn rollback_transaction(&mut self) -> Result<()> {
+        let Some(tx) = self.active_tx.take() else {
+            return Err(GraphError::TransactionError(
+                "no active transaction to rollback".to_owned(),
+            ));
+        };
+
+        for op in tx.undo.into_iter().rev() {
+            self.apply_undo_op(op);
+        }
+
+        self.nodes.truncate(tx.start_node_len);
+        self.outgoing.truncate(tx.start_node_len);
+        self.incoming.truncate(tx.start_node_len);
+        self.edges.truncate(tx.start_edge_len);
+        Ok(())
+    }
+
+    fn apply_undo_op(&mut self, op: UndoOp) {
+        match op {
+            UndoOp::UndoCreateNode(id) => {
+                self.apply_delete_node(id);
+            }
+            UndoOp::UndoCreateEdge(id) => {
+                self.apply_delete_edge(id);
+            }
+            UndoOp::RestoreNodeProperty { id, key, old_value } => match old_value {
+                Some(val) => self.apply_set_node_property(id, key, val),
+                None => self.apply_remove_node_property(id, &key),
+            },
+            UndoOp::UndoAddNodeLabel { id, label } => {
+                self.apply_remove_node_label(id, &label);
+            }
+            UndoOp::RestoreNodeLabel { id, label, pos } => {
+                self.restore_removed_node_label(id, label, pos);
+            }
+            UndoOp::RestoreEdgeProperty { id, key, old_value } => match old_value {
+                Some(val) => self.apply_set_edge_property(id, key, val),
+                None => self.apply_remove_edge_property(id, &key),
+            },
+            UndoOp::RestoreDeletedEdge(edge) => {
+                self.restore_deleted_edge(edge);
+            }
+            UndoOp::RestoreDeletedNode(node) => {
+                self.restore_deleted_node(node);
+            }
+            UndoOp::RestoreDetachDeletedNode { node, edges } => {
+                self.restore_deleted_node(node);
+                for edge in edges {
+                    self.restore_deleted_edge(edge);
+                }
+            }
+            UndoOp::UndoCreatePropertyIndex { label, key } => {
+                self.apply_drop_property_index(&label, &key);
+            }
+            UndoOp::RestoreDroppedPropertyIndex { label, key } => {
+                self.apply_create_property_index(label, key);
+            }
+            UndoOp::UndoCreateRangeIndex { label, key } => {
+                self.apply_drop_range_index(&label, &key);
+            }
+            UndoOp::RestoreDroppedRangeIndex { label, key } => {
+                self.apply_create_range_index(label, key);
+            }
+            UndoOp::UndoCreateUniqueConstraint { label, key } => {
+                self.apply_drop_unique_constraint(&label, &key);
+            }
+            UndoOp::RestoreDroppedUniqueConstraint { label, key } => {
+                self.apply_create_unique_constraint(label, key);
+            }
+        }
+    }
+
+    fn restore_removed_node_label(&mut self, id: NodeId, label: String, pos: usize) {
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if node.has_label(&label) {
+            return;
+        }
+        self.label_index.insert(&label, id);
+        if !self.property_index.is_empty() {
+            self.property_index
+                .on_label_added(id, &label, &node.properties);
+        }
+        if !self.range_index.is_empty() {
+            self.range_index
+                .on_label_added(id, &label, &node.properties);
+        }
+        if !self.constraint_index.is_empty() {
+            self.constraint_index
+                .on_label_added(id, &label, &node.properties);
+        }
+        let insert_at = pos.min(node.labels.len());
+        node.labels.insert(insert_at, label);
+    }
+
+    fn restore_deleted_node(&mut self, node: Node) {
+        let id = node.id;
+        let Some(idx) = Self::node_index(id) else {
+            return;
+        };
+        if idx >= self.nodes.len() || self.nodes[idx].is_some() {
+            return;
+        }
+        for label in &node.labels {
+            self.label_index.insert(label, id);
+        }
+        if !self.property_index.is_empty() {
+            self.property_index
+                .index_node(id, &node.labels, &node.properties);
+        }
+        if !self.range_index.is_empty() {
+            self.range_index
+                .index_node(id, &node.labels, &node.properties);
+        }
+        if !self.constraint_index.is_empty() {
+            self.constraint_index
+                .index_node(id, &node.labels, &node.properties);
+        }
+        self.nodes[idx] = Some(node);
+        self.live_nodes += 1;
+    }
+
+    fn restore_deleted_edge(&mut self, edge: Edge) {
+        let id = edge.id;
+        let Some(idx) = Self::edge_index(id) else {
+            return;
+        };
+        if idx >= self.edges.len() || self.edges[idx].is_some() {
+            return;
+        }
+        let Ok(rel_type_id) = self.intern_rel_type(&edge.rel_type) else {
+            return;
+        };
+        if let Some(src_idx) = Self::node_index(edge.src) {
+            if let Some(out_list) = self.outgoing.get_mut(src_idx) {
+                out_list.push(AdjRecord {
+                    edge_id: id,
+                    neighbor_id: edge.dst,
+                    rel_type_id,
+                });
+            }
+        }
+        if let Some(dst_idx) = Self::node_index(edge.dst) {
+            if let Some(in_list) = self.incoming.get_mut(dst_idx) {
+                in_list.push(AdjRecord {
+                    edge_id: id,
+                    neighbor_id: edge.src,
+                    rel_type_id,
+                });
+            }
+        }
+        self.edges[idx] = Some(edge);
+        self.live_edges += 1;
+    }
+
     /// Registers a secondary equality index for `(label, key)` and backfills all existing live
     /// nodes carrying `label`. Calling this again for an already-indexed pair is a safe no-op.
     ///
@@ -122,17 +393,7 @@ impl InMemoryGraphStore {
     /// updating memory; prefer [`GraphStore::create_property_index`] or
     /// [`Self::create_property_index_persisted`] to handle I/O errors explicitly.
     pub fn create_property_index(&mut self, label: impl Into<String>, key: impl Into<String>) {
-        let label = label.into();
-        let key = key.into();
-        if self.property_index.has_index(&label, &key) {
-            return;
-        }
-        if let Some(wal) = &mut self.wal {
-            if wal.append_create_property_index(&label, &key).is_err() {
-                return;
-            }
-        }
-        self.apply_create_property_index(label, key);
+        let _ = self.create_property_index_persisted(label, key);
     }
 
     /// Registers a secondary equality index for `(label, key)`, writing WAL tag `16` before
@@ -148,7 +409,18 @@ impl InMemoryGraphStore {
         if self.property_index.has_index(&label, &key) {
             return Ok(());
         }
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::UndoCreatePropertyIndex {
+                label: label.clone(),
+                key: key.clone(),
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::CreatePropertyIndex {
+                    label: label.clone(),
+                    key: key.clone(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_create_property_index(&label, &key)?;
         }
         self.apply_create_property_index(label, key);
@@ -161,15 +433,8 @@ impl InMemoryGraphStore {
     /// updating memory; prefer [`GraphStore::drop_property_index`] or
     /// [`Self::drop_property_index_persisted`] to handle I/O errors explicitly.
     pub fn drop_property_index(&mut self, label: &str, key: &str) -> bool {
-        if !self.property_index.has_index(label, key) {
-            return false;
-        }
-        if let Some(wal) = &mut self.wal {
-            if wal.append_drop_property_index(label, key).is_err() {
-                return false;
-            }
-        }
-        self.apply_drop_property_index(label, key)
+        self.drop_property_index_persisted(label, key)
+            .unwrap_or(false)
     }
 
     /// Drops an existing secondary equality index for `(label, key)`, writing WAL tag `17` before
@@ -179,7 +444,18 @@ impl InMemoryGraphStore {
         if !self.property_index.has_index(label, key) {
             return Ok(false);
         }
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::RestoreDroppedPropertyIndex {
+                label: label.to_owned(),
+                key: key.to_owned(),
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::DropPropertyIndex {
+                    label: label.to_owned(),
+                    key: key.to_owned(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_drop_property_index(label, key)?;
         }
         Ok(self.apply_drop_property_index(label, key))
@@ -198,7 +474,18 @@ impl InMemoryGraphStore {
         if self.range_index.has_index(&label, &key) {
             return Ok(());
         }
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::UndoCreateRangeIndex {
+                label: label.clone(),
+                key: key.clone(),
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::CreateRangeIndex {
+                    label: label.clone(),
+                    key: key.clone(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_create_range_index(&label, &key)?;
         }
         self.apply_create_range_index(label, key);
@@ -212,7 +499,18 @@ impl InMemoryGraphStore {
         if !self.range_index.has_index(label, key) {
             return Ok(false);
         }
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::RestoreDroppedRangeIndex {
+                label: label.to_owned(),
+                key: key.to_owned(),
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::DropRangeIndex {
+                    label: label.to_owned(),
+                    key: key.to_owned(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_drop_range_index(label, key)?;
         }
         Ok(self.apply_drop_range_index(label, key))
@@ -232,7 +530,18 @@ impl InMemoryGraphStore {
             return Ok(());
         }
         self.validate_existing_unique_constraint(&label, &key)?;
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::UndoCreateUniqueConstraint {
+                label: label.clone(),
+                key: key.clone(),
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::CreateUniqueConstraint {
+                    label: label.clone(),
+                    key: key.clone(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_create_unique_constraint(&label, &key)?;
         }
         self.apply_create_unique_constraint(label, key);
@@ -246,7 +555,18 @@ impl InMemoryGraphStore {
         if !self.constraint_index.has_index(label, key) {
             return Ok(false);
         }
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::RestoreDroppedUniqueConstraint {
+                label: label.to_owned(),
+                key: key.to_owned(),
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::DropUniqueConstraint {
+                    label: label.to_owned(),
+                    key: key.to_owned(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_drop_unique_constraint(label, key)?;
         }
         Ok(self.apply_drop_unique_constraint(label, key))
@@ -262,6 +582,11 @@ impl InMemoryGraphStore {
     ///
     /// Ephemeral in-memory stores return zero-byte [`CompactionStats`] with live counts.
     pub fn compact_wal(&mut self) -> Result<CompactionStats> {
+        if self.active_tx.is_some() {
+            return Err(GraphError::TransactionError(
+                "cannot compact WAL while a transaction is active".to_owned(),
+            ));
+        }
         let Some(wal_path) = self.config.wal_path.clone() else {
             return Ok(CompactionStats {
                 bytes_before: 0,
@@ -1723,7 +2048,16 @@ impl GraphStore for InMemoryGraphStore {
         if !self.constraint_index.is_empty() {
             self.validate_create_node_constraints(&node.labels, &node.properties)?;
         }
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::UndoCreateNode(id));
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::CreateNode {
+                    id,
+                    labels: node.labels.clone(),
+                    properties: node.properties.clone(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_create_node(&node)?;
         }
         self.apply_created_node(node);
@@ -1752,7 +2086,20 @@ impl GraphStore for InMemoryGraphStore {
             self.validate_create_nodes_batch_constraints(&prepared)?;
         }
 
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.reserve(prepared.len());
+            for node in &prepared {
+                tx.undo.push(UndoOp::UndoCreateNode(node.id));
+            }
+            if self.wal.is_some() {
+                let wal_nodes = prepared
+                    .iter()
+                    .map(|n| (n.id, n.labels.clone(), n.properties.clone()))
+                    .collect();
+                tx.pending_wal
+                    .push(WalRecord::CreateNodesBatch { nodes: wal_nodes });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_create_nodes_batch(&prepared)?;
         }
 
@@ -1792,7 +2139,21 @@ impl GraphStore for InMemoryGraphStore {
 
         let id = self.next_edge_id();
         let edge = Edge::new(id, src, dst, rel_type, properties);
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let _ = self.intern_rel_type(&edge.rel_type)?;
+            if let Some(tx) = self.active_tx.as_mut() {
+                tx.undo.push(UndoOp::UndoCreateEdge(id));
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::CreateEdge {
+                        id,
+                        src,
+                        dst,
+                        rel_type: edge.rel_type.clone(),
+                        properties: edge.properties.clone(),
+                    });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_create_edge(&edge)?;
         }
         self.apply_created_edge(edge)?;
@@ -1827,7 +2188,33 @@ impl GraphStore for InMemoryGraphStore {
             prepared.push(Edge::new(id, src, dst, rel_type, props));
         }
 
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            for edge in &prepared {
+                let _ = self.intern_rel_type(&edge.rel_type)?;
+            }
+            if let Some(tx) = self.active_tx.as_mut() {
+                tx.undo.reserve(prepared.len());
+                for edge in &prepared {
+                    tx.undo.push(UndoOp::UndoCreateEdge(edge.id));
+                }
+                if self.wal.is_some() {
+                    let wal_edges = prepared
+                        .iter()
+                        .map(|e| {
+                            (
+                                e.id,
+                                e.src,
+                                e.dst,
+                                e.rel_type.clone(),
+                                e.properties.clone(),
+                            )
+                        })
+                        .collect();
+                    tx.pending_wal
+                        .push(WalRecord::CreateEdgesBatch { edges: wal_edges });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_create_edges_batch(&prepared)?;
         }
 
@@ -1849,7 +2236,25 @@ impl GraphStore for InMemoryGraphStore {
         if !self.constraint_index.is_empty() {
             self.validate_set_node_property_constraints(id, &node.labels, &key, &value)?;
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let old_value = self
+                .get_node_internal(id)
+                .and_then(|n| n.properties.get(&key).cloned());
+            if let Some(tx) = self.active_tx.as_mut() {
+                tx.undo.push(UndoOp::RestoreNodeProperty {
+                    id,
+                    key: key.clone(),
+                    old_value,
+                });
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::SetNodeProperty {
+                        id,
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_set_node_property(id, &key, &value)?;
         }
         self.apply_set_node_property(id, key, value);
@@ -1870,7 +2275,26 @@ impl GraphStore for InMemoryGraphStore {
         if !self.constraint_index.is_empty() {
             self.validate_set_node_properties_constraints(id, &node.labels, &updates)?;
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let mut old_entries = Vec::with_capacity(updates.len());
+            if let Some(node) = self.get_node_internal(id) {
+                for (key, _) in &updates {
+                    old_entries.push((key.clone(), node.properties.get(key).cloned()));
+                }
+            }
+            if let Some(tx) = self.active_tx.as_mut() {
+                for (key, old_value) in old_entries {
+                    tx.undo
+                        .push(UndoOp::RestoreNodeProperty { id, key, old_value });
+                }
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::SetNodeProperties {
+                        id,
+                        updates: updates.clone(),
+                    });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_set_node_properties(id, &updates)?;
         }
         self.apply_set_node_properties(id, updates);
@@ -1884,7 +2308,24 @@ impl GraphStore for InMemoryGraphStore {
         if !node.properties.contains_key(key) {
             return Ok(());
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let old_value = self
+                .get_node_internal(id)
+                .and_then(|n| n.properties.get(key).cloned());
+            if let Some(tx) = self.active_tx.as_mut() {
+                tx.undo.push(UndoOp::RestoreNodeProperty {
+                    id,
+                    key: key.to_owned(),
+                    old_value,
+                });
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::RemoveNodeProperty {
+                        id,
+                        key: key.to_owned(),
+                    });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_remove_node_property(id, key)?;
         }
         self.apply_remove_node_property(id, key);
@@ -1901,7 +2342,18 @@ impl GraphStore for InMemoryGraphStore {
         if !self.constraint_index.is_empty() {
             self.validate_add_node_label_constraints(id, &label, &node.properties)?;
         }
-        if let Some(wal) = &mut self.wal {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::UndoAddNodeLabel {
+                id,
+                label: label.clone(),
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::AddNodeLabel {
+                    id,
+                    label: label.clone(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_add_node_label(id, &label)?;
         }
         self.apply_add_node_label(id, label);
@@ -1912,10 +2364,22 @@ impl GraphStore for InMemoryGraphStore {
         let Some(node) = self.get_node_internal(id) else {
             return Err(GraphError::NodeNotFound(id));
         };
-        if !node.has_label(label) {
+        let Some(pos) = node.labels.iter().position(|existing| existing == label) else {
             return Ok(());
-        }
-        if let Some(wal) = &mut self.wal {
+        };
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::RestoreNodeLabel {
+                id,
+                label: label.to_owned(),
+                pos,
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::RemoveNodeLabel {
+                    id,
+                    label: label.to_owned(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_remove_node_label(id, label)?;
         }
         self.apply_remove_node_label(id, label);
@@ -1929,7 +2393,25 @@ impl GraphStore for InMemoryGraphStore {
         if self.get_edge_internal(id).is_none() {
             return Err(GraphError::EdgeNotFound(id));
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let old_value = self
+                .get_edge_internal(id)
+                .and_then(|e| e.properties.get(&key).cloned());
+            if let Some(tx) = self.active_tx.as_mut() {
+                tx.undo.push(UndoOp::RestoreEdgeProperty {
+                    id,
+                    key: key.clone(),
+                    old_value,
+                });
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::SetEdgeProperty {
+                        id,
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_set_edge_property(id, &key, &value)?;
         }
         self.apply_set_edge_property(id, key, value);
@@ -1947,7 +2429,26 @@ impl GraphStore for InMemoryGraphStore {
         if updates.is_empty() {
             return Ok(());
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let mut old_entries = Vec::with_capacity(updates.len());
+            if let Some(edge) = self.get_edge_internal(id) {
+                for (key, _) in &updates {
+                    old_entries.push((key.clone(), edge.properties.get(key).cloned()));
+                }
+            }
+            if let Some(tx) = self.active_tx.as_mut() {
+                for (key, old_value) in old_entries {
+                    tx.undo
+                        .push(UndoOp::RestoreEdgeProperty { id, key, old_value });
+                }
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::SetEdgeProperties {
+                        id,
+                        updates: updates.clone(),
+                    });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_set_edge_properties(id, &updates)?;
         }
         self.apply_set_edge_properties(id, updates);
@@ -1961,7 +2462,24 @@ impl GraphStore for InMemoryGraphStore {
         if !edge.properties.contains_key(key) {
             return Ok(());
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let old_value = self
+                .get_edge_internal(id)
+                .and_then(|e| e.properties.get(key).cloned());
+            if let Some(tx) = self.active_tx.as_mut() {
+                tx.undo.push(UndoOp::RestoreEdgeProperty {
+                    id,
+                    key: key.to_owned(),
+                    old_value,
+                });
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::RemoveEdgeProperty {
+                        id,
+                        key: key.to_owned(),
+                    });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_remove_edge_property(id, key)?;
         }
         self.apply_remove_edge_property(id, key);
@@ -1972,7 +2490,15 @@ impl GraphStore for InMemoryGraphStore {
         if self.get_edge_internal(id).is_none() {
             return Err(GraphError::EdgeNotFound(id));
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let edge_snapshot = self.get_edge_internal(id).cloned();
+            if let (Some(tx), Some(edge)) = (self.active_tx.as_mut(), edge_snapshot) {
+                tx.undo.push(UndoOp::RestoreDeletedEdge(edge));
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::DeleteEdge { id });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_delete_edge(id)?;
         }
         self.apply_delete_edge(id);
@@ -1989,7 +2515,15 @@ impl GraphStore for InMemoryGraphStore {
         if !self.outgoing[idx].is_empty() || !self.incoming[idx].is_empty() {
             return Err(GraphError::NodeHasIncidentEdges(id));
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let node_snapshot = self.get_node_internal(id).cloned();
+            if let (Some(tx), Some(node)) = (self.active_tx.as_mut(), node_snapshot) {
+                tx.undo.push(UndoOp::RestoreDeletedNode(node));
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::DeleteNode { id });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_delete_node(id)?;
         }
         self.apply_delete_node(id);
@@ -1997,10 +2531,39 @@ impl GraphStore for InMemoryGraphStore {
     }
 
     fn detach_delete_node(&mut self, id: NodeId) -> Result<()> {
-        if self.get_node_internal(id).is_none() {
+        let Some(idx) = Self::node_index(id) else {
+            return Err(GraphError::NodeNotFound(id));
+        };
+        if self.nodes.get(idx).and_then(Option::as_ref).is_none() {
             return Err(GraphError::NodeNotFound(id));
         }
-        if let Some(wal) = &mut self.wal {
+        if self.active_tx.is_some() {
+            let node_snapshot = self.get_node_internal(id).cloned();
+            let mut incident_edges =
+                Vec::with_capacity(self.outgoing[idx].len() + self.incoming[idx].len());
+            for rec in &self.outgoing[idx] {
+                if let Some(edge) = self.get_edge_internal(rec.edge_id) {
+                    incident_edges.push(edge.clone());
+                }
+            }
+            for rec in &self.incoming[idx] {
+                if rec.neighbor_id == id {
+                    continue;
+                }
+                if let Some(edge) = self.get_edge_internal(rec.edge_id) {
+                    incident_edges.push(edge.clone());
+                }
+            }
+            if let (Some(tx), Some(node)) = (self.active_tx.as_mut(), node_snapshot) {
+                tx.undo.push(UndoOp::RestoreDetachDeletedNode {
+                    node,
+                    edges: incident_edges,
+                });
+                if self.wal.is_some() {
+                    tx.pending_wal.push(WalRecord::DetachDeleteNode { id });
+                }
+            }
+        } else if let Some(wal) = &mut self.wal {
             wal.append_detach_delete_node(id)?;
         }
         self.apply_detach_delete_node(id);
@@ -2016,5 +2579,22 @@ impl GraphStore for InMemoryGraphStore {
 
     fn compact_wal(&mut self) -> Result<CompactionStats> {
         InMemoryGraphStore::compact_wal(self)
+    }
+
+    #[inline]
+    fn in_transaction(&self) -> bool {
+        InMemoryGraphStore::in_transaction(self)
+    }
+
+    fn begin_transaction(&mut self) -> Result<()> {
+        InMemoryGraphStore::begin_transaction(self)
+    }
+
+    fn commit_transaction(&mut self) -> Result<()> {
+        InMemoryGraphStore::commit_transaction(self)
+    }
+
+    fn rollback_transaction(&mut self) -> Result<()> {
+        InMemoryGraphStore::rollback_transaction(self)
     }
 }

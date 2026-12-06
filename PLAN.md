@@ -141,3 +141,16 @@ Faz 1 dalları birleştirilip `cargo test --workspace` geçtikten sonra yürüt�
   - Yeni senaryolar: `query_range_index_seek` (canlı Neo4j Range Index karşısında), `query_prepared_1hop`, `algo_pagerank_10k`, `algo_connected_components_10k` + Criterion (`6` grup / `25` benchmark)
 - [x] **Canlı Tarayıcı Doğrulaması, Skill Güncelleme & `@verifier-v3` Son Denetimi**:
   - Studio v3 canlı tarayıcı QA'sı (7/7 PASS, 0 konsol hatası, 23/23 `200 OK`, sunucu `http://127.0.0.1:7475` üzerinde canlı) + 4 skill, `docs/ARCHITECTURE.md` ve `PLAN.md` güncellemesi + bağımsız `@verifier-v3` onayı (178 passed, 0 failed, 0 clippy warnings)
+
+---
+
+## Faz 7: 3 Yönlü Docker-vs-Docker Neo4j Kıyaslaması, ACID Transaction (`BEGIN`/`COMMIT`/`ROLLBACK`) & Vektör k-NN Analitiği
+- [x] **@docker-bench (`Dockerfile`, `bench/docker-compose.compare.yml`, `crates/graph-bench`, `benchmarks/`)**:
+  - Multi-stage `Dockerfile` + `.dockerignore` ile `rust-graph-db` (`graph-studio` HTTP sunucusu, dayanıklı WAL `fsync=on`, 164 MB imaj, 2.4s sağlıklı) konteyner imajı
+  - `bench/docker-compose.compare.yml` ile `rust-graph-db` (`7476:7475`) ve `Neo4j 5.26.33` (`7474:7474`) konteynerlerini aynı Docker ortamında ayağa kaldırma
+  - `crates/graph-bench/src/rust_http.rs` + `--compare-docker-http` ile 3 yönlü canlı kıyaslama (`gömülü in-process` vs `rust-graph-db Docker HTTP` vs `Neo4j 5.26.33 Docker HTTP` — Docker HTTP'de 18/20 galibiyet) ve `benchmarks/BENCHMARK_LOG.md` raporu
+- [x] **@feat-phase7 (`crates/graph-{core,storage,cypher,engine,cli}`)**:
+  - Açık **ACID Transaction (`BEGIN` / `COMMIT` / `ROLLBACK`)**: `GraphStore` transaction API'si, `graph-storage` geri alma günlüğü (`UndoOp`) + ertelenmiş atomik WAL yazımı (`append_records_atomic`), `72` Cypher anahtar sözcüğü, CLI/REPL ve crash-safe rollback testleri
+  - **Vektör Benzerliği & k-NN:** `cosineSimilarity`, `euclideanDistance`, `dotProduct` (`57` fonksiyon) ve `CALL algo.knn(label, embeddingProp, queryVector, k [, metric]) YIELD node, score` (`11` prosedür) + kapsamlı testler
+- [x] **Skill Güncelleme, Studio Senkronizasyonu & Bağımsız Denetim (`@verifier-v4`)**:
+  - `.agent/skills/*`, `docs/ARCHITECTURE.md`, `crates/graph-studio` (151 girdili `? Ref`, 24 hazır sorgu) ve `PLAN.md` güncellemesi + `cargo test --workspace` (192 passed, 0 failed, 0 ignored) ve `cargo clippy --workspace --all-targets -- -D warnings` sıfır hata/uyarı doğrulaması

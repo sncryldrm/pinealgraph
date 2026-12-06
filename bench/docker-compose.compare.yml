@@ -1,0 +1,73 @@
+# Side-by-side Docker comparison stack for apples-to-apples 3-Way Benchmarking:
+#   1. `rust-graph-db` (embedded in-process)
+#   2. `rust-graph-db` (Docker HTTP `POST /api/query`, durable WAL `fsync=on`, port 7476 -> 7475)
+#   3. `Neo4j 5 CE`    (Docker HTTP `POST /db/neo4j/tx/commit`, 1G heap + 512M pagecache, port 7474)
+#
+# Both servers run inside the same Docker Linux VM over loopback TCP + HTTP + JSON
+# with durable disk flushes enabled.
+#
+# Usage:
+#   docker compose -f bench/docker-compose.compare.yml up -d --build --wait
+#   cargo run --release -p graph-bench -- --compare-neo4j --compare-docker-http
+#
+# Teardown:
+#   docker compose -f bench/docker-compose.compare.yml down -v
+
+services:
+  rust-graph-db:
+    image: rust-graph-db:bench
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: rust-graph-db-bench-server
+    restart: "no"
+    ports:
+      - "7476:7475" # Maps container 7475 to host 7476 so live Studio on 7475 is untouched
+    mem_limit: 1536m
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "7475"
+      - "--db"
+      - "/data/graph.wal"
+      - "--fsync"
+      - "on"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:7475/api/health >/dev/null 2>&1 || exit 1",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 2s
+
+  neo4j:
+    image: neo4j:5-community
+    container_name: rust-graph-db-bench-neo4j
+    restart: "no"
+    ports:
+      - "7474:7474" # HTTP transactional API (POST /db/neo4j/tx/commit)
+      - "7687:7687" # Bolt protocol
+    mem_limit: 2g
+    environment:
+      - NEO4J_AUTH=neo4j/benchmarkpass
+      # Fixed JVM heap (initial == max) to prevent resize pauses during benchmark windows.
+      - NEO4J_server_memory_heap_initial__size=1G
+      - NEO4J_server_memory_heap_max__size=1G
+      # Fixed pagecache for deterministic store caching.
+      - NEO4J_server_memory_pagecache_size=512M
+      # Disable usage reporting telemetry during benchmark runs.
+      - NEO4J_dbms_usage__report_enabled=false
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "cypher-shell -u neo4j -p benchmarkpass 'RETURN 1' >/dev/null 2>&1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s

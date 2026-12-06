@@ -747,7 +747,10 @@ fn collect_logical_plan_vars(plan: &LogicalPlan, out: &mut BTreeSet<String>) {
         | LogicalPlan::DropIndex { .. }
         | LogicalPlan::CreateConstraint { .. }
         | LogicalPlan::DropConstraint { .. }
-        | LogicalPlan::Show(_) => {}
+        | LogicalPlan::Show(_)
+        | LogicalPlan::BeginTransaction
+        | LogicalPlan::CommitTransaction
+        | LogicalPlan::RollbackTransaction => {}
         LogicalPlan::Match {
             input,
             patterns,
@@ -1488,6 +1491,12 @@ pub enum LogicalPlan {
     },
     /// `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW LABELS`, or `SHOW RELATIONSHIP TYPES`.
     Show(ShowKind),
+    /// Begins an explicit ACID transaction (`BEGIN [TRANSACTION]`).
+    BeginTransaction,
+    /// Commits the active ACID transaction (`COMMIT [TRANSACTION]`).
+    CommitTransaction,
+    /// Rolls back the active ACID transaction (`ROLLBACK [TRANSACTION]`).
+    RollbackTransaction,
     /// `RETURN` projection with optional `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`.
     Project {
         /// Upstream plan.
@@ -1834,6 +1843,12 @@ pub enum PhysicalPlan {
     },
     /// Introspects metadata via `GraphStore` (`SHOW INDEXES` / `CONSTRAINTS` / `LABELS` / `RELATIONSHIP TYPES`).
     ShowOp(ShowKind),
+    /// Begins an explicit ACID transaction via `GraphStore::begin_transaction`.
+    BeginTransactionOp,
+    /// Commits the active ACID transaction via `GraphStore::commit_transaction`.
+    CommitTransactionOp,
+    /// Rolls back the active ACID transaction via `GraphStore::rollback_transaction`.
+    RollbackTransactionOp,
     /// Evaluates `RETURN` projection expressions and builds output columns.
     Project {
         /// Upstream plan.
@@ -2143,6 +2158,9 @@ impl PhysicalPlan {
                 ShowKind::Labels => "ShowLabels".to_owned(),
                 ShowKind::RelationshipTypes => "ShowRelationshipTypes".to_owned(),
             },
+            Self::BeginTransactionOp => "BeginTransaction".to_owned(),
+            Self::CommitTransactionOp => "CommitTransaction".to_owned(),
+            Self::RollbackTransactionOp => "RollbackTransaction".to_owned(),
             Self::Project { items, .. } => {
                 let cols: Vec<&str> = items.iter().map(|i| i.output_name.as_str()).collect();
                 format!("Project [{}]", cols.join(", "))
@@ -2210,7 +2228,10 @@ impl PhysicalPlan {
             | Self::DropIndexOp { .. }
             | Self::CreateConstraintOp { .. }
             | Self::DropConstraintOp { .. }
-            | Self::ShowOp(_) => {}
+            | Self::ShowOp(_)
+            | Self::BeginTransactionOp
+            | Self::CommitTransactionOp
+            | Self::RollbackTransactionOp => {}
 
             Self::Filter { input, .. }
             | Self::Expand { input, .. }
@@ -2737,6 +2758,15 @@ impl Planner {
             }
 
             LogicalPlan::Show(kind) => Ok((PhysicalPlan::ShowOp(*kind), BTreeSet::new())),
+            LogicalPlan::BeginTransaction => {
+                Ok((PhysicalPlan::BeginTransactionOp, BTreeSet::new()))
+            }
+            LogicalPlan::CommitTransaction => {
+                Ok((PhysicalPlan::CommitTransactionOp, BTreeSet::new()))
+            }
+            LogicalPlan::RollbackTransaction => {
+                Ok((PhysicalPlan::RollbackTransactionOp, BTreeSet::new()))
+            }
 
             LogicalPlan::Project {
                 input,
@@ -3591,6 +3621,9 @@ fn starts_with_importing_with(plan: &LogicalPlan, outer_bound: &BTreeSet<String>
         | LogicalPlan::CreateConstraint { .. }
         | LogicalPlan::DropConstraint { .. }
         | LogicalPlan::Show(_)
+        | LogicalPlan::BeginTransaction
+        | LogicalPlan::CommitTransaction
+        | LogicalPlan::RollbackTransaction
         | LogicalPlan::Union { .. } => false,
     }
 }
@@ -4198,6 +4231,9 @@ fn try_push_early_limit(plan: &mut PhysicalPlan, needed: usize) {
         | PhysicalPlan::CallSubquery { .. }
         | PhysicalPlan::CallProcedure { .. }
         | PhysicalPlan::ShowOp(_)
+        | PhysicalPlan::BeginTransactionOp
+        | PhysicalPlan::CommitTransactionOp
+        | PhysicalPlan::RollbackTransactionOp
         | PhysicalPlan::Aggregate { .. }
         | PhysicalPlan::Distinct { .. }
         | PhysicalPlan::Sort { .. }

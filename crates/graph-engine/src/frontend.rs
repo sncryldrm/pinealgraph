@@ -372,6 +372,30 @@ fn clauses_to_logical_over(
                 }
                 return Ok(LogicalPlan::Show(*kind));
             }
+            Clause::BeginTransaction => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "BEGIN TRANSACTION cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::BeginTransaction);
+            }
+            Clause::CommitTransaction => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "COMMIT TRANSACTION cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::CommitTransaction);
+            }
+            Clause::RollbackTransaction => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "ROLLBACK TRANSACTION cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::RollbackTransaction);
+            }
             Clause::Match {
                 optional,
                 patterns,
@@ -1050,7 +1074,10 @@ fn logical_plan_has_mutations(plan: &LogicalPlan) -> bool {
         | LogicalPlan::CreateIndex { .. }
         | LogicalPlan::DropIndex { .. }
         | LogicalPlan::CreateConstraint { .. }
-        | LogicalPlan::DropConstraint { .. } => true,
+        | LogicalPlan::DropConstraint { .. }
+        | LogicalPlan::BeginTransaction
+        | LogicalPlan::CommitTransaction
+        | LogicalPlan::RollbackTransaction => true,
 
         LogicalPlan::SingleRow | LogicalPlan::Argument | LogicalPlan::Show(_) => false,
 

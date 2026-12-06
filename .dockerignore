@@ -1,0 +1,7 @@
+target/
+.git/
+bench/neo4j/data/
+bench/neo4j/logs/
+*.wal
+*.wal.tmp
+.DS_Store

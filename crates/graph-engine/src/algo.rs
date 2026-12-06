@@ -15,6 +15,7 @@ const CONNECTED_COMPONENTS_COLS: &[&str] = &["node", "componentId"];
 const DIJKSTRA_COLS: &[&str] = &["path", "totalCost"];
 const TRIANGLE_COUNT_COLS: &[&str] = &["node", "triangles"];
 const DEGREE_COLS: &[&str] = &["node", "inDegree", "outDegree", "totalDegree"];
+const KNN_COLS: &[&str] = &["node", "score"];
 const DB_STATS_COLS: &[&str] = &[
     "nodes",
     "edges",
@@ -37,6 +38,7 @@ pub(crate) enum BuiltinProcedure {
     AlgoDijkstra,
     AlgoTriangleCount,
     AlgoDegree,
+    AlgoKnn,
     DbStats,
     DbLabels,
     DbRelationshipTypes,
@@ -53,6 +55,7 @@ impl BuiltinProcedure {
             "algo.dijkstra" => Ok(Self::AlgoDijkstra),
             "algo.trianglecount" => Ok(Self::AlgoTriangleCount),
             "algo.degree" => Ok(Self::AlgoDegree),
+            "algo.knn" => Ok(Self::AlgoKnn),
             "db.stats" => Ok(Self::DbStats),
             "db.labels" => Ok(Self::DbLabels),
             "db.relationshiptypes" => Ok(Self::DbRelationshipTypes),
@@ -70,6 +73,7 @@ impl BuiltinProcedure {
             Self::AlgoDijkstra => DIJKSTRA_COLS,
             Self::AlgoTriangleCount => TRIANGLE_COUNT_COLS,
             Self::AlgoDegree => DEGREE_COLS,
+            Self::AlgoKnn => KNN_COLS,
             Self::DbStats => DB_STATS_COLS,
             Self::DbLabels => DB_LABELS_COLS,
             Self::DbRelationshipTypes => DB_REL_TYPES_COLS,
@@ -136,6 +140,7 @@ pub(crate) fn execute_procedure<S: GraphStore>(
         BuiltinProcedure::AlgoDijkstra => exec_dijkstra(store, args)?,
         BuiltinProcedure::AlgoTriangleCount => exec_triangle_count(store, args)?,
         BuiltinProcedure::AlgoDegree => exec_degree(store, args)?,
+        BuiltinProcedure::AlgoKnn => exec_knn(store, args)?,
         BuiltinProcedure::DbStats => exec_db_stats(store, args)?,
         BuiltinProcedure::DbLabels => exec_db_labels(store, args)?,
         BuiltinProcedure::DbRelationshipTypes => exec_db_rel_types(store, args)?,
@@ -694,7 +699,235 @@ fn exec_degree<S: GraphStore>(store: &S, args: &[BindingValue]) -> Result<Vec<Ve
     Ok(out)
 }
 
-/// 6. `db.stats() -> (nodes, edges, labels, relationshipTypes, indexes, rangeIndexes, constraints)`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnnMetric {
+    Cosine,
+    Euclidean,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KnnCandidate {
+    score: f64,
+    node: NodeId,
+    descending: bool,
+}
+
+impl PartialEq for KnnCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.total_cmp(&other.score) == Ordering::Equal && self.node == other.node
+    }
+}
+
+impl Eq for KnnCandidate {}
+
+impl PartialOrd for KnnCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KnnCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.descending {
+            // Higher score is better; worse (smaller score or larger NodeId) sorts Greater so max-heap pops it.
+            other
+                .score
+                .total_cmp(&self.score)
+                .then_with(|| self.node.cmp(&other.node))
+        } else {
+            // Lower distance is better; worse (larger distance or larger NodeId) sorts Greater so max-heap pops it.
+            self.score
+                .total_cmp(&other.score)
+                .then_with(|| self.node.cmp(&other.node))
+        }
+    }
+}
+
+fn extract_query_vector(val: &BindingValue) -> Result<Vec<f64>> {
+    match val {
+        BindingValue::Eval(EvalValue::Scalar(PropertyValue::List(items))) => {
+            if items.is_empty() {
+                return Err(GraphError::TypeError(
+                    "algo.knn() parameter `queryVector` must be a non-empty numeric list"
+                        .to_owned(),
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    PropertyValue::Int(i) => out.push(*i as f64),
+                    PropertyValue::Float(f) => out.push(*f),
+                    other => {
+                        return Err(GraphError::TypeError(format!(
+                            "algo.knn() parameter `queryVector` must contain only numbers, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        BindingValue::Eval(EvalValue::List(items)) => {
+            if items.is_empty() {
+                return Err(GraphError::TypeError(
+                    "algo.knn() parameter `queryVector` must be a non-empty numeric list"
+                        .to_owned(),
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    EvalValue::Scalar(PropertyValue::Int(i)) => out.push(*i as f64),
+                    EvalValue::Scalar(PropertyValue::Float(f)) => out.push(*f),
+                    other => {
+                        return Err(GraphError::TypeError(format!(
+                            "algo.knn() parameter `queryVector` must contain only numbers, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(GraphError::TypeError(format!(
+            "algo.knn() parameter `queryVector` expects List of Numbers, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn score_node_embedding(
+    embedding: &[PropertyValue],
+    query: &[f64],
+    query_norm: f64,
+    metric: KnnMetric,
+) -> Option<f64> {
+    if embedding.len() != query.len() {
+        return None;
+    }
+    match metric {
+        KnnMetric::Cosine => {
+            let mut dot = 0.0_f64;
+            let mut node_norm_sq = 0.0_f64;
+            for (item, &q) in embedding.iter().zip(query.iter()) {
+                let v = match item {
+                    PropertyValue::Int(i) => *i as f64,
+                    PropertyValue::Float(f) => *f,
+                    _ => return None,
+                };
+                dot += v * q;
+                node_norm_sq += v * v;
+            }
+            if node_norm_sq == 0.0 || query_norm == 0.0 {
+                Some(0.0_f64)
+            } else {
+                Some(dot / (node_norm_sq.sqrt() * query_norm))
+            }
+        }
+        KnnMetric::Euclidean => {
+            let mut sum_sq = 0.0_f64;
+            for (item, &q) in embedding.iter().zip(query.iter()) {
+                let v = match item {
+                    PropertyValue::Int(i) => *i as f64,
+                    PropertyValue::Float(f) => *f,
+                    _ => return None,
+                };
+                let diff = v - q;
+                sum_sq += diff * diff;
+            }
+            Some(sum_sq.sqrt())
+        }
+    }
+}
+
+/// 6. `algo.knn(label, embeddingProp, queryVector, k [, metric]) -> (node, score)`
+fn exec_knn<S: GraphStore>(store: &S, args: &[BindingValue]) -> Result<Vec<Vec<BindingValue>>> {
+    check_arity("algo.knn", args, 4, 5)?;
+    let label = arg_opt_str(args, 0, "algo.knn", "label")?;
+    let Some(embedding_prop) = arg_opt_str(args, 1, "algo.knn", "embeddingProp")? else {
+        return Err(GraphError::TypeError(
+            "algo.knn() parameter `embeddingProp` expects non-null String".to_owned(),
+        ));
+    };
+    let query_vec = extract_query_vector(&args[2])?;
+    let k: usize = match &args[3] {
+        BindingValue::Eval(EvalValue::Scalar(PropertyValue::Int(i))) => {
+            if *i <= 0 {
+                return Err(GraphError::Execution(format!(
+                    "algo.knn() parameter `k` must be a positive integer, got {i}"
+                )));
+            }
+            *i as usize
+        }
+        other => {
+            return Err(GraphError::TypeError(format!(
+                "algo.knn() parameter `k` expects positive Integer, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let metric = match arg_opt_str(args, 4, "algo.knn", "metric")? {
+        None => KnnMetric::Cosine,
+        Some(m) if m.eq_ignore_ascii_case("cosine") => KnnMetric::Cosine,
+        Some(m) if m.eq_ignore_ascii_case("euclidean") => KnnMetric::Euclidean,
+        Some(other) => {
+            return Err(GraphError::Execution(format!(
+                "algo.knn() unknown metric `{other}` (expected 'cosine' or 'euclidean')"
+            )));
+        }
+    };
+
+    let descending = metric == KnnMetric::Cosine;
+    let query_norm = if descending {
+        query_vec.iter().map(|&x| x * x).sum::<f64>().sqrt()
+    } else {
+        0.0
+    };
+
+    let mut heap: BinaryHeap<KnnCandidate> = BinaryHeap::with_capacity(k.min(1024));
+    let mut visit = |nid: NodeId| {
+        if let Some(node) = store.get_node(nid) {
+            if let Some(PropertyValue::List(embedding)) = node.property(embedding_prop) {
+                if let Some(score) = score_node_embedding(embedding, &query_vec, query_norm, metric)
+                {
+                    if !score.is_nan() {
+                        let cand = KnnCandidate {
+                            score,
+                            node: nid,
+                            descending,
+                        };
+                        if heap.len() < k {
+                            heap.push(cand);
+                        } else if let Some(&worst) = heap.peek() {
+                            if cand < worst {
+                                heap.pop();
+                                heap.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    };
+
+    match label {
+        Some(l) => store.for_each_node_with_label(l, &mut visit),
+        None => store.for_each_node_id(&mut visit),
+    }
+
+    let winners = heap.into_sorted_vec();
+    let mut out = Vec::with_capacity(winners.len());
+    for cand in winners {
+        out.push(vec![
+            BindingValue::Node(cand.node),
+            BindingValue::Eval(EvalValue::from(cand.score)),
+        ]);
+    }
+    Ok(out)
+}
+
+/// 7. `db.stats() -> (nodes, edges, labels, relationshipTypes, indexes, rangeIndexes, constraints)`
 fn exec_db_stats<S: GraphStore>(store: &S, args: &[BindingValue]) -> Result<Vec<Vec<BindingValue>>> {
     check_arity("db.stats", args, 0, 0)?;
     let row = vec![

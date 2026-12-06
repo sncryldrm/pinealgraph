@@ -2070,6 +2070,18 @@ impl Executor {
             }
 
             PhysicalPlan::ShowOp(kind) => Ok(exec_show(store, *kind)),
+            PhysicalPlan::BeginTransactionOp => {
+                store.begin_transaction()?;
+                Ok(Vec::new())
+            }
+            PhysicalPlan::CommitTransactionOp => {
+                store.commit_transaction()?;
+                Ok(Vec::new())
+            }
+            PhysicalPlan::RollbackTransactionOp => {
+                store.rollback_transaction()?;
+                Ok(Vec::new())
+            }
 
             PhysicalPlan::Aggregate {
                 input,
@@ -4266,6 +4278,9 @@ fn plan_has_mutations(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::DropIndexOp { .. }
         | PhysicalPlan::CreateConstraintOp { .. }
         | PhysicalPlan::DropConstraintOp { .. }
+        | PhysicalPlan::BeginTransactionOp
+        | PhysicalPlan::CommitTransactionOp
+        | PhysicalPlan::RollbackTransactionOp
         | PhysicalPlan::ForeachOp { .. } => true,
 
         PhysicalPlan::SingleRow
@@ -5755,7 +5770,10 @@ impl ProfileNode {
             | PhysicalPlan::DropIndexOp { .. }
             | PhysicalPlan::CreateConstraintOp { .. }
             | PhysicalPlan::DropConstraintOp { .. }
-            | PhysicalPlan::ShowOp(_) => Vec::new(),
+            | PhysicalPlan::ShowOp(_)
+            | PhysicalPlan::BeginTransactionOp
+            | PhysicalPlan::CommitTransactionOp
+            | PhysicalPlan::RollbackTransactionOp => Vec::new(),
 
             PhysicalPlan::Filter { input, .. }
             | PhysicalPlan::Expand { input, .. }
@@ -6576,6 +6594,30 @@ impl Executor {
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 let prof = ProfileNode::new(label, rows.len(), elapsed_us, Vec::new());
                 Ok((rows, prof))
+            }
+
+            PhysicalPlan::BeginTransactionOp => {
+                let start = Instant::now();
+                store.begin_transaction()?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, 0, elapsed_us, Vec::new());
+                Ok((Vec::new(), prof))
+            }
+
+            PhysicalPlan::CommitTransactionOp => {
+                let start = Instant::now();
+                store.commit_transaction()?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, 0, elapsed_us, Vec::new());
+                Ok((Vec::new(), prof))
+            }
+
+            PhysicalPlan::RollbackTransactionOp => {
+                let start = Instant::now();
+                store.rollback_transaction()?;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, 0, elapsed_us, Vec::new());
+                Ok((Vec::new(), prof))
             }
 
             PhysicalPlan::Aggregate {

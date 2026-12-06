@@ -3,6 +3,7 @@
 
 use crate::hardware::HardwareInfo;
 use crate::neo4j::{Neo4jStatus, NEO4J_REPRO_COMMAND};
+use crate::rust_http::{RustHttpStatus, DOCKER_COMPARE_REPRO_COMMAND};
 use crate::stats::{
     compare_with_threshold, DeltaComparison, GateStatus, MetricSummary, REGRESSION_THRESHOLD_PCT,
 };
@@ -53,6 +54,12 @@ pub struct ScenarioRecord {
     pub unit_label: String,
     /// Local `rust-graph-db` (in-process) measurement summary.
     pub rust_db: MetricSummary,
+    /// Optional containerized `rust-graph-db` (Docker HTTP `POST /api/query`, durable WAL `fsync=on`) measurement summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_docker_http: Option<MetricSummary>,
+    /// Optional note for the Docker HTTP column (e.g., `"N/A (embedded WAL)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_docker_http_note: Option<String>,
     /// Optional Neo4j 5 CE (HTTP client-server) measurement summary.
     pub neo4j: Option<MetricSummary>,
     /// Optional note for the Neo4j column (e.g., `"N/A (embedded WAL)"`).
@@ -81,6 +88,8 @@ pub struct BenchmarkReport {
     pub hardware: HardwareInfo,
     /// Neo4j availability / skip status.
     pub neo4j_status: Neo4jStatus,
+    /// Containerized `rust-graph-db` Docker HTTP availability / skip status.
+    pub rust_http_status: RustHttpStatus,
     /// Optional note explaining baseline comparison handling (e.g., scale mismatch).
     pub baseline_note: Option<String>,
     /// Evaluated scenario rows in deterministic display order.
@@ -144,6 +153,38 @@ impl BenchmarkReport {
                     "- **Neo4j 5 CE Status:** Not requested (local baseline run; pass `--compare-neo4j` to compare)"
                 );
             }
+        }
+
+        match &self.rust_http_status {
+            RustHttpStatus::Available {
+                url,
+                version,
+                sync_mode,
+                transactional_batches,
+            } => {
+                let ver = version.as_deref().unwrap_or("0.1.0");
+                let wal_mode = sync_mode.as_deref().unwrap_or("fsync");
+                let tx_label = if *transactional_batches {
+                    "BEGIN/COMMIT"
+                } else {
+                    "per-statement"
+                };
+                let _ = writeln!(
+                    out,
+                    "- **rust-graph-db (Docker HTTP) Status:** Available (`graph-studio {ver}` at `{url}`, HTTP `/api/query`, WAL `{wal_mode}`, batches `{tx_label}`)"
+                );
+            }
+            RustHttpStatus::Skipped { reason } => {
+                let _ = writeln!(
+                    out,
+                    "- **rust-graph-db (Docker HTTP) Status:** `SKIPPED` ({reason})"
+                );
+                let _ = writeln!(
+                    out,
+                    "- **Reproduce 3-Way Docker Comparison:** `{DOCKER_COMPARE_REPRO_COMMAND}`"
+                );
+            }
+            RustHttpStatus::NotRequested => {}
         }
 
         if let Some(note) = &self.baseline_note {
@@ -223,15 +264,80 @@ impl BenchmarkReport {
             );
         }
 
+        if self.rust_http_status != RustHttpStatus::NotRequested {
+            self.render_three_way_table(&mut out);
+        }
+
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "_Architectural fairness note: `rust-graph-db` runs embedded in-process directly over dense memory arenas (zero TCP/HTTP/JSON framing overhead), whereas `Neo4j 5 CE` runs in a separate JVM container accessed over loopback HTTP (`POST /db/neo4j/tx/commit`, fixed `1G` heap / `512M` pagecache). Multi-record writes use `create_*_batch` vs. `UNWIND` batching after warm-up iterations._"
-        );
+        if self.rust_http_status != RustHttpStatus::NotRequested {
+            let _ = writeln!(
+                out,
+                "_Architectural fairness note: The 3-way table separates all three execution paths — (1) `rust-graph-db` embedded in-process directly over dense memory arenas (zero TCP/HTTP/JSON overhead), (2) `rust-graph-db` containerized (`graph-studio` HTTP `POST /api/query` with durable WAL `fsync=on`, `1536m` limit) running inside the SAME Docker Linux VM + loopback TCP + HTTP + JSON + durable disk flush path as Neo4j, and (3) `Neo4j 5 CE` containerized (`POST /db/neo4j/tx/commit`, fixed `1G` heap / `512M` pagecache, `2g` limit). Both Docker servers maintain matching indexes on `:Person(uid)`, `:Person(city)`, and range `:Person(age)` and run per-template warm-up iterations._"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "_Architectural fairness note: `rust-graph-db` runs embedded in-process directly over dense memory arenas (zero TCP/HTTP/JSON framing overhead), whereas `Neo4j 5 CE` runs in a separate JVM container accessed over loopback HTTP (`POST /db/neo4j/tx/commit`, fixed `1G` heap / `512M` pagecache). Multi-record writes use `create_*_batch` vs. `UNWIND` batching after warm-up iterations._"
+            );
+        }
         let _ = writeln!(out);
         let _ = writeln!(out, "---");
 
         out
+    }
+
+    fn render_three_way_table(&self, out: &mut String) {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "### 3-Way Comparison: In-Process vs. Docker HTTP (`fsync=on`) vs. Neo4j 5 CE (Docker HTTP)"
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Scenario | rust-graph-db (in-process) | rust-graph-db (Docker HTTP, fsync=on) | Neo4j 5 CE (Docker HTTP) | Docker HTTP Speedup vs Neo4j |"
+        );
+        let _ = writeln!(out, "|---|---:|---:|---:|---:|");
+
+        for eval in &self.scenarios {
+            let r = &eval.record;
+            let in_proc = format_compact_cell(&r.rust_db);
+
+            let docker_http = match (&r.rust_docker_http, &r.rust_docker_http_note) {
+                (Some(m), _) => format_compact_cell(m),
+                (None, Some(note)) => note.clone(),
+                (None, None) => match &self.rust_http_status {
+                    RustHttpStatus::Skipped { .. } => "SKIPPED".to_owned(),
+                    RustHttpStatus::NotRequested => "-".to_owned(),
+                    RustHttpStatus::Available { .. } => "N/A".to_owned(),
+                },
+            };
+
+            let neo = match (&r.neo4j, &r.neo4j_note) {
+                (Some(n), _) => format_compact_cell(n),
+                (None, Some(note)) => note.clone(),
+                (None, None) => match &self.neo4j_status {
+                    Neo4jStatus::Skipped { .. } => "SKIPPED".to_owned(),
+                    Neo4jStatus::NotRequested => "-".to_owned(),
+                    Neo4jStatus::Available { .. } => "N/A".to_owned(),
+                },
+            };
+
+            let speedup = match (&r.rust_docker_http, &r.neo4j) {
+                (Some(d), Some(n)) if n.ops_per_sec > 0.0 && d.p50_us > 0.0 => {
+                    let tput_x = d.ops_per_sec / n.ops_per_sec;
+                    let p50_x = n.p50_us / d.p50_us;
+                    format!("**{tput_x:.2}x** tput / **{p50_x:.2}x** p50")
+                }
+                _ => "-".to_owned(),
+            };
+
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                r.name, in_proc, docker_http, neo, speedup
+            );
+        }
     }
 }
 
@@ -386,6 +492,10 @@ fn format_percentiles(m: &MetricSummary) -> String {
     format!("{:.1} / {:.1} / {:.1}", m.p50_us, m.p95_us, m.p99_us)
 }
 
+fn format_compact_cell(m: &MetricSummary) -> String {
+    format!("{} ops/s ({:.1} µs p50)", format_ops(m.ops_per_sec), m.p50_us)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +578,8 @@ mod tests {
                 category: "Traversal & Query".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(110.0, 9_090.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: None,
             },
@@ -477,6 +589,8 @@ mod tests {
                 category: "WAL Durability".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(1_500.0, 666.7),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: Some("N/A (embedded WAL)".to_owned()),
             },
@@ -491,6 +605,7 @@ mod tests {
             neo4j_status: Neo4jStatus::Skipped {
                 reason: "connection refused".to_owned(),
             },
+            rust_http_status: RustHttpStatus::NotRequested,
             baseline_note: None,
             scenarios: evaluated,
             regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
@@ -558,6 +673,8 @@ mod tests {
                 category: "WAL Durability".to_owned(),
                 unit_label: "batch".to_owned(),
                 rust_db: sample_metric(3_000.0, 333_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: Some("N/A (embedded WAL)".to_owned()),
             },
@@ -567,6 +684,8 @@ mod tests {
                 category: "Writes".to_owned(),
                 unit_label: "batch".to_owned(),
                 rust_db: sample_metric(60.0, 16_000_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: None,
             },
@@ -589,6 +708,7 @@ mod tests {
             run_label: "quick (1k / 5k smoke)".to_owned(),
             hardware: sample_hardware(),
             neo4j_status: Neo4jStatus::NotRequested,
+            rust_http_status: RustHttpStatus::NotRequested,
             baseline_note: Some(note),
             scenarios: evaluated,
             regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
@@ -673,6 +793,8 @@ mod tests {
                 category: "Cypher Advanced".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(350.0, 2_850.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: Some(sample_metric(7_000.0, 140.0)),
                 neo4j_note: None,
             },
@@ -682,6 +804,8 @@ mod tests {
                 category: "Cypher Advanced".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(14.0, 71_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: Some(sample_metric(2_100.0, 440.0)),
                 neo4j_note: None,
             },
@@ -691,6 +815,8 @@ mod tests {
                 category: "Cypher Advanced".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(12.5, 80_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: Some(sample_metric(2_400.0, 410.0)),
                 neo4j_note: None,
             },
@@ -700,6 +826,8 @@ mod tests {
                 category: "Cypher Advanced".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(9.5, 105_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: Some(sample_metric(1_900.0, 520.0)),
                 neo4j_note: None,
             },
@@ -709,6 +837,8 @@ mod tests {
                 category: "WAL Durability".to_owned(),
                 unit_label: "batch".to_owned(),
                 rust_db: sample_metric(5_500.0, 360_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: Some("N/A (embedded WAL)".to_owned()),
             },
@@ -731,6 +861,7 @@ mod tests {
                 url: "http://127.0.0.1:7474".to_owned(),
                 version: Some("5.26.33".to_owned()),
             },
+            rust_http_status: RustHttpStatus::NotRequested,
             baseline_note: None,
             scenarios: evaluated,
             regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
@@ -765,6 +896,8 @@ mod tests {
                 category: "Traversal & Query".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(5.5, 172_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: Some(sample_metric(1_350.0, 640.0)),
                 neo4j_note: None,
             },
@@ -774,6 +907,8 @@ mod tests {
                 category: "Traversal & Query".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(12.0, 83_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: Some(sample_metric(1_600.0, 600.0)),
                 neo4j_note: None,
             },
@@ -783,6 +918,8 @@ mod tests {
                 category: "Traversal & Query".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(2.1, 470_000.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: Some("N/A (embedded prepared API)".to_owned()),
             },
@@ -792,6 +929,8 @@ mod tests {
                 category: "Graph Algorithms".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(4_500.0, 220.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: Some("N/A (Neo4j CE has no GDS)".to_owned()),
             },
@@ -801,6 +940,8 @@ mod tests {
                 category: "Graph Algorithms".to_owned(),
                 unit_label: "op".to_owned(),
                 rust_db: sample_metric(3_200.0, 310.0),
+                rust_docker_http: None,
+                rust_docker_http_note: None,
                 neo4j: None,
                 neo4j_note: Some("N/A (Neo4j CE has no GDS)".to_owned()),
             },
@@ -823,6 +964,7 @@ mod tests {
                 url: "http://127.0.0.1:7474".to_owned(),
                 version: Some("5.26.33".to_owned()),
             },
+            rust_http_status: RustHttpStatus::NotRequested,
             baseline_note: None,
             scenarios: evaluated,
             regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
@@ -835,5 +977,77 @@ mod tests {
         assert!(md.contains("Graph Algorithms"));
         assert!(md.contains("N/A (Neo4j CE has no GDS)"));
         assert!(md.contains("`1 PASS`, `0 IMPROVED`, `0 REGRESSION`, `4 NEW BASELINE`"));
+    }
+
+    #[test]
+    fn three_way_markdown_report_renders_docker_http_table_and_speedups() {
+        let records = vec![
+            ScenarioRecord {
+                id: "query_1hop_traversal".to_owned(),
+                name: "1-Hop Traversal (10k graph)".to_owned(),
+                category: "Traversal & Query".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(5.5, 180_000.0),
+                rust_docker_http: Some(sample_metric(300.0, 3_200.0)),
+                rust_docker_http_note: None,
+                neo4j: Some(sample_metric(2_400.0, 320.0)),
+                neo4j_note: None,
+            },
+            ScenarioRecord {
+                id: "algo_pagerank_10k".to_owned(),
+                name: "PageRank 10 iters (10k graph)".to_owned(),
+                category: "Graph Algorithms".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(5_000.0, 200.0),
+                rust_docker_http: Some(sample_metric(5_500.0, 180.0)),
+                rust_docker_http_note: None,
+                neo4j: None,
+                neo4j_note: Some("N/A (Neo4j CE has no GDS)".to_owned()),
+            },
+            ScenarioRecord {
+                id: "wal_single_fsync_on".to_owned(),
+                name: "WAL Single Write (fsync=on)".to_owned(),
+                category: "WAL Durability".to_owned(),
+                unit_label: "op".to_owned(),
+                rust_db: sample_metric(2_900.0, 350.0),
+                rust_docker_http: None,
+                rust_docker_http_note: Some("N/A (embedded WAL)".to_owned()),
+                neo4j: None,
+                neo4j_note: Some("N/A (embedded WAL)".to_owned()),
+            },
+        ];
+
+        let evaluated = evaluate_scenarios(records, None, "full", REGRESSION_THRESHOLD_PCT);
+        let report = BenchmarkReport {
+            timestamp_utc: "2026-12-06T11:00:00Z".to_owned(),
+            run_label: "full (10k / 100k)".to_owned(),
+            hardware: sample_hardware(),
+            neo4j_status: Neo4jStatus::Available {
+                url: "http://127.0.0.1:7474".to_owned(),
+                version: Some("5.26.33".to_owned()),
+            },
+            rust_http_status: RustHttpStatus::Available {
+                url: "http://127.0.0.1:7476".to_owned(),
+                version: Some("0.1.0".to_owned()),
+                sync_mode: Some("fsync".to_owned()),
+                transactional_batches: true,
+            },
+            baseline_note: None,
+            scenarios: evaluated,
+            regression_threshold_pct: REGRESSION_THRESHOLD_PCT,
+        };
+
+        let md = report.render_markdown_section();
+        assert!(md.contains("rust-graph-db (Docker HTTP) Status"));
+        assert!(md.contains("graph-studio 0.1.0"));
+        assert!(md.contains("BEGIN/COMMIT"));
+        assert!(md.contains("### 3-Way Comparison"));
+        assert!(md.contains("rust-graph-db (Docker HTTP, fsync=on)"));
+        assert!(md.contains("Neo4j 5 CE (Docker HTTP)"));
+        assert!(md.contains("Docker HTTP Speedup vs Neo4j"));
+        assert!(md.contains("**10.00x** tput / **8.00x** p50"));
+        assert!(md.contains("180.0 ops/s (5500.0 µs p50)"));
+        assert!(md.contains("N/A (embedded WAL)"));
+        assert!(md.contains("SAME Docker Linux VM"));
     }
 }

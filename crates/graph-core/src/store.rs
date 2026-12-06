@@ -1,5 +1,5 @@
 use crate::entity::{Edge, Node};
-use crate::error::Result;
+use crate::error::{GraphError, Result};
 use crate::id::{AdjEntry, Direction, EdgeId, NodeId};
 use crate::value::{PropertyMap, PropertyValue};
 use serde::{Deserialize, Serialize};
@@ -372,5 +372,34 @@ pub trait GraphStore {
             live_edges: self.edge_count(),
             persisted_indexes: self.list_property_indexes().len(),
         })
+    }
+
+    // --- Explicit ACID Transactions ---
+
+    /// Returns `true` if an explicit transaction is currently active on this store.
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
+    /// Begins an explicit ACID transaction.
+    fn begin_transaction(&mut self) -> Result<()> {
+        Err(GraphError::TransactionError(
+            "transactions not supported by this store".to_owned(),
+        ))
+    }
+
+    /// Commits the active transaction, durably persisting all buffered writes.
+    fn commit_transaction(&mut self) -> Result<()> {
+        Err(GraphError::TransactionError(
+            "no active transaction".to_owned(),
+        ))
+    }
+
+    /// Rolls back the active transaction, reverting all uncommitted writes in memory
+    /// without touching durable storage.
+    fn rollback_transaction(&mut self) -> Result<()> {
+        Err(GraphError::TransactionError(
+            "no active transaction".to_owned(),
+        ))
     }
 }
