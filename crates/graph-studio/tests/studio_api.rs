@@ -1,11 +1,13 @@
-//! End-to-end HTTP integration tests for `graph-studio` over a real ephemeral `tiny_http`
-//! listener using `ureq`.
+//! End-to-end HTTP integration tests for `graph-studio` over a real ephemeral HTTP/1.1
+//! Keep-Alive listener using `ureq` and raw `TcpStream`.
 
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
 use graph_studio::{RunningStudioServer, StudioApp, StudioServer};
 use serde_json::{json, Value};
 use std::fmt;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
@@ -1653,6 +1655,254 @@ fn verifies_v3_ui_assets_151_cypher_reference_counts_and_zero_cdn() {
     assert_eq!(fn_count, 57, "expected 57 functions in CYPHER_REFERENCE");
     assert_eq!(proc_count, 11, "expected 11 procedures in CYPHER_REFERENCE");
     assert_eq!(total, 151, "expected 151 total entries in CYPHER_REFERENCE");
+
+    server.shutdown();
+}
+
+#[test]
+fn compact_mode_prepared_cache_and_http11_keep_alive_chunked_and_413() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+    let addr = server.local_addr();
+
+    let seed_resp = ok(ureq::post(&format!("{base}/api/seed")).call(), "POST /api/seed");
+    assert_eq!(seed_resp.status(), 200);
+
+    // 1. Compact query mode omits table/plan/graph and serializes scalars, lists, maps, nodes, edges, paths directly
+    let compact_resp = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "MATCH p = (a:Person {name: $name})-[r:KNOWS]->(b:Person) RETURN a, r, p, a.name AS name, [1, 2] AS nums, {k: 'v'} AS meta LIMIT 1",
+                "params": { "name": "Ada Lovelace" },
+                "compact": true
+            })),
+            "POST /api/query compact",
+        ),
+        "parse compact response",
+    );
+    assert_eq!(compact_resp["ok"], true);
+    assert!(compact_resp.get("table").is_none());
+    assert!(compact_resp.get("plan").is_none());
+    assert!(compact_resp.get("graph").is_none());
+    assert_eq!(
+        compact_resp["columns"],
+        json!(["a", "r", "p", "name", "nums", "meta"])
+    );
+    let row0 = ok(
+        compact_resp["rows"][0].as_array().ok_or("row0 array"),
+        "compact row0",
+    );
+    assert_eq!(row0.len(), 6);
+    assert_eq!(row0[0]["properties"]["name"], json!("Ada Lovelace"));
+    assert_eq!(row0[1]["rel_type"], json!("KNOWS"));
+    assert_eq!(row0[2]["length"], json!(1));
+    assert_eq!(row0[3], json!("Ada Lovelace"));
+    assert_eq!(row0[4], json!([1, 2]));
+    assert_eq!(row0[5], json!({ "k": "v" }));
+
+    // 2. Repeated executions hit StudioApp::prepared_cache with different $params
+    for expected_name in ["Ada Lovelace", "Alan Turing", "Grace Hopper"] {
+        let res = read_json_response(
+            ok(
+                ureq::post(&format!("{base}/api/query")).send_json(json!({
+                    "cypher": "MATCH (p:Person {name: $name}) RETURN p.name AS name",
+                    "params": { "name": expected_name },
+                    "compact": true
+                })),
+                "prepared_cache repeat query",
+            ),
+            "parse cached query response",
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["rows"], json!([[expected_name]]));
+    }
+
+    // Compact mode still returns structured 400 errors on invalid Cypher
+    let err_res = ureq::post(&format!("{base}/api/query")).send_json(json!({
+        "cypher": "MATCH (n RETURN n",
+        "compact": true
+    }));
+    assert!(matches!(err_res, Err(ureq::Error::Status(400, _))));
+
+    // 3. Raw TCP HTTP/1.1 Keep-Alive reuse + Transfer-Encoding: chunked + Expect: 100-continue
+    let mut stream = ok(TcpStream::connect(addr), "connect raw TcpStream");
+    ok(stream.set_nodelay(true), "set_nodelay");
+    let read_clone = ok(stream.try_clone(), "clone TcpStream");
+    let mut reader = BufReader::new(read_clone);
+
+    // Request #1 on persistent connection: GET /api/health
+    ok(
+        stream.write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        "write keep-alive req 1",
+    );
+    ok(stream.flush(), "flush req 1");
+    let (status1, body1) = read_raw_http_response(&mut reader);
+    assert_eq!(status1, 200);
+    let j1: Value = ok(serde_json::from_slice(&body1), "parse keep-alive health");
+    assert_eq!(j1["status"], "ok");
+
+    // Request #2 on SAME TCP socket: Transfer-Encoding: chunked POST /api/query
+    let chunk_json = br#"{"cypher":"RETURN 40 + 2 AS ans","compact":true}"#;
+    let chunk_req = format!(
+        "POST /api/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        chunk_json.len(),
+        std::str::from_utf8(chunk_json).unwrap_or("")
+    );
+    ok(stream.write_all(chunk_req.as_bytes()), "write chunked req 2");
+    ok(stream.flush(), "flush req 2");
+    let (status2, body2) = read_raw_http_response(&mut reader);
+    assert_eq!(status2, 200);
+    let j2: Value = ok(serde_json::from_slice(&body2), "parse chunked response");
+    assert_eq!(j2["rows"], json!([[42]]));
+
+    // Request #3 on SAME TCP socket: Expect: 100-continue with > 8 MiB Content-Length -> 413 Payload Too Large
+    ok(
+        stream.write_all(
+            b"POST /api/query HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 9000000\r\nConnection: close\r\n\r\n",
+        ),
+        "write oversized req 3",
+    );
+    ok(stream.flush(), "flush req 3");
+    let (status3, body3) = read_raw_http_response(&mut reader);
+    assert_eq!(status3, 413);
+    let j3: Value = ok(serde_json::from_slice(&body3), "parse 413 response");
+    assert_eq!(j3["ok"], false);
+
+    server.shutdown();
+}
+
+fn read_raw_http_response(reader: &mut BufReader<TcpStream>) -> (u16, Vec<u8>) {
+    let mut status_line = String::new();
+    ok(reader.read_line(&mut status_line), "read status line");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    let mut content_len: usize = 0;
+    loop {
+        let mut hdr = String::new();
+        ok(reader.read_line(&mut hdr), "read header line");
+        let trimmed = hdr.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("Content-Length") {
+                content_len = val.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = vec![0_u8; content_len];
+    if content_len > 0 {
+        ok(reader.read_exact(&mut body), "read response body");
+    }
+    (status, body)
+}
+
+#[test]
+fn studio_template_cache_reuses_param_plan_and_invalidates_on_ddl() {
+    let server = spawn_test_server(workspace_baseline_path());
+    let base = server.base_url();
+
+    let seed = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CREATE (:Person {uid: 1, name: 'Ada'}), (:Person {uid: 2, name: 'Lin'})",
+                "compact": true
+            })),
+            "seed nodes",
+        ),
+        "parse seed response",
+    );
+    assert_eq!(seed["ok"], true);
+
+    let query = "MATCH (p:Person {uid: $id}) RETURN p.name";
+    for (id, expected) in [(1, "Ada"), (2, "Lin")] {
+        let parsed = read_json_response(
+            ok(
+                ureq::post(&format!("{base}/api/query")).send_json(json!({
+                    "cypher": query,
+                    "params": { "id": id },
+                    "compact": true
+                })),
+                "query template hit",
+            ),
+            "parse template hit",
+        );
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["rows"], json!([[expected]]));
+    }
+
+    // Adding an index bumps schema_version, invalidates cached template plan, and upgrades to PropertyIndexSeek.
+    let create_idx = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "CREATE INDEX FOR (p:Person) ON (p.uid)",
+                "compact": true
+            })),
+            "create index",
+        ),
+        "parse create index",
+    );
+    assert_eq!(create_idx["ok"], true);
+
+    let exp1 = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/explain")).send_json(json!({
+                "cypher": query,
+                "params": { "id": 1 }
+            })),
+            "explain indexed",
+        ),
+        "parse explain indexed",
+    );
+    assert!(
+        exp1["plan"].as_str().unwrap_or("").contains("PropertyIndexSeek"),
+        "expected PropertyIndexSeek in plan, got: {}",
+        exp1["plan"]
+    );
+
+    let p_idx = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": query,
+                "params": { "id": 2 },
+                "compact": true
+            })),
+            "query after index",
+        ),
+        "parse after index",
+    );
+    assert_eq!(p_idx["rows"], json!([["Lin"]]));
+
+    // Dropping the index bumps schema_version again and downgrades cleanly without stale seek panics.
+    let drop_idx = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "DROP INDEX FOR (p:Person) ON (p.uid)",
+                "compact": true
+            })),
+            "drop index",
+        ),
+        "parse drop index",
+    );
+    assert_eq!(drop_idx["ok"], true);
+
+    let p_drop = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": query,
+                "params": { "id": 1 },
+                "compact": true
+            })),
+            "query after drop index",
+        ),
+        "parse after drop index",
+    );
+    assert_eq!(p_drop["rows"], json!([["Ada"]]));
 
     server.shutdown();
 }

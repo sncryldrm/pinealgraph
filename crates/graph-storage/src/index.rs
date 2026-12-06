@@ -1,63 +1,190 @@
-use graph_core::{NodeId, PropertyMap, PropertyValue};
+use graph_core::{Node, NodeId, PropertyMap, PropertyValue};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Bound, ControlFlow};
 
-/// Dense `NodeId` set backed by a contiguous `Vec<NodeId>` for cache-friendly scanning
-/// and a `HashMap<NodeId, usize>` position table for O(1) swap-remove.
+/// Fast non-cryptographic multiplicative hasher (FxHash-style) for internal storage index maps
+/// where SipHash overhead dominates `NodeId` and property bucket lookups.
 #[derive(Debug, Default)]
-pub(crate) struct NodeIdSet {
-    ids: Vec<NodeId>,
-    positions: HashMap<NodeId, usize>,
+pub(crate) struct FastHasher {
+    state: u64,
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.state;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = (self.state.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// Small-set optimized `NodeId` container: zero heap allocation for 0 or 1 element (the common
+/// case for unique property buckets like `:Person(uid)`), upgrading to a contiguous `Vec<NodeId>`
+/// + `FastHashMap<NodeId, usize>` position table for `>= 2` elements with O(1) swap-remove.
+#[derive(Debug, Default)]
+pub(crate) enum NodeIdSet {
+    #[default]
+    Empty,
+    Single(NodeId),
+    Many {
+        ids: Vec<NodeId>,
+        positions: FastHashMap<NodeId, usize>,
+    },
 }
 
 impl NodeIdSet {
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.ids.len()
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Many { ids, .. } => ids.len(),
+        }
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        matches!(self, Self::Empty)
     }
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[NodeId] {
-        self.ids.as_slice()
+        match self {
+            Self::Empty => &[],
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Many { ids, .. } => ids.as_slice(),
+        }
     }
 
     pub(crate) fn reserve(&mut self, additional: usize) {
-        self.ids.reserve(additional);
-        self.positions.reserve(additional);
+        match self {
+            Self::Empty => {
+                if additional > 1 {
+                    let mut positions = FastHashMap::default();
+                    positions.reserve(additional);
+                    *self = Self::Many {
+                        ids: Vec::with_capacity(additional),
+                        positions,
+                    };
+                }
+            }
+            Self::Single(existing) => {
+                if additional >= 1 {
+                    let existing_id = *existing;
+                    let cap = additional.saturating_add(1);
+                    let mut ids = Vec::with_capacity(cap);
+                    ids.push(existing_id);
+                    let mut positions = FastHashMap::default();
+                    positions.reserve(cap);
+                    positions.insert(existing_id, 0);
+                    *self = Self::Many { ids, positions };
+                }
+            }
+            Self::Many { ids, positions } => {
+                ids.reserve(additional);
+                positions.reserve(additional);
+            }
+        }
     }
 
     /// Inserts `id` into the set. Returns `true` if newly inserted.
     pub(crate) fn insert(&mut self, id: NodeId) -> bool {
-        match self.positions.entry(id) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(slot) => {
-                let idx = self.ids.len();
-                self.ids.push(id);
-                slot.insert(idx);
+        match self {
+            Self::Empty => {
+                *self = Self::Single(id);
                 true
             }
+            Self::Single(existing) => {
+                let existing_id = *existing;
+                if existing_id == id {
+                    return false;
+                }
+                let mut ids = Vec::with_capacity(4);
+                ids.push(existing_id);
+                ids.push(id);
+                let mut positions = FastHashMap::default();
+                positions.reserve(4);
+                positions.insert(existing_id, 0);
+                positions.insert(id, 1);
+                *self = Self::Many { ids, positions };
+                true
+            }
+            Self::Many { ids, positions } => match positions.entry(id) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(slot) => {
+                    let idx = ids.len();
+                    ids.push(id);
+                    slot.insert(idx);
+                    true
+                }
+            },
         }
     }
 
     /// Removes `id` in O(1) via swap-remove. Returns `true` if present.
     pub(crate) fn remove(&mut self, id: NodeId) -> bool {
-        let Some(idx) = self.positions.remove(&id) else {
-            return false;
-        };
-        self.ids.swap_remove(idx);
-        if let Some(&moved_id) = self.ids.get(idx) {
-            if let Some(pos) = self.positions.get_mut(&moved_id) {
-                *pos = idx;
+        match self {
+            Self::Empty => false,
+            Self::Single(existing) => {
+                if *existing == id {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many { ids, positions } => {
+                let Some(idx) = positions.remove(&id) else {
+                    return false;
+                };
+                ids.swap_remove(idx);
+                if ids.is_empty() {
+                    *self = Self::Empty;
+                } else if ids.len() == 1 {
+                    *self = Self::Single(ids[0]);
+                } else if let Some(&moved_id) = ids.get(idx) {
+                    if let Some(pos) = positions.get_mut(&moved_id) {
+                        *pos = idx;
+                    }
+                }
+                true
             }
         }
-        true
     }
 }
 
@@ -65,7 +192,7 @@ impl NodeIdSet {
 /// and O(1) swap-remove on label removal or node deletion.
 #[derive(Debug, Default)]
 pub(crate) struct LabelIndex {
-    labels: HashMap<String, NodeIdSet>,
+    labels: FastHashMap<String, NodeIdSet>,
 }
 
 impl LabelIndex {
@@ -107,6 +234,47 @@ impl LabelIndex {
             let mut set = NodeIdSet::default();
             set.reserve(additional);
             self.labels.insert(label.to_owned(), set);
+        }
+    }
+
+    pub(crate) fn insert_nodes_batch(&mut self, nodes: &[Node]) {
+        if nodes.is_empty() {
+            return;
+        }
+        if let Some(first_lbl) = nodes
+            .first()
+            .and_then(|n| (n.labels.len() == 1).then_some(n.labels[0].as_str()))
+        {
+            if nodes
+                .iter()
+                .all(|n| n.labels.len() == 1 && n.labels[0] == first_lbl)
+            {
+                let set = if let Some(existing) = self.labels.get_mut(first_lbl) {
+                    existing
+                } else {
+                    self.labels.entry(first_lbl.to_owned()).or_default()
+                };
+                set.reserve(nodes.len());
+                for node in nodes {
+                    set.insert(node.id);
+                }
+                return;
+            }
+        }
+
+        let mut label_counts: FastHashMap<&str, usize> = FastHashMap::default();
+        for node in nodes {
+            for label in &node.labels {
+                *label_counts.entry(label.as_str()).or_insert(0) += 1;
+            }
+        }
+        for (label, count) in label_counts {
+            self.reserve_label(label, count);
+        }
+        for node in nodes {
+            for label in &node.labels {
+                self.insert(label, node.id);
+            }
         }
     }
 
@@ -179,7 +347,7 @@ impl IndexKey {
 #[derive(Debug, Default)]
 pub(crate) struct PropertyIndex {
     /// Outer key: label name; middle key: property key; inner map: value bucket -> node IDs.
-    by_label: HashMap<String, HashMap<String, HashMap<IndexKey, NodeIdSet>>>,
+    by_label: FastHashMap<String, FastHashMap<String, FastHashMap<IndexKey, NodeIdSet>>>,
 }
 
 impl PropertyIndex {
@@ -213,7 +381,7 @@ impl PropertyIndex {
         match keys.entry(key) {
             Entry::Occupied(_) => false,
             Entry::Vacant(slot) => {
-                slot.insert(HashMap::new());
+                slot.insert(FastHashMap::default());
                 true
             }
         }
@@ -266,6 +434,41 @@ impl PropertyIndex {
                     }
                 }
             }
+        }
+    }
+
+    /// Batch-indexes `nodes`, avoiding repeated label map lookups when nodes share one label.
+    pub(crate) fn index_nodes_batch(&mut self, nodes: &[Node]) {
+        if self.by_label.is_empty() || nodes.is_empty() {
+            return;
+        }
+        if let Some(first_lbl) = nodes
+            .first()
+            .and_then(|n| (n.labels.len() == 1).then_some(n.labels[0].as_str()))
+        {
+            if nodes
+                .iter()
+                .all(|n| n.labels.len() == 1 && n.labels[0] == first_lbl)
+            {
+                let Some(keys) = self.by_label.get_mut(first_lbl) else {
+                    return;
+                };
+                for (prop_key, buckets) in keys.iter_mut() {
+                    buckets.reserve(nodes.len());
+                    for node in nodes {
+                        if let Some(val) = node.properties.get(prop_key) {
+                            if let Some(idx_key) = IndexKey::from_property_value(val) {
+                                buckets.entry(idx_key).or_default().insert(node.id);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        for node in nodes {
+            self.index_node(node.id, &node.labels, &node.properties);
         }
     }
 
@@ -399,13 +602,17 @@ impl PropertyIndex {
     pub(crate) fn keys_for_label(
         &self,
         label: &str,
-    ) -> Option<&HashMap<String, HashMap<IndexKey, NodeIdSet>>> {
+    ) -> Option<&FastHashMap<String, FastHashMap<IndexKey, NodeIdSet>>> {
         self.by_label.get(label)
     }
 
     /// Returns the value buckets for `(label, key)`, if registered.
     #[inline]
-    pub(crate) fn buckets_for(&self, label: &str, key: &str) -> Option<&HashMap<IndexKey, NodeIdSet>> {
+    pub(crate) fn buckets_for(
+        &self,
+        label: &str,
+        key: &str,
+    ) -> Option<&FastHashMap<IndexKey, NodeIdSet>> {
         self.by_label.get(label).and_then(|keys| keys.get(key))
     }
 }
@@ -805,7 +1012,7 @@ impl DomainRangeMap {
 /// Optional ordered range index mapping `(label, property_key) -> DomainRangeMap`.
 #[derive(Debug, Default)]
 pub(crate) struct RangeIndex {
-    by_label: HashMap<String, HashMap<String, DomainRangeMap>>,
+    by_label: FastHashMap<String, FastHashMap<String, DomainRangeMap>>,
 }
 
 impl RangeIndex {
@@ -887,6 +1094,38 @@ impl RangeIndex {
                     domain.insert_value(val, id);
                 }
             }
+        }
+    }
+
+    /// Batch-indexes `nodes`, avoiding repeated label map lookups when nodes share one label.
+    pub(crate) fn index_nodes_batch(&mut self, nodes: &[Node]) {
+        if self.by_label.is_empty() || nodes.is_empty() {
+            return;
+        }
+        if let Some(first_lbl) = nodes
+            .first()
+            .and_then(|n| (n.labels.len() == 1).then_some(n.labels[0].as_str()))
+        {
+            if nodes
+                .iter()
+                .all(|n| n.labels.len() == 1 && n.labels[0] == first_lbl)
+            {
+                let Some(keys) = self.by_label.get_mut(first_lbl) else {
+                    return;
+                };
+                for (prop_key, domain) in keys.iter_mut() {
+                    for node in nodes {
+                        if let Some(val) = node.properties.get(prop_key) {
+                            domain.insert_value(val, node.id);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        for node in nodes {
+            self.index_node(node.id, &node.labels, &node.properties);
         }
     }
 
@@ -1001,6 +1240,45 @@ mod tests {
         assert!(set.remove(n2));
         assert_eq!(set.as_slice(), &[n0]);
         assert!(set.remove(n0));
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn node_id_set_small_set_transitions_and_duplication() {
+        let mut set = NodeIdSet::default();
+        let n0 = NodeId::new(10);
+        let n1 = NodeId::new(20);
+        let n2 = NodeId::new(30);
+
+        assert!(set.is_empty());
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.as_slice(), &[]);
+        assert!(!set.remove(n0));
+
+        // Empty -> Single
+        assert!(set.insert(n0));
+        assert!(!set.insert(n0));
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.as_slice(), &[n0]);
+        assert!(!set.remove(n1));
+
+        // Single -> Empty
+        assert!(set.remove(n0));
+        assert!(set.is_empty());
+
+        // Empty -> Single -> Many via reserve
+        set.reserve(3);
+        assert!(set.insert(n0));
+        assert!(set.insert(n1));
+        assert!(set.insert(n2));
+        assert_eq!(set.len(), 3);
+
+        // Many -> Single -> Empty
+        assert!(set.remove(n0));
+        assert!(set.remove(n1));
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.as_slice(), &[n2]);
+        assert!(set.remove(n2));
         assert!(set.is_empty());
     }
 

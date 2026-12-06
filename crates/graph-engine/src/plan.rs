@@ -594,6 +594,72 @@ impl PlanExpr {
         }
     }
 
+    /// Returns `true` if this expression references any `$parameter`.
+    pub fn contains_parameter(&self) -> bool {
+        match self {
+            Self::Parameter(_) => true,
+            Self::Literal(_)
+            | Self::Variable(_)
+            | Self::CountStar
+            | Self::Wildcard
+            | Self::ExistsPattern(_)
+            | Self::ExistsSubquery(_)
+            | Self::CountSubquery(_)
+            | Self::CollectSubquery(_) => false,
+            Self::Property { expr, .. }
+            | Self::Unary { expr, .. }
+            | Self::IsNull { expr, .. }
+            | Self::HasLabel { expr, .. }
+            | Self::ExistsExpr(expr) => expr.contains_parameter(),
+            Self::List(items) => items.iter().any(Self::contains_parameter),
+            Self::Map(entries) => entries.iter().any(|(_, v)| v.contains_parameter()),
+            Self::Binary { left, right, .. } => {
+                left.contains_parameter() || right.contains_parameter()
+            }
+            Self::Index { expr, index } => expr.contains_parameter() || index.contains_parameter(),
+            Self::Slice { expr, start, end } => {
+                expr.contains_parameter()
+                    || start.as_deref().is_some_and(Self::contains_parameter)
+                    || end.as_deref().is_some_and(Self::contains_parameter)
+            }
+            Self::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(Self::contains_parameter)
+                    || when_clauses
+                        .iter()
+                        .any(|(w, t)| w.contains_parameter() || t.contains_parameter())
+                    || else_expr.as_deref().is_some_and(Self::contains_parameter)
+            }
+            Self::ListComprehension {
+                list, filter, map, ..
+            } => {
+                list.contains_parameter()
+                    || filter.as_deref().is_some_and(Self::contains_parameter)
+                    || map.as_deref().is_some_and(Self::contains_parameter)
+            }
+            Self::ListPredicate {
+                list, predicate, ..
+            } => list.contains_parameter() || predicate.contains_parameter(),
+            Self::Reduce(red) => {
+                red.init.contains_parameter()
+                    || red.list.contains_parameter()
+                    || red.expr.contains_parameter()
+            }
+            Self::MapProjection { expr, items } => {
+                expr.contains_parameter()
+                    || items.iter().any(|item| match item {
+                        PlanMapProjectionItem::Entry { value, .. } => value.contains_parameter(),
+                        PlanMapProjectionItem::Property(_)
+                        | PlanMapProjectionItem::AllProperties => false,
+                    })
+            }
+            Self::FunctionCall { args, .. } => args.iter().any(Self::contains_parameter),
+        }
+    }
+
     /// Splits a top-level `AND` tree into individual conjunct predicates.
     pub fn split_conjuncts(&self) -> Vec<Self> {
         let mut out = Vec::new();
@@ -1554,8 +1620,26 @@ pub enum PhysicalPlan {
         label: String,
         /// Indexed property key.
         property: String,
-        /// Constant equality target value.
+        /// Constant equality target value (used when `value_param` is `None`).
         value: PropertyValue,
+        /// Optional runtime `$parameter` name for schema-cached template plans.
+        value_param: Option<String>,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
+    },
+    /// Runtime correlated lookup via a secondary `(label, property)` equality index driven by
+    /// upstream bound expressions (e.g., `UNWIND $rows AS r MATCH (a:Person {uid: r[0]})`).
+    PropertyIndexJoin {
+        /// Upstream driving plan providing bindings referenced by `value_expr`.
+        input: Box<PhysicalPlan>,
+        /// Variable bound to each matching node.
+        var: String,
+        /// Indexed label.
+        label: String,
+        /// Indexed property key.
+        property: String,
+        /// Runtime expression evaluated per upstream row for the index key.
+        value_expr: PlanExpr,
         /// Optional pushed-down early-stop row limit.
         early_limit: Option<usize>,
     },
@@ -1930,10 +2014,26 @@ impl PhysicalPlan {
                 label,
                 property,
                 value,
+                value_param,
                 early_limit,
             } => {
                 let lim = format_limit_tag(*early_limit);
-                format!("PropertyIndexSeek ({var}:{label} {{{property} = {value}}}){lim}")
+                if let Some(pname) = value_param {
+                    format!("PropertyIndexSeek ({var}:{label} {{{property} = ${pname}}}){lim}")
+                } else {
+                    format!("PropertyIndexSeek ({var}:{label} {{{property} = {value}}}){lim}")
+                }
+            }
+            Self::PropertyIndexJoin {
+                var,
+                label,
+                property,
+                value_expr,
+                early_limit,
+                ..
+            } => {
+                let lim = format_limit_tag(*early_limit);
+                format!("PropertyIndexJoin ({var}:{label} {{{property} = {value_expr}}}){lim}")
             }
             Self::PropertyRangeSeek {
                 var,
@@ -2234,6 +2334,7 @@ impl PhysicalPlan {
             | Self::RollbackTransactionOp => {}
 
             Self::Filter { input, .. }
+            | Self::PropertyIndexJoin { input, .. }
             | Self::Expand { input, .. }
             | Self::VarLengthExpand { input, .. }
             | Self::ShortestPath { input, .. }
@@ -2384,6 +2485,27 @@ impl Planner {
         let mut ctx = PlanBuildContext::default();
         let (plan, _bound_vars) = self.plan_node(store, logical, None, params, &mut ctx)?;
         Ok(optimize_physical_plan_with_params(plan, params))
+    }
+
+    /// Compiles a parameter-independent [`PhysicalPlan`] template reusable across distinct
+    /// [`QueryParams`] bindings for the same schema version, using runtime `value_param` seeks
+    /// for `var.prop = $param` predicates. Returns `Ok(None)` when planning depends on runtime
+    /// parameter values (e.g., parameterized `LIMIT`/`SKIP` or range-indexed comparisons).
+    pub fn plan_template<S: GraphStore>(
+        &self,
+        store: &S,
+        logical: &LogicalPlan,
+    ) -> Result<Option<PhysicalPlan>> {
+        let empty = QueryParams::new();
+        let mut ctx = PlanBuildContext {
+            template_mode: true,
+            ..PlanBuildContext::default()
+        };
+        let (plan, _bound_vars) = self.plan_node(store, logical, None, &empty, &mut ctx)?;
+        if ctx.template_blocked {
+            return Ok(None);
+        }
+        Ok(Some(optimize_physical_plan_with_params(plan, &empty)))
     }
 
     /// Builds an early-stopping (`limit=1`) physical probe plan for `EXISTS(<pattern>)`
@@ -3042,12 +3164,31 @@ impl Planner {
                 let connects_existing = nodes.iter().any(|n| bound_vars.contains(n));
                 let est = if connects_existing {
                     0
+                } else if !is_initial_single_row
+                    && !bound_vars.is_empty()
+                    && find_dynamic_index_join_anchor(
+                        store,
+                        &nodes,
+                        &node_infos,
+                        &remaining_predicates,
+                        &bound_vars,
+                    )
+                    .is_some()
+                {
+                    1
                 } else {
                     nodes
                         .iter()
                         .map(|n| {
-                            estimate_anchor(store, n, &node_infos, &remaining_predicates, params)
-                                .rank_cost()
+                            estimate_anchor(
+                                store,
+                                n,
+                                &node_infos,
+                                &remaining_predicates,
+                                params,
+                                ctx.template_mode,
+                            )
+                            .rank_cost()
                         })
                         .min()
                         .unwrap_or(usize::MAX)
@@ -3084,6 +3225,71 @@ impl Planner {
                     sb.insert(n.clone());
                 }
                 (p, sb, true)
+            } else if !is_initial_single_row && !bound_vars.is_empty() {
+                if let Some((anchor_var, label, property, value_expr, consumed_pred_idx)) =
+                    find_dynamic_index_join_anchor(
+                        store,
+                        &comp_nodes,
+                        &node_infos,
+                        &remaining_predicates,
+                        &bound_vars,
+                    )
+                {
+                    if consumed_pred_idx < remaining_predicates.len() {
+                        remaining_predicates.remove(consumed_pred_idx);
+                    }
+                    remove_redundant_has_label(&mut remaining_predicates, &anchor_var, &label);
+                    add_extra_label_filters(
+                        &node_infos,
+                        &anchor_var,
+                        Some(&label),
+                        &mut remaining_predicates,
+                    );
+                    let prev = std::mem::replace(&mut current_plan, PhysicalPlan::SingleRow);
+                    let mut p = PhysicalPlan::PropertyIndexJoin {
+                        input: Box::new(prev),
+                        var: anchor_var.clone(),
+                        label,
+                        property,
+                        value_expr,
+                        early_limit: None,
+                    };
+                    let mut sb = bound_vars.clone();
+                    sb.insert(anchor_var);
+                    p = pushdown_applicable_filters(p, &sb, &mut remaining_predicates);
+                    (p, sb, true)
+                } else {
+                    let anchor_choice = select_best_anchor(
+                        store,
+                        &comp_nodes,
+                        &node_infos,
+                        &remaining_predicates,
+                        params,
+                        ctx.template_mode,
+                    );
+                    if ctx.template_mode
+                        && !matches!(anchor_choice.scan, AnchorScan::PropertyIndexSeek { .. })
+                        && comp_has_param_range_on_range_prop(
+                            store,
+                            &comp_nodes,
+                            &node_infos,
+                            &remaining_predicates,
+                        )
+                    {
+                        ctx.template_blocked = true;
+                    }
+                    let anchor_var = anchor_choice.var.clone();
+                    let mut p = materialize_anchor_scan(
+                        anchor_choice.scan,
+                        &anchor_var,
+                        &node_infos,
+                        &mut remaining_predicates,
+                    );
+                    let mut sb = BTreeSet::new();
+                    sb.insert(anchor_var);
+                    p = pushdown_applicable_filters(p, &sb, &mut remaining_predicates);
+                    (p, sb, false)
+                }
             } else {
                 let anchor_choice = select_best_anchor(
                     store,
@@ -3091,86 +3297,26 @@ impl Planner {
                     &node_infos,
                     &remaining_predicates,
                     params,
+                    ctx.template_mode,
                 );
+                if ctx.template_mode
+                    && !matches!(anchor_choice.scan, AnchorScan::PropertyIndexSeek { .. })
+                    && comp_has_param_range_on_range_prop(
+                        store,
+                        &comp_nodes,
+                        &node_infos,
+                        &remaining_predicates,
+                    )
+                {
+                    ctx.template_blocked = true;
+                }
                 let anchor_var = anchor_choice.var.clone();
-                let mut p = match anchor_choice.scan {
-                    AnchorScan::PropertyIndexSeek {
-                        label,
-                        property,
-                        value,
-                        consumed_pred_idx,
-                    } => {
-                        if let Some(idx) = consumed_pred_idx {
-                            if idx < remaining_predicates.len() {
-                                remaining_predicates.remove(idx);
-                            }
-                        }
-                        remove_redundant_has_label(&mut remaining_predicates, &anchor_var, &label);
-                        add_extra_label_filters(
-                            &node_infos,
-                            &anchor_var,
-                            Some(&label),
-                            &mut remaining_predicates,
-                        );
-                        PhysicalPlan::PropertyIndexSeek {
-                            var: anchor_var.clone(),
-                            label,
-                            property,
-                            value,
-                            early_limit: None,
-                        }
-                    }
-                    AnchorScan::PropertyRangeSeek {
-                        label,
-                        property,
-                        lower,
-                        upper,
-                        consumed_pred_indices,
-                    } => {
-                        if !consumed_pred_indices.is_empty() {
-                            let mut idx: usize = 0;
-                            remaining_predicates.retain(|_| {
-                                let keep = !consumed_pred_indices.contains(&idx);
-                                idx += 1;
-                                keep
-                            });
-                        }
-                        remove_redundant_has_label(&mut remaining_predicates, &anchor_var, &label);
-                        add_extra_label_filters(
-                            &node_infos,
-                            &anchor_var,
-                            Some(&label),
-                            &mut remaining_predicates,
-                        );
-                        PhysicalPlan::PropertyRangeSeek {
-                            var: anchor_var.clone(),
-                            label,
-                            property,
-                            lower,
-                            upper,
-                            early_limit: None,
-                        }
-                    }
-                    AnchorScan::LabelScan { label } => {
-                        remove_redundant_has_label(&mut remaining_predicates, &anchor_var, &label);
-                        add_extra_label_filters(
-                            &node_infos,
-                            &anchor_var,
-                            Some(&label),
-                            &mut remaining_predicates,
-                        );
-                        PhysicalPlan::LabelScan {
-                            var: anchor_var.clone(),
-                            label,
-                            early_limit: None,
-                        }
-                    }
-                    AnchorScan::AllNodesScan => PhysicalPlan::AllNodesScan {
-                        var: anchor_var.clone(),
-                        early_limit: None,
-                    },
-                };
-
+                let mut p = materialize_anchor_scan(
+                    anchor_choice.scan,
+                    &anchor_var,
+                    &node_infos,
+                    &mut remaining_predicates,
+                );
                 let mut sb = BTreeSet::new();
                 sb.insert(anchor_var);
                 p = pushdown_applicable_filters(p, &sb, &mut remaining_predicates);
@@ -3403,6 +3549,12 @@ impl Planner {
         }
 
         if skip.is_some() || limit.is_some() {
+            if ctx.template_mode
+                && (skip.is_some_and(PlanExpr::contains_parameter)
+                    || limit.is_some_and(PlanExpr::contains_parameter))
+            {
+                ctx.template_blocked = true;
+            }
             plan = PhysicalPlan::SkipLimit {
                 input: Box::new(plan),
                 skip: skip.cloned(),
@@ -3474,6 +3626,12 @@ impl Planner {
         }
 
         if skip.is_some() || limit.is_some() {
+            if ctx.template_mode
+                && (skip.is_some_and(PlanExpr::contains_parameter)
+                    || limit.is_some_and(PlanExpr::contains_parameter))
+            {
+                ctx.template_blocked = true;
+            }
             plan = PhysicalPlan::SkipLimit {
                 input: Box::new(plan),
                 skip: skip.cloned(),
@@ -3891,6 +4049,22 @@ fn optimize_physical_plan_with_params(plan: PhysicalPlan, params: &QueryParams) 
             }
         }
 
+        PhysicalPlan::PropertyIndexJoin {
+            input,
+            var,
+            label,
+            property,
+            value_expr,
+            early_limit,
+        } => PhysicalPlan::PropertyIndexJoin {
+            input: Box::new(optimize_physical_plan_with_params(*input, params)),
+            var,
+            label,
+            property,
+            value_expr,
+            early_limit,
+        },
+
         PhysicalPlan::Expand {
             input,
             from_var,
@@ -4206,6 +4380,7 @@ fn try_push_early_limit(plan: &mut PhysicalPlan, needed: usize) {
         | PhysicalPlan::LabelScan { early_limit, .. }
         | PhysicalPlan::PropertyIndexSeek { early_limit, .. }
         | PhysicalPlan::PropertyRangeSeek { early_limit, .. }
+        | PhysicalPlan::PropertyIndexJoin { early_limit, .. }
         | PhysicalPlan::Filter { early_limit, .. }
         | PhysicalPlan::Expand { early_limit, .. }
         | PhysicalPlan::VarLengthExpand { early_limit, .. }
@@ -4265,7 +4440,8 @@ pub(crate) fn physical_output_columns(plan: &PhysicalPlan) -> Vec<String> {
             .collect(),
         PhysicalPlan::Distinct { input }
         | PhysicalPlan::Sort { input, .. }
-        | PhysicalPlan::SkipLimit { input, .. } => physical_output_columns(input),
+        | PhysicalPlan::SkipLimit { input, .. }
+        | PhysicalPlan::PropertyIndexJoin { input, .. } => physical_output_columns(input),
         PhysicalPlan::Union { left, .. } => physical_output_columns(left),
         _ => Vec::new(),
     }
@@ -4294,6 +4470,8 @@ struct PlanBuildContext {
     anon_edge_seq: usize,
     agg_seq: usize,
     grp_seq: usize,
+    template_mode: bool,
+    template_blocked: bool,
 }
 
 impl PlanBuildContext {
@@ -4368,6 +4546,7 @@ enum AnchorScan {
         label: String,
         property: String,
         value: PropertyValue,
+        value_param: Option<String>,
         consumed_pred_idx: Option<usize>,
     },
     PropertyRangeSeek {
@@ -4513,6 +4692,157 @@ fn extract_var_prop_eq<'a>(
     }
 
     None
+}
+
+fn materialize_anchor_scan(
+    scan: AnchorScan,
+    anchor_var: &str,
+    node_infos: &BTreeMap<String, PlannedNodeInfo>,
+    remaining_predicates: &mut Vec<PlanExpr>,
+) -> PhysicalPlan {
+    match scan {
+        AnchorScan::PropertyIndexSeek {
+            label,
+            property,
+            value,
+            value_param,
+            consumed_pred_idx,
+        } => {
+            if let Some(idx) = consumed_pred_idx {
+                if idx < remaining_predicates.len() {
+                    remaining_predicates.remove(idx);
+                }
+            }
+            remove_redundant_has_label(remaining_predicates, anchor_var, &label);
+            add_extra_label_filters(node_infos, anchor_var, Some(&label), remaining_predicates);
+            PhysicalPlan::PropertyIndexSeek {
+                var: anchor_var.to_owned(),
+                label,
+                property,
+                value,
+                value_param,
+                early_limit: None,
+            }
+        }
+        AnchorScan::PropertyRangeSeek {
+            label,
+            property,
+            lower,
+            upper,
+            consumed_pred_indices,
+        } => {
+            if !consumed_pred_indices.is_empty() {
+                let mut idx: usize = 0;
+                remaining_predicates.retain(|_| {
+                    let keep = !consumed_pred_indices.contains(&idx);
+                    idx += 1;
+                    keep
+                });
+            }
+            remove_redundant_has_label(remaining_predicates, anchor_var, &label);
+            add_extra_label_filters(node_infos, anchor_var, Some(&label), remaining_predicates);
+            PhysicalPlan::PropertyRangeSeek {
+                var: anchor_var.to_owned(),
+                label,
+                property,
+                lower,
+                upper,
+                early_limit: None,
+            }
+        }
+        AnchorScan::LabelScan { label } => {
+            remove_redundant_has_label(remaining_predicates, anchor_var, &label);
+            add_extra_label_filters(node_infos, anchor_var, Some(&label), remaining_predicates);
+            PhysicalPlan::LabelScan {
+                var: anchor_var.to_owned(),
+                label,
+                early_limit: None,
+            }
+        }
+        AnchorScan::AllNodesScan => PhysicalPlan::AllNodesScan {
+            var: anchor_var.to_owned(),
+            early_limit: None,
+        },
+    }
+}
+
+fn extract_var_prop_dynamic_eq<'a>(
+    expr: &'a PlanExpr,
+    target_var: &str,
+    bound_vars: &BTreeSet<String>,
+) -> Option<(&'a str, &'a PlanExpr)> {
+    let PlanExpr::Binary {
+        left,
+        op: PlanBinaryOp::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+
+    let check = |prop_side: &'a PlanExpr, val_side: &'a PlanExpr| -> Option<(&'a str, &'a PlanExpr)> {
+        let PlanExpr::Property { expr: target, key } = prop_side else {
+            return None;
+        };
+        let PlanExpr::Variable(var) = target.as_ref() else {
+            return None;
+        };
+        if var != target_var {
+            return None;
+        }
+        let refs = val_side.referenced_vars();
+        if !refs.is_empty() && refs.iter().all(|rv| bound_vars.contains(rv)) {
+            Some((key.as_str(), val_side))
+        } else {
+            None
+        }
+    };
+
+    check(left.as_ref(), right.as_ref()).or_else(|| check(right.as_ref(), left.as_ref()))
+}
+
+fn find_dynamic_index_join_anchor<S: GraphStore>(
+    store: &S,
+    comp_nodes: &[String],
+    node_infos: &BTreeMap<String, PlannedNodeInfo>,
+    predicates: &[PlanExpr],
+    bound_vars: &BTreeSet<String>,
+) -> Option<(String, String, String, PlanExpr, usize)> {
+    let mut best: Option<(usize, String, String, String, PlanExpr, usize)> = None;
+    for var in comp_nodes {
+        let labels = node_infos
+            .get(var)
+            .map(|i| i.labels.as_slice())
+            .unwrap_or(&[]);
+        if labels.is_empty() {
+            continue;
+        }
+        for (pred_idx, pred) in predicates.iter().enumerate() {
+            let Some((key, val_expr)) = extract_var_prop_dynamic_eq(pred, var, bound_vars) else {
+                continue;
+            };
+            for label in labels {
+                if store.has_property_index(label, key) {
+                    let lcount = store.label_count(label);
+                    let replace = match &best {
+                        None => true,
+                        Some((best_lcount, ..)) => lcount < *best_lcount,
+                    };
+                    if replace {
+                        best = Some((
+                            lcount,
+                            var.clone(),
+                            label.clone(),
+                            key.to_owned(),
+                            val_expr.clone(),
+                            pred_idx,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, var, label, key, val_expr, pred_idx)| (var, label, key, val_expr, pred_idx))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -4715,37 +5045,122 @@ struct BestRangeCandidate {
     est_card: usize,
 }
 
+fn extract_var_prop_eq_or_param<'a>(
+    expr: &'a PlanExpr,
+    params: &QueryParams,
+    allow_param_seek: bool,
+) -> Option<(&'a str, &'a str, PropertyValue, Option<String>)> {
+    if let Some((var, key, val)) = extract_var_prop_eq(expr, params) {
+        return Some((var, key, val, None));
+    }
+    if !allow_param_seek {
+        return None;
+    }
+    let PlanExpr::Binary {
+        left,
+        op: PlanBinaryOp::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    if let (PlanExpr::Property { expr: target, key }, PlanExpr::Parameter(pname)) =
+        (left.as_ref(), right.as_ref())
+    {
+        if let PlanExpr::Variable(var) = target.as_ref() {
+            return Some((var.as_str(), key.as_str(), PropertyValue::Null, Some(pname.clone())));
+        }
+    }
+    if let (PlanExpr::Parameter(pname), PlanExpr::Property { expr: target, key }) =
+        (left.as_ref(), right.as_ref())
+    {
+        if let PlanExpr::Variable(var) = target.as_ref() {
+            return Some((var.as_str(), key.as_str(), PropertyValue::Null, Some(pname.clone())));
+        }
+    }
+    None
+}
+
+fn comp_has_param_range_on_range_prop<S: GraphStore>(
+    store: &S,
+    comp_nodes: &[String],
+    node_infos: &BTreeMap<String, PlannedNodeInfo>,
+    predicates: &[PlanExpr],
+) -> bool {
+    for pred in predicates {
+        let PlanExpr::Binary { left, op, right } = pred else {
+            continue;
+        };
+        if !matches!(
+            op,
+            PlanBinaryOp::Eq
+                | PlanBinaryOp::Lt
+                | PlanBinaryOp::Lte
+                | PlanBinaryOp::Gt
+                | PlanBinaryOp::Gte
+                | PlanBinaryOp::StartsWith
+        ) {
+            continue;
+        }
+        let check = |prop_side: &PlanExpr, val_side: &PlanExpr| -> bool {
+            let PlanExpr::Property { expr: target, key } = prop_side else {
+                return false;
+            };
+            let PlanExpr::Variable(var) = target.as_ref() else {
+                return false;
+            };
+            if !comp_nodes.iter().any(|n| n == var) || !val_side.contains_parameter() {
+                return false;
+            }
+            node_infos.get(var).is_some_and(|info| {
+                info.labels
+                    .iter()
+                    .any(|lbl| store.has_range_index(lbl, key))
+            })
+        };
+        if check(left.as_ref(), right.as_ref())
+            || (*op != PlanBinaryOp::StartsWith && check(right.as_ref(), left.as_ref()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn estimate_anchor<S: GraphStore>(
     store: &S,
     var: &str,
     node_infos: &BTreeMap<String, PlannedNodeInfo>,
     predicates: &[PlanExpr],
     params: &QueryParams,
+    allow_param_seek: bool,
 ) -> AnchorCandidate {
     let labels = node_infos
         .get(var)
         .map(|i| i.labels.as_slice())
         .unwrap_or(&[]);
 
-    let mut eq_preds: Vec<(usize, &str, PropertyValue)> = Vec::new();
+    let mut eq_preds: Vec<(usize, &str, PropertyValue, Option<String>)> = Vec::new();
     for (idx, pred) in predicates.iter().enumerate() {
-        if let Some((pvar, key, val)) = extract_var_prop_eq(pred, params) {
+        if let Some((pvar, key, val, pname)) =
+            extract_var_prop_eq_or_param(pred, params, allow_param_seek)
+        {
             if pvar == var {
-                eq_preds.push((idx, key, val));
+                eq_preds.push((idx, key, val, pname));
             }
         }
     }
     let has_eq_filter = !eq_preds.is_empty();
 
     // Tier 0: Exact secondary property index seek (`PropertyIndexSeek`).
-    let mut best_seek: Option<(usize, String, String, PropertyValue, usize)> = None;
+    let mut best_seek: Option<(usize, String, String, PropertyValue, Option<String>, usize)> = None;
     for label in labels {
         let lcount = store.label_count(label);
-        for (pred_idx, key, val) in &eq_preds {
+        for (pred_idx, key, val, pname) in &eq_preds {
             if store.has_property_index(label, key) {
                 let replace = match &best_seek {
                     None => true,
-                    Some((best_lcount, _, _, _, _)) => lcount < *best_lcount,
+                    Some((best_lcount, ..)) => lcount < *best_lcount,
                 };
                 if replace {
                     best_seek = Some((
@@ -4753,6 +5168,7 @@ fn estimate_anchor<S: GraphStore>(
                         label.clone(),
                         (*key).to_owned(),
                         val.clone(),
+                        pname.clone(),
                         *pred_idx,
                     ));
                 }
@@ -4760,13 +5176,14 @@ fn estimate_anchor<S: GraphStore>(
         }
     }
 
-    if let Some((lcount, label, property, value, pred_idx)) = best_seek {
+    if let Some((lcount, label, property, value, value_param, pred_idx)) = best_seek {
         return AnchorCandidate {
             var: var.to_owned(),
             scan: AnchorScan::PropertyIndexSeek {
                 label,
                 property,
                 value,
+                value_param,
                 consumed_pred_idx: Some(pred_idx),
             },
             tier: 0,
@@ -4893,10 +5310,18 @@ fn select_best_anchor<S: GraphStore>(
     node_infos: &BTreeMap<String, PlannedNodeInfo>,
     predicates: &[PlanExpr],
     params: &QueryParams,
+    allow_param_seek: bool,
 ) -> AnchorCandidate {
     let mut best: Option<AnchorCandidate> = None;
     for var in comp_nodes {
-        let candidate = estimate_anchor(store, var, node_infos, predicates, params);
+        let candidate = estimate_anchor(
+            store,
+            var,
+            node_infos,
+            predicates,
+            params,
+            allow_param_seek,
+        );
         let is_better = match &best {
             None => true,
             Some(current) => candidate.rank_key() < current.rank_key(),

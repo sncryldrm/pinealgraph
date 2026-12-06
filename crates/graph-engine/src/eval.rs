@@ -16,11 +16,12 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Per-execution runtime context holding query parameters, executor config, and a lock-free
-/// compiled regex cache (eliminating repeated `Regex::new` compilation across scanned rows).
+/// Per-execution runtime context holding query parameters, executor config, a lock-free
+/// compiled regex cache, and borrowed `$param` list slices for zero-clone `UNWIND`.
 #[derive(Debug)]
 pub(crate) struct ExecCtx<'a> {
     pub(crate) params: &'a QueryParams,
+    pub(crate) param_lists: Vec<&'a [PropertyValue]>,
     pub(crate) regex_cache: HashMap<String, Regex>,
     pub(crate) config: ExecutionConfig,
 }
@@ -30,6 +31,7 @@ impl<'a> ExecCtx<'a> {
     pub(crate) fn new(params: &'a QueryParams, config: ExecutionConfig) -> Self {
         Self {
             params,
+            param_lists: Vec::new(),
             regex_cache: HashMap::new(),
             config,
         }
@@ -134,6 +136,8 @@ pub(crate) enum BindingValue {
         nodes: Vec<NodeId>,
         edges: Vec<EdgeId>,
     },
+    /// Zero-clone reference into `ExecCtx::param_lists[list_id][elem_idx]` for `UNWIND $param`.
+    ParamElem(u32, u32),
     Eval(EvalValue),
 }
 
@@ -145,6 +149,7 @@ impl BindingValue {
             Self::Edge(_) => "Relationship",
             Self::EdgeList(_) => "List<Relationship>",
             Self::Path { .. } => "Path",
+            Self::ParamElem(..) => "ParameterElement",
             Self::Eval(v) => v.type_name(),
         }
     }
@@ -278,6 +283,7 @@ pub(crate) fn canonical_float(v: f64) -> CanonicalNumber {
 pub(crate) fn materialize_binding<S: GraphStore>(
     store: &S,
     binding: &BindingValue,
+    ctx: &ExecCtx<'_>,
 ) -> Result<EvalValue> {
     match binding {
         BindingValue::Node(nid) => store
@@ -301,7 +307,149 @@ pub(crate) fn materialize_binding<S: GraphStore>(
             nodes: nodes.clone(),
             edges: edges.clone(),
         }),
+        BindingValue::ParamElem(list_id, elem_idx) => Ok(ctx
+            .param_lists
+            .get(*list_id as usize)
+            .and_then(|items| items.get(*elem_idx as usize))
+            .cloned()
+            .map_or_else(EvalValue::null, EvalValue::Scalar)),
         BindingValue::Eval(v) => Ok(v.clone()),
+    }
+}
+
+/// Zero-copy borrowed key handle for `PropertyIndexJoin` that never borrows from `ExecRow`
+/// or `ExecCtx`, allowing `emit(row, ctx)` to mutate both inside the index callback.
+pub(crate) enum IndexKeyRef<'a> {
+    Skip,
+    Ref(&'a PropertyValue),
+    Owned(PropertyValue),
+}
+
+pub(crate) fn try_borrow_index_key<'a, S: GraphStore>(
+    store: &'a S,
+    row: &ExecRow,
+    expr: &'a PlanExpr,
+    params: &'a QueryParams,
+    param_lists: &[&'a [PropertyValue]],
+) -> Result<Option<IndexKeyRef<'a>>> {
+    match expr {
+        PlanExpr::Literal(pv) => {
+            if pv.is_null() {
+                Ok(Some(IndexKeyRef::Skip))
+            } else {
+                Ok(Some(IndexKeyRef::Ref(pv)))
+            }
+        }
+        PlanExpr::Parameter(name) => {
+            let pv = params.get(name).ok_or_else(|| {
+                GraphError::Execution(format!("missing query parameter: ${name}"))
+            })?;
+            if pv.is_null() {
+                Ok(Some(IndexKeyRef::Skip))
+            } else {
+                Ok(Some(IndexKeyRef::Ref(pv)))
+            }
+        }
+        PlanExpr::Variable(var) => {
+            let Some(binding) = row.get(var) else {
+                return Ok(None);
+            };
+            match binding {
+                BindingValue::ParamElem(lid, eidx) => {
+                    let Some(pv) = param_lists
+                        .get(*lid as usize)
+                        .and_then(|s| s.get(*eidx as usize))
+                    else {
+                        return Ok(Some(IndexKeyRef::Skip));
+                    };
+                    if pv.is_null() {
+                        Ok(Some(IndexKeyRef::Skip))
+                    } else {
+                        Ok(Some(IndexKeyRef::Ref(pv)))
+                    }
+                }
+                BindingValue::Eval(EvalValue::Scalar(pv)) => {
+                    if pv.is_null() {
+                        Ok(Some(IndexKeyRef::Skip))
+                    } else {
+                        Ok(Some(IndexKeyRef::Owned(pv.clone())))
+                    }
+                }
+                BindingValue::Node(_)
+                | BindingValue::Edge(_)
+                | BindingValue::EdgeList(_)
+                | BindingValue::Path { .. }
+                | BindingValue::Eval(_) => Ok(Some(IndexKeyRef::Skip)),
+            }
+        }
+        PlanExpr::Index { expr: target, index } => {
+            let (PlanExpr::Variable(var), PlanExpr::Literal(PropertyValue::Int(raw_idx))) =
+                (target.as_ref(), index.as_ref())
+            else {
+                return Ok(None);
+            };
+            let Some(BindingValue::ParamElem(lid, eidx)) = row.get(var) else {
+                return Ok(None);
+            };
+            let Some(pv) = param_lists
+                .get(*lid as usize)
+                .and_then(|s| s.get(*eidx as usize))
+            else {
+                return Ok(Some(IndexKeyRef::Skip));
+            };
+            match pv {
+                PropertyValue::Null => Ok(Some(IndexKeyRef::Skip)),
+                PropertyValue::List(items) => {
+                    let len = items.len() as i64;
+                    let pos = if *raw_idx < 0 {
+                        len + *raw_idx
+                    } else {
+                        *raw_idx
+                    };
+                    if pos < 0 || pos >= len {
+                        Ok(Some(IndexKeyRef::Skip))
+                    } else {
+                        let elem = &items[pos as usize];
+                        if elem.is_null() {
+                            Ok(Some(IndexKeyRef::Skip))
+                        } else {
+                            Ok(Some(IndexKeyRef::Ref(elem)))
+                        }
+                    }
+                }
+                _ => Ok(None),
+            }
+        }
+        PlanExpr::Property { expr: target, key } => {
+            let PlanExpr::Variable(var) = target.as_ref() else {
+                return Ok(None);
+            };
+            let Some(binding) = row.get(var) else {
+                return Ok(None);
+            };
+            match binding {
+                BindingValue::Node(nid) => {
+                    let node = store
+                        .get_node(*nid)
+                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    Ok(Some(match node.property(key) {
+                        Some(p) if !p.is_null() => IndexKeyRef::Ref(p),
+                        _ => IndexKeyRef::Skip,
+                    }))
+                }
+                BindingValue::Edge(eid) => {
+                    let edge = store
+                        .get_edge(*eid)
+                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    Ok(Some(match edge.property(key) {
+                        Some(p) if !p.is_null() => IndexKeyRef::Ref(p),
+                        _ => IndexKeyRef::Skip,
+                    }))
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
     }
 }
 
@@ -620,7 +768,7 @@ pub(crate) fn eval_expr<S: GraphStore>(
             let binding = row
                 .get(name)
                 .ok_or_else(|| GraphError::Execution(format!("unbound variable `{name}`")))?;
-            materialize_binding(store, binding)
+            materialize_binding(store, binding, ctx)
         }
 
         PlanExpr::Wildcard => Err(GraphError::Planning(
@@ -662,6 +810,19 @@ pub(crate) fn eval_expr<S: GraphStore>(
                             .map_or_else(EvalValue::null, EvalValue::Scalar)),
                         BindingValue::Eval(EvalValue::Map(m)) => {
                             Ok(m.get(key).cloned().unwrap_or_else(EvalValue::null))
+                        }
+                        BindingValue::ParamElem(lid, eidx) => {
+                            let elem = ctx
+                                .param_lists
+                                .get(*lid as usize)
+                                .and_then(|items| items.get(*eidx as usize));
+                            match elem {
+                                None | Some(PropertyValue::Null) => Ok(EvalValue::null()),
+                                Some(pv) => Err(GraphError::TypeError(format!(
+                                    "cannot access property `{key}` on {}",
+                                    EvalValue::Scalar(pv.clone()).type_name()
+                                ))),
+                            }
                         }
                         other => Err(GraphError::TypeError(format!(
                             "cannot access property `{key}` on {}",
@@ -742,6 +903,19 @@ pub(crate) fn eval_expr<S: GraphStore>(
                         }
                         BindingValue::Eval(EvalValue::Scalar(PropertyValue::Null)) => {
                             Ok(EvalValue::null())
+                        }
+                        BindingValue::ParamElem(lid, eidx) => {
+                            let elem = ctx
+                                .param_lists
+                                .get(*lid as usize)
+                                .and_then(|items| items.get(*eidx as usize));
+                            match elem {
+                                None | Some(PropertyValue::Null) => Ok(EvalValue::null()),
+                                Some(pv) => Err(GraphError::TypeError(format!(
+                                    "cannot check label `:{label}` on {}",
+                                    EvalValue::Scalar(pv.clone()).type_name()
+                                ))),
+                            }
                         }
                         BindingValue::Eval(EvalValue::Node(n)) => {
                             Ok(EvalValue::from(n.has_label(label)))
@@ -859,6 +1033,40 @@ fn eval_index<S: GraphStore>(
     index_expr: &PlanExpr,
     ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
+    if let PlanExpr::Variable(var) = target_expr {
+        if let Some(BindingValue::ParamElem(lid, eidx)) = row.get(var) {
+            if let Some(PropertyValue::List(items)) = ctx
+                .param_lists
+                .get(*lid as usize)
+                .and_then(|s| s.get(*eidx as usize))
+            {
+                let items_len = items.len();
+                let index = eval_expr(store, row, index_expr, ctx)?;
+                if index.is_null() {
+                    return Ok(EvalValue::null());
+                }
+                let Some(i) = index.as_i64() else {
+                    return Err(GraphError::TypeError(format!(
+                        "list index must be an Integer, got {}",
+                        index.type_name()
+                    )));
+                };
+                let len = items_len as i64;
+                let pos = if i < 0 { len + i } else { i };
+                return if pos < 0 || pos >= len {
+                    Ok(EvalValue::null())
+                } else {
+                    let elem = ctx.param_lists[*lid as usize][*eidx as usize]
+                        .as_list()
+                        .and_then(|list| list.get(pos as usize))
+                        .cloned()
+                        .unwrap_or(PropertyValue::Null);
+                    Ok(EvalValue::Scalar(elem))
+                };
+            }
+        }
+    }
+
     let target = eval_expr(store, row, target_expr, ctx)?;
     let index = eval_expr(store, row, index_expr, ctx)?;
     if target.is_null() || index.is_null() {
@@ -1213,7 +1421,7 @@ fn eval_reduce<S: GraphStore>(
         inner_row.bindings[acc_slot].1 = BindingValue::from_eval(next);
     }
 
-    materialize_binding(store, &inner_row.bindings[acc_slot].1)
+    materialize_binding(store, &inner_row.bindings[acc_slot].1, ctx)
 }
 
 fn eval_map_projection<S: GraphStore>(

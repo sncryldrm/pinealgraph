@@ -154,3 +154,23 @@ Faz 1 dalları birleştirilip `cargo test --workspace` geçtikten sonra yürüt�
   - **Vektör Benzerliği & k-NN:** `cosineSimilarity`, `euclideanDistance`, `dotProduct` (`57` fonksiyon) ve `CALL algo.knn(label, embeddingProp, queryVector, k [, metric]) YIELD node, score` (`11` prosedür) + kapsamlı testler
 - [x] **Skill Güncelleme, Studio Senkronizasyonu & Bağımsız Denetim (`@verifier-v4`)**:
   - `.agent/skills/*`, `docs/ARCHITECTURE.md`, `crates/graph-studio` (151 girdili `? Ref`, 24 hazır sorgu) ve `PLAN.md` güncellemesi + `cargo test --workspace` (192 passed, 0 failed, 0 ignored) ve `cargo clippy --workspace --all-targets -- -D warnings` sıfır hata/uyarı doğrulaması
+
+---
+
+## Faz 8: HTTP/1.1 Keep-Alive Sunucusu, `PropertyIndexJoin`, `compact: true` & 20/20 Canlı Docker-vs-Neo4j Zaferi
+- [x] **@engine-p8 (`crates/graph-{core,engine}`)**:
+  - Çalışma zamanı `PropertyIndexJoin` (`UNWIND $rows` & ilişkili `OPTIONAL MATCH`), `exec_create` toplu `create_nodes_batch`/`create_edges_batch` fast path'leri ve çoklu-işlem mutasyonları için örtük tek-`sync_data()` WAL transaction sarmalaması (`is_wal_enabled`, `plan_needs_implicit_tx`)
+- [x] **@studio-p8 (`crates/graph-studio`)**:
+  - `tiny_http` yerine sıfır-kilitli özel HTTP/1.1 Keep-Alive sunucusu (`TcpListener` + `TCP_NODELAY` + 64 KiB tampon + `chunked`/`100-continue`/8 MiB sınırı), `StudioApp::prepared_cache`, tek-geçişli `QueryParams` çözümü ve sıfır-tahsisli `compact: true` yanıt modu
+- [x] **@bench-p8 (`crates/graph-bench`, `benchmarks/`)**:
+  - `RustHttpClient` `compact: true` + `5,000`-satırlık `UNWIND $rows` düğüm/kenar parça eşitliği ve canlı 3 yönlü Docker-vs-Docker kıyaslamasında **20/20** galibiyet (`Batch Node 10k` `21.51x`, `1-Hop` `19.04x`, `Batch Node 100k` `6.69x`, `Batch Edge 612.2k` `5.17x`)
+
+---
+
+## Faz 9: Sıfır-Tahsisli Depolama/İndeks/WAL, `ParamElem` + Akışlı `CreateOp`, Şema-Sürümlü `plan_template` & `lto = "fat"`
+- [x] **@storage-p9 (`crates/graph-{core,storage}`, `Cargo.toml`)**:
+  - Small-Set `NodeIdSet { Empty, Single, Many }`, `FastHashMap`, tek-etiketli/tek-tipli toplu yazma fast path'leri, `schema_version: u64`, `WAL_BUF_CAPACITY = 256 KiB` ön-rezerve toplu kodlama ve `[profile.release] lto = "fat"`
+- [x] **@engine-studio-p9 (`crates/graph-{engine,studio}`)**:
+  - Sıfır-klonlu `UNWIND $param` (`BindingValue::ParamElem` + `try_borrow_index_key`), akışlı üst-düzey `CreateOp`, şema-sürümlü `QueryEngine::plan_template` (`PropertyIndexSeek { value_param }`) + `StudioApp` şablon plan önbelleği, `;`-siz tekil sorgu fast path'i ve Keep-Alive bağlantı başı `mpsc`/tampon yeniden kullanımı
+- [x] **Canlı Doğrulama, Skill/Dokümantasyon Güncellemesi & Son Denetim**:
+  - Canlı 3 yönlü benchmark (`1 PASS`, `27 IMPROVED`, `0 REGRESSION`; `Batch Node 10k` `35.79M ops/s`, `WAL Batch 10k fsync=off` `10.38M ops/s`, Docker HTTP okumaları `132–170 µs` p50, `WITH + Aggregation` `10.3x` / `OPTIONAL MATCH` `7.5x` öz-hızlanma), 4 `.agent/skills/*/SKILL.md` + `docs/ARCHITECTURE.md` + `PLAN.md` güncellemesi, `cargo test --workspace` (201 passed, 0 failed, 0 ignored) ve `cargo clippy --workspace --all-targets -- -D warnings` (0 uyarı)

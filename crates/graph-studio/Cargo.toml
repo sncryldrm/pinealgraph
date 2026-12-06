@@ -13,7 +13,6 @@ graph-engine = { workspace = true }
 graph-storage = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tiny_http = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

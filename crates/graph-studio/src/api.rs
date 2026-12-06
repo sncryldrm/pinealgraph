@@ -7,12 +7,15 @@ use graph_core::{
     PropertyValue, Result,
 };
 use graph_engine::{
-    EvalValue, ExecutionStats, PhysicalPlan, QueryEngine, QueryParams, QueryResult,
+    EvalValue, ExecutionStats, PhysicalPlan, PreparedQuery, QueryEngine, QueryParams, QueryResult,
 };
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, Error as DeError, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -23,6 +26,9 @@ const APP_JS: &str = include_str!("../static/app.js");
 
 /// Maximum number of nodes included in the `/api/overview` graph preview.
 const OVERVIEW_GRAPH_NODE_LIMIT: usize = 150;
+
+/// Maximum number of pre-parsed Cypher statements retained in [`StudioApp::prepared_cache`].
+const MAX_PREPARED_CACHE: usize = 256;
 
 /// Architectural fairness note surfaced alongside benchmark comparisons.
 const BENCHMARK_FAIRNESS_NOTE: &str = "rust-graph-db runs embedded in-process directly over dense memory arenas (zero TCP/HTTP/JSON framing overhead), whereas Neo4j 5 CE runs in a separate JVM container accessed over loopback HTTP (POST /db/neo4j/tx/commit, fixed 1G heap / 512M pagecache). Multi-record writes use create_*_batch vs. UNWIND batching after warm-up iterations.";
@@ -51,8 +57,9 @@ impl HttpResponse {
     }
 
     fn json<T: Serialize>(status: u16, payload: &T) -> Self {
-        match serde_json::to_vec(payload) {
-            Ok(bytes) => Self {
+        let mut bytes = Vec::with_capacity(512);
+        match serde_json::to_writer(&mut bytes, payload) {
+            Ok(()) => Self {
                 status,
                 content_type: "application/json; charset=utf-8",
                 body: bytes,
@@ -79,14 +86,21 @@ impl HttpResponse {
     }
 }
 
+#[derive(Debug)]
+struct CachedPrepared {
+    prepared: PreparedQuery,
+    template_plan: Option<(u64, Option<PhysicalPlan>)>,
+}
+
 /// Zero-lock Graph Studio application owning `InMemoryGraphStore` and `QueryEngine` directly.
 ///
-/// Designed to run on a single-threaded `tiny_http` request loop (or directly inside unit tests)
+/// Designed to run on a single-threaded request loop (or directly inside unit tests)
 /// using `&mut self` with zero mutexes or `RwLock`s.
 #[derive(Debug)]
 pub struct StudioApp {
     store: InMemoryGraphStore,
     engine: QueryEngine,
+    prepared_cache: HashMap<String, CachedPrepared>,
     baseline_path: PathBuf,
 }
 
@@ -96,8 +110,51 @@ impl StudioApp {
         Self {
             store,
             engine: QueryEngine::new(),
+            prepared_cache: HashMap::new(),
             baseline_path,
         }
+    }
+
+    fn ensure_prepared_cached(&mut self, stmt: &str) -> Result<()> {
+        if !self.prepared_cache.contains_key(stmt) {
+            let prepared = self.engine.prepare(stmt)?;
+            if self.prepared_cache.len() >= MAX_PREPARED_CACHE {
+                self.prepared_cache.clear();
+            }
+            self.prepared_cache.insert(
+                stmt.to_owned(),
+                CachedPrepared {
+                    prepared,
+                    template_plan: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_template_cached(&mut self, stmt: &str, schema_version: u64) -> Result<()> {
+        self.ensure_prepared_cached(stmt)?;
+        let needs_plan = match self.prepared_cache.get(stmt) {
+            Some(entry) => match entry.template_plan {
+                Some((ver, _)) => ver != schema_version,
+                None => true,
+            },
+            None => true,
+        };
+        if needs_plan {
+            let plan = {
+                let entry = self.prepared_cache.get(stmt).ok_or_else(|| {
+                    graph_core::GraphError::Execution(
+                        "prepared query cache missing entry".to_owned(),
+                    )
+                })?;
+                self.engine.plan_template(&self.store, &entry.prepared)?
+            };
+            if let Some(entry) = self.prepared_cache.get_mut(stmt) {
+                entry.template_plan = Some((schema_version, plan));
+            }
+        }
+        Ok(())
     }
 
     /// Opens an [`InMemoryGraphStore`] with `config`, optionally seeding the demo graph if empty.
@@ -303,49 +360,85 @@ impl StudioApp {
         HttpResponse::json(200, &self.build_overview())
     }
 
+    fn execute_cached_stmt(
+        &mut self,
+        stmt: &str,
+        params: &QueryParams,
+        compact: bool,
+        plans: &mut Vec<String>,
+        schema_changed: &mut bool,
+    ) -> std::result::Result<QueryResult, HttpResponse> {
+        if compact {
+            let schema_ver = self.store.schema_version();
+            if let Err(err) = self.ensure_template_cached(stmt, schema_ver) {
+                return Err(graph_error_to_response(&err));
+            }
+            let Some(entry) = self.prepared_cache.get(stmt) else {
+                return Err(HttpResponse::error(500, "prepared query cache missing entry"));
+            };
+            let res = match &entry.template_plan {
+                Some((ver, Some(plan))) if *ver == schema_ver => {
+                    self.engine
+                        .execute_prepared_plan(&mut self.store, &entry.prepared, plan, params)
+                }
+                _ => match self.engine.explain_prepared(&self.store, &entry.prepared, params) {
+                    Ok(plan) => self
+                        .engine
+                        .execute_prepared_plan(&mut self.store, &entry.prepared, &plan, params),
+                    Err(err) => Err(err),
+                },
+            };
+            res.map_err(|err| graph_error_to_response(&err))
+        } else {
+            if let Err(err) = self.ensure_prepared_cached(stmt) {
+                return Err(graph_error_to_response(&err));
+            }
+            let Some(entry) = self.prepared_cache.get(stmt) else {
+                return Err(HttpResponse::error(500, "prepared query cache missing entry"));
+            };
+            let plan = match self
+                .engine
+                .explain_prepared(&self.store, &entry.prepared, params)
+            {
+                Ok(p) => p,
+                Err(err) => return Err(graph_error_to_response(&err)),
+            };
+            if !entry.prepared.is_explain() && is_schema_mutation_plan(&plan) {
+                *schema_changed = true;
+            }
+            plans.push(plan.explain());
+            self.engine
+                .execute_prepared_plan(&mut self.store, &entry.prepared, &plan, params)
+                .map_err(|err| graph_error_to_response(&err))
+        }
+    }
+
     fn handle_query(&mut self, body: &[u8]) -> HttpResponse {
         let req: CypherRequest = match parse_json_body(body) {
             Ok(parsed) => parsed,
             Err(resp) => return resp,
         };
-        let params = match parse_query_params(req.params) {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
-
-        let statements = split_statements(&req.cypher);
-        if statements.is_empty() {
-            return HttpResponse::error(400, "Cypher query must not be empty");
-        }
+        let params = req.params.unwrap_or_default();
 
         let start = Instant::now();
         let mut total_stats = ExecutionStats::default();
         let mut last_result = QueryResult::default();
-        let mut plans = Vec::with_capacity(statements.len());
+        let mut plans = Vec::new();
         let mut profiles = Vec::new();
         let mut schema_changed = false;
 
-        for stmt in &statements {
-            let prepared = match self.engine.prepare(stmt) {
-                Ok(p) => p,
-                Err(err) => return graph_error_to_response(&err),
-            };
-            let plan = match self
-                .engine
-                .explain_prepared(&self.store, &prepared, &params)
-            {
-                Ok(p) => p,
-                Err(err) => return graph_error_to_response(&err),
-            };
-            if !prepared.is_explain() && is_schema_mutation_plan(&plan) {
-                schema_changed = true;
+        if !req.cypher.contains(';') {
+            let stmt = req.cypher.trim();
+            if stmt.is_empty() {
+                return HttpResponse::error(400, "Cypher query must not be empty");
             }
-            plans.push(plan.explain());
-
-            match self
-                .engine
-                .execute_prepared(&mut self.store, &prepared, &params)
-            {
+            match self.execute_cached_stmt(
+                stmt,
+                &params,
+                req.compact,
+                &mut plans,
+                &mut schema_changed,
+            ) {
                 Ok(res) => {
                     total_stats.merge(&res.stats);
                     if let Some(prof) = &res.profile {
@@ -353,24 +446,60 @@ impl StudioApp {
                     }
                     last_result = res;
                 }
-                Err(err) => return graph_error_to_response(&err),
+                Err(resp) => return resp,
+            }
+        } else {
+            let statements = split_statements(&req.cypher);
+            if statements.is_empty() {
+                return HttpResponse::error(400, "Cypher query must not be empty");
+            }
+            if !req.compact {
+                plans.reserve(statements.len());
+            }
+            for stmt in &statements {
+                match self.execute_cached_stmt(
+                    stmt,
+                    &params,
+                    req.compact,
+                    &mut plans,
+                    &mut schema_changed,
+                ) {
+                    Ok(res) => {
+                        total_stats.merge(&res.stats);
+                        if let Some(prof) = &res.profile {
+                            profiles.push(prof.clone());
+                        }
+                        last_result = res;
+                    }
+                    Err(resp) => return resp,
+                }
             }
         }
 
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-
-        // Reflect accumulated mutation stats across multi-statement scripts in the formatted table.
-        let mut combined_for_table = last_result.clone();
-        combined_for_table.stats = total_stats.clone();
-        let table = combined_for_table.format_table();
-
-        let (rows, graph) = self.serialize_result_rows_and_graph(&last_result);
-        let plan_text = plans.join("\n---\n");
         let profile = if profiles.is_empty() {
             None
         } else {
             Some(profiles.join("\n---\n"))
         };
+
+        if req.compact {
+            return HttpResponse::json(
+                200,
+                &CompactQueryResponse {
+                    ok: true,
+                    columns: &last_result.columns,
+                    rows: CompactRows(&last_result.rows),
+                    stats: &total_stats,
+                    elapsed_us,
+                    profile: &profile,
+                },
+            );
+        }
+
+        let table = last_result.format_table_with_stats(&total_stats);
+        let (rows, graph) = self.serialize_result_rows_and_graph(&last_result);
+        let plan_text = plans.join("\n---\n");
 
         HttpResponse::json(
             200,
@@ -540,10 +669,7 @@ impl StudioApp {
             Ok(parsed) => parsed,
             Err(resp) => return resp,
         };
-        let params = match parse_query_params(req.params) {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
+        let params = req.params.unwrap_or_default();
 
         let statements = split_statements(&req.cypher);
         if statements.is_empty() {
@@ -552,9 +678,19 @@ impl StudioApp {
 
         let mut plans = Vec::with_capacity(statements.len());
         for stmt in &statements {
-            match self.engine.explain_with_params(&self.store, stmt, &params) {
-                Ok(plan) => plans.push(plan.explain()),
-                Err(err) => return HttpResponse::error(400, err.to_string()),
+            if let Some(entry) = self.prepared_cache.get(stmt) {
+                match self
+                    .engine
+                    .explain_prepared(&self.store, &entry.prepared, &params)
+                {
+                    Ok(plan) => plans.push(plan.explain()),
+                    Err(err) => return HttpResponse::error(400, err.to_string()),
+                }
+            } else {
+                match self.engine.explain_with_params(&self.store, stmt, &params) {
+                    Ok(plan) => plans.push(plan.explain()),
+                    Err(err) => return HttpResponse::error(400, err.to_string()),
+                }
             }
         }
 
@@ -572,10 +708,7 @@ impl StudioApp {
             Ok(parsed) => parsed,
             Err(resp) => return resp,
         };
-        let params = match parse_query_params(req.params) {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
+        let params = req.params.unwrap_or_default();
 
         let statements = split_statements(&req.cypher);
         if statements.is_empty() {
@@ -589,13 +722,15 @@ impl StudioApp {
         let mut schema_changed = false;
 
         for stmt in &statements {
-            let prepared = match self.engine.prepare(stmt) {
-                Ok(p) => p,
-                Err(err) => return graph_error_to_response(&err),
+            if let Err(err) = self.ensure_prepared_cached(stmt) {
+                return graph_error_to_response(&err);
+            }
+            let Some(entry) = self.prepared_cache.get(stmt) else {
+                return HttpResponse::error(500, "prepared query cache missing entry");
             };
             let plan = match self
                 .engine
-                .explain_prepared(&self.store, &prepared, &params)
+                .explain_prepared(&self.store, &entry.prepared, &params)
             {
                 Ok(p) => p,
                 Err(err) => return graph_error_to_response(&err),
@@ -605,7 +740,7 @@ impl StudioApp {
             }
             match self
                 .engine
-                .profile_prepared(&mut self.store, &prepared, &params)
+                .profile_prepared_plan(&mut self.store, &plan, &params)
             {
                 Ok(res) => {
                     total_stats.merge(&res.stats);
@@ -618,10 +753,7 @@ impl StudioApp {
 
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-        let mut combined_for_table = last_result.clone();
-        combined_for_table.stats = total_stats.clone();
-        let table = combined_for_table.format_table();
-
+        let table = last_result.format_table_with_stats(&total_stats);
         let (rows, graph) = self.serialize_result_rows_and_graph(&last_result);
         let profile_text = profiles.join("\n---\n");
 
@@ -1031,17 +1163,273 @@ struct ClearResponse {
 #[derive(Debug, Deserialize)]
 struct CypherRequest {
     cypher: String,
-    #[serde(default, deserialize_with = "deserialize_optional_raw_params")]
-    params: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_optional_query_params")]
+    params: Option<QueryParams>,
+    #[serde(default)]
+    compact: bool,
 }
 
-fn deserialize_optional_raw_params<'de, D>(
+fn deserialize_optional_query_params<'de, D>(
     deserializer: D,
-) -> std::result::Result<Option<Value>, D::Error>
+) -> std::result::Result<Option<QueryParams>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    struct ParamsObjectVisitor;
+
+    impl<'de> Visitor<'de> for ParamsObjectVisitor {
+        type Value = Option<QueryParams>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object for 'params'")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut out = QueryParams::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let prop = map.next_value_seed(PropertyValueSeed { key: &key })?;
+                out.insert(key, prop);
+            }
+            Ok(Some(out))
+        }
+    }
+
+    deserializer.deserialize_any(ParamsObjectVisitor)
+}
+
+struct PropertyValueSeed<'a> {
+    key: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for PropertyValueSeed<'_> {
+    type Value = PropertyValue;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PropertyValueSeed<'_> {
+    type Value = PropertyValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a scalar or list parameter value")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        Ok(PropertyValue::Null)
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        Ok(PropertyValue::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        Ok(PropertyValue::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        Ok(PropertyValue::Int(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        match i64::try_from(v) {
+            Ok(i) => Ok(PropertyValue::Int(i)),
+            Err(_) => Ok(PropertyValue::Float(v as f64)),
+        }
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        if v.is_finite() {
+            Ok(PropertyValue::Float(v))
+        } else {
+            Err(E::custom(format!(
+                "parameter '${}' contains a non-finite number",
+                self.key
+            )))
+        }
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        Ok(PropertyValue::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        Ok(PropertyValue::String(v))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(elem) = seq.next_element_seed(PropertyValueSeed { key: self.key })? {
+            items.push(elem);
+        }
+        Ok(PropertyValue::List(items))
+    }
+
+    fn visit_map<A>(self, _map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        Err(A::Error::custom(format!(
+            "parameter '${}' cannot contain a nested JSON object",
+            self.key
+        )))
+    }
+}
+
+#[derive(Serialize)]
+struct CompactQueryResponse<'a> {
+    ok: bool,
+    columns: &'a [String],
+    rows: CompactRows<'a>,
+    stats: &'a ExecutionStats,
+    elapsed_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: &'a Option<String>,
+}
+
+struct CompactRows<'a>(&'a [Vec<EvalValue>]);
+
+impl Serialize for CompactRows<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(self.0.iter().map(|row| CompactRow(row)))
+    }
+}
+
+struct CompactRow<'a>(&'a [EvalValue]);
+
+impl Serialize for CompactRow<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(self.0.iter().map(CompactEvalValue))
+    }
+}
+
+struct CompactEvalValue<'a>(&'a EvalValue);
+
+impl Serialize for CompactEvalValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.0 {
+            EvalValue::Scalar(pv) => CompactPropertyValue(pv).serialize(serializer),
+            EvalValue::List(items) => {
+                serializer.collect_seq(items.iter().map(CompactEvalValue))
+            }
+            EvalValue::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, &CompactEvalValue(v))?;
+                }
+                map.end()
+            }
+            EvalValue::Node(node) => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("id", &node.id.as_u64())?;
+                map.serialize_entry("labels", &node.labels)?;
+                map.serialize_entry("properties", &CompactPropertyMap(&node.properties))?;
+                map.end()
+            }
+            EvalValue::Edge(edge) => {
+                let mut map = serializer.serialize_map(Some(5))?;
+                map.serialize_entry("id", &edge.id.as_u64())?;
+                map.serialize_entry("src", &edge.src.as_u64())?;
+                map.serialize_entry("dst", &edge.dst.as_u64())?;
+                map.serialize_entry("rel_type", &edge.rel_type)?;
+                map.serialize_entry("properties", &CompactPropertyMap(&edge.properties))?;
+                map.end()
+            }
+            EvalValue::Path { nodes, edges } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("length", &edges.len())?;
+                let node_ids: Vec<u64> = nodes.iter().map(|id| id.as_u64()).collect();
+                let edge_ids: Vec<u64> = edges.iter().map(|id| id.as_u64()).collect();
+                map.serialize_entry("nodes", &node_ids)?;
+                map.serialize_entry("edges", &edge_ids)?;
+                map.end()
+            }
+        }
+    }
+}
+
+struct CompactPropertyMap<'a>(&'a PropertyMap);
+
+impl Serialize for CompactPropertyMap<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in self.0 {
+            map.serialize_entry(k, &CompactPropertyValue(v))?;
+        }
+        map.end()
+    }
+}
+
+struct CompactPropertyValue<'a>(&'a PropertyValue);
+
+impl Serialize for CompactPropertyValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.0 {
+            PropertyValue::Null => serializer.serialize_unit(),
+            PropertyValue::Bool(b) => serializer.serialize_bool(*b),
+            PropertyValue::Int(i) => serializer.serialize_i64(*i),
+            PropertyValue::Float(f) => {
+                if f.is_finite() {
+                    serializer.serialize_f64(*f)
+                } else {
+                    serializer.serialize_str(&f.to_string())
+                }
+            }
+            PropertyValue::String(s) => serializer.serialize_str(s),
+            PropertyValue::List(items) => {
+                serializer.collect_seq(items.iter().map(CompactPropertyValue))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1190,65 +1578,6 @@ fn parse_json_body<T: for<'de> Deserialize<'de>>(
     }
     serde_json::from_slice(body)
         .map_err(|err| HttpResponse::error(400, format!("invalid JSON request body: {err}")))
-}
-
-fn parse_query_params(raw: Option<Value>) -> std::result::Result<QueryParams, HttpResponse> {
-    let Some(value) = raw else {
-        return Ok(QueryParams::new());
-    };
-    let Value::Object(map) = value else {
-        return Err(HttpResponse::error(
-            400,
-            "field 'params' must be a JSON object",
-        ));
-    };
-
-    let mut out = QueryParams::new();
-    for (key, val) in map {
-        match json_to_property_value(&key, &val) {
-            Ok(prop) => {
-                out.insert(key, prop);
-            }
-            Err(msg) => return Err(HttpResponse::error(400, msg)),
-        }
-    }
-    Ok(out)
-}
-
-fn json_to_property_value(key: &str, value: &Value) -> std::result::Result<PropertyValue, String> {
-    match value {
-        Value::Null => Ok(PropertyValue::Null),
-        Value::Bool(b) => Ok(PropertyValue::Bool(*b)),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(PropertyValue::Int(i))
-            } else if let Some(u) = n.as_u64() {
-                match i64::try_from(u) {
-                    Ok(i) => Ok(PropertyValue::Int(i)),
-                    Err(_) => Ok(PropertyValue::Float(u as f64)),
-                }
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite() {
-                    Ok(PropertyValue::Float(f))
-                } else {
-                    Err(format!("parameter '${key}' contains a non-finite number"))
-                }
-            } else {
-                Err(format!("parameter '${key}' contains an unsupported number"))
-            }
-        }
-        Value::String(s) => Ok(PropertyValue::String(s.clone())),
-        Value::Array(items) => {
-            let mut list = Vec::with_capacity(items.len());
-            for item in items {
-                list.push(json_to_property_value(key, item)?);
-            }
-            Ok(PropertyValue::List(list))
-        }
-        Value::Object(_) => Err(format!(
-            "parameter '${key}' cannot contain a nested JSON object"
-        )),
-    }
 }
 
 fn graph_error_to_response(err: &GraphError) -> HttpResponse {
@@ -1799,16 +2128,21 @@ mod tests {
 
     #[test]
     fn parses_and_validates_query_params() {
-        let ok_params = parse_query_params(Some(serde_json::json!({
-            "name": "Ada",
-            "age": 36,
-            "score": 98.5,
-            "active": true,
-            "empty": null,
-            "tags": ["rust", 1, false]
-        })));
-        assert!(ok_params.is_ok());
-        if let Ok(map) = ok_params {
+        let ok_req: std::result::Result<CypherRequest, _> = serde_json::from_value(serde_json::json!({
+            "cypher": "RETURN 1",
+            "params": {
+                "name": "Ada",
+                "age": 36,
+                "score": 98.5,
+                "active": true,
+                "empty": null,
+                "tags": ["rust", 1, false]
+            }
+        }));
+        assert!(ok_req.is_ok());
+        if let Ok(req) = ok_req {
+            assert!(!req.compact);
+            let map = req.params.unwrap_or_default();
             assert_eq!(map.get("name"), Some(&PropertyValue::from("Ada")));
             assert_eq!(map.get("age"), Some(&PropertyValue::Int(36)));
             assert_eq!(map.get("score"), Some(&PropertyValue::Float(98.5)));
@@ -1824,18 +2158,22 @@ mod tests {
             );
         }
 
-        // Non-object params rejected with 400
+        // Omitted params defaults to None; compact flag deserializes cleanly.
+        let omitted: std::result::Result<CypherRequest, _> =
+            serde_json::from_value(serde_json::json!({ "cypher": "RETURN 1", "compact": true }));
+        assert!(matches!(omitted, Ok(CypherRequest { params: None, compact: true, .. })));
+
+        // Non-object params & nested object params rejected.
         for bad in [
             serde_json::json!([1, 2]),
             serde_json::json!("bad"),
             serde_json::json!(42),
             serde_json::json!(null),
+            serde_json::json!({ "nested": { "x": 1 } }),
         ] {
-            let err = parse_query_params(Some(bad));
-            assert!(err.is_err());
-            if let Err(resp) = err {
-                assert_eq!(resp.status, 400);
-            }
+            let body = serde_json::json!({ "cypher": "RETURN 1", "params": bad });
+            let err = serde_json::from_value::<CypherRequest>(body);
+            assert!(err.is_err(), "expected invalid params to fail deserialization");
         }
     }
 }

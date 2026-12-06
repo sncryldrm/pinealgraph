@@ -1,5 +1,5 @@
 use crate::config::{StorageConfig, SyncMode};
-use crate::index::{IndexKey, LabelIndex, NodeIdSet, PropertyIndex, RangeIndex};
+use crate::index::{FastHashMap, IndexKey, LabelIndex, NodeIdSet, PropertyIndex, RangeIndex};
 use crate::wal::{WalRecord, WalWriter};
 use graph_core::{
     AdjEntry, CompactionStats, Direction, Edge, EdgeId, GraphError, GraphStore, Node, NodeId,
@@ -100,11 +100,12 @@ pub struct InMemoryGraphStore {
     live_edges: usize,
     outgoing: Vec<Vec<AdjRecord>>,
     incoming: Vec<Vec<AdjRecord>>,
-    rel_type_ids: HashMap<String, u32>,
+    rel_type_ids: FastHashMap<String, u32>,
     label_index: LabelIndex,
     property_index: PropertyIndex,
     range_index: RangeIndex,
     constraint_index: PropertyIndex,
+    schema_version: u64,
     wal: Option<WalWriter>,
     active_tx: Option<Box<ActiveTransaction>>,
 }
@@ -127,11 +128,12 @@ impl InMemoryGraphStore {
             live_edges: 0,
             outgoing: Vec::new(),
             incoming: Vec::new(),
-            rel_type_ids: HashMap::new(),
+            rel_type_ids: FastHashMap::default(),
             label_index: LabelIndex::default(),
             property_index: PropertyIndex::default(),
             range_index: RangeIndex::default(),
             constraint_index: PropertyIndex::default(),
+            schema_version: 0,
             wal: None,
             active_tx: None,
         }
@@ -160,11 +162,12 @@ impl InMemoryGraphStore {
             live_edges: 0,
             outgoing: Vec::new(),
             incoming: Vec::new(),
-            rel_type_ids: HashMap::new(),
+            rel_type_ids: FastHashMap::default(),
             label_index: LabelIndex::default(),
             property_index: PropertyIndex::default(),
             range_index: RangeIndex::default(),
             constraint_index: PropertyIndex::default(),
+            schema_version: 0,
             wal: None,
             active_tx: None,
         };
@@ -1129,11 +1132,16 @@ impl InMemoryGraphStore {
                 }
             }
         }
+        self.schema_version = self.schema_version.wrapping_add(1);
         true
     }
 
     fn apply_drop_property_index(&mut self, label: &str, key: &str) -> bool {
-        self.property_index.drop_index(label, key)
+        let dropped = self.property_index.drop_index(label, key);
+        if dropped {
+            self.schema_version = self.schema_version.wrapping_add(1);
+        }
+        dropped
     }
 
     fn apply_create_range_index(&mut self, label: String, key: String) -> bool {
@@ -1150,11 +1158,16 @@ impl InMemoryGraphStore {
                 }
             }
         }
+        self.schema_version = self.schema_version.wrapping_add(1);
         true
     }
 
     fn apply_drop_range_index(&mut self, label: &str, key: &str) -> bool {
-        self.range_index.drop_index(label, key)
+        let dropped = self.range_index.drop_index(label, key);
+        if dropped {
+            self.schema_version = self.schema_version.wrapping_add(1);
+        }
+        dropped
     }
 
     fn apply_create_unique_constraint(&mut self, label: String, key: String) -> bool {
@@ -1172,11 +1185,16 @@ impl InMemoryGraphStore {
                 }
             }
         }
+        self.schema_version = self.schema_version.wrapping_add(1);
         true
     }
 
     fn apply_drop_unique_constraint(&mut self, label: &str, key: &str) -> bool {
-        self.constraint_index.drop_index(label, key)
+        let dropped = self.constraint_index.drop_index(label, key);
+        if dropped {
+            self.schema_version = self.schema_version.wrapping_add(1);
+        }
+        dropped
     }
 
     // --- Range & Uniqueness Constraint Validation Helpers ---
@@ -1212,7 +1230,7 @@ impl InMemoryGraphStore {
         label: &str,
         key: &str,
         value: &PropertyValue,
-        buckets: &HashMap<IndexKey, NodeIdSet>,
+        buckets: &FastHashMap<IndexKey, NodeIdSet>,
         exclude_node: Option<NodeId>,
     ) -> Result<()> {
         let Some(idx_key) = IndexKey::from_property_value(value) else {
@@ -2074,7 +2092,6 @@ impl GraphStore for InMemoryGraphStore {
         let start_id = self.nodes.len() as u64;
         let mut prepared = Vec::with_capacity(nodes.len());
         let mut ids = Vec::with_capacity(nodes.len());
-        let mut label_counts: HashMap<&str, usize> = HashMap::new();
 
         for (offset, (labels, props)) in nodes.into_iter().enumerate() {
             let id = NodeId::new(start_id + offset as u64);
@@ -2103,21 +2120,24 @@ impl GraphStore for InMemoryGraphStore {
             wal.append_create_nodes_batch(&prepared)?;
         }
 
-        for node in &prepared {
-            for label in &node.labels {
-                *label_counts.entry(label.as_str()).or_insert(0) += 1;
-            }
+        self.label_index.insert_nodes_batch(&prepared);
+        if !self.property_index.is_empty() {
+            self.property_index.index_nodes_batch(&prepared);
         }
-        for (label, count) in label_counts {
-            self.label_index.reserve_label(label, count);
+        if !self.range_index.is_empty() {
+            self.range_index.index_nodes_batch(&prepared);
+        }
+        if !self.constraint_index.is_empty() {
+            self.constraint_index.index_nodes_batch(&prepared);
         }
 
         self.nodes.reserve(prepared.len());
-        self.outgoing.reserve(prepared.len());
-        self.incoming.reserve(prepared.len());
+        self.outgoing.resize_with(self.outgoing.len() + prepared.len(), Vec::new);
+        self.incoming.resize_with(self.incoming.len() + prepared.len(), Vec::new);
+        self.live_nodes += prepared.len();
 
         for node in prepared {
-            self.apply_created_node(node);
+            self.nodes.push(Some(node));
         }
 
         Ok(ids)
@@ -2219,8 +2239,40 @@ impl GraphStore for InMemoryGraphStore {
         }
 
         self.edges.reserve(prepared.len());
-        for edge in prepared {
-            self.apply_created_edge(edge)?;
+        let uniform_rel_type_id = if let Some(first_rt) = prepared.first().map(|e| e.rel_type.as_str()) {
+            if prepared.iter().all(|e| e.rel_type == first_rt) {
+                Some(self.intern_rel_type(first_rt)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(rel_type_id) = uniform_rel_type_id {
+            self.live_edges += prepared.len();
+            for edge in prepared {
+                let edge_id = edge.id;
+                let src = edge.src;
+                let dst = edge.dst;
+                let src_idx = Self::node_index(src).ok_or(GraphError::NodeNotFound(src))?;
+                let dst_idx = Self::node_index(dst).ok_or(GraphError::NodeNotFound(dst))?;
+                self.outgoing[src_idx].push(AdjRecord {
+                    edge_id,
+                    neighbor_id: dst,
+                    rel_type_id,
+                });
+                self.incoming[dst_idx].push(AdjRecord {
+                    edge_id,
+                    neighbor_id: src,
+                    rel_type_id,
+                });
+                self.edges.push(Some(edge));
+            }
+        } else {
+            for edge in prepared {
+                self.apply_created_edge(edge)?;
+            }
         }
 
         Ok(ids)
@@ -2579,6 +2631,16 @@ impl GraphStore for InMemoryGraphStore {
 
     fn compact_wal(&mut self) -> Result<CompactionStats> {
         InMemoryGraphStore::compact_wal(self)
+    }
+
+    #[inline]
+    fn schema_version(&self) -> u64 {
+        self.schema_version
+    }
+
+    #[inline]
+    fn is_wal_enabled(&self) -> bool {
+        self.wal.is_some()
     }
 
     #[inline]

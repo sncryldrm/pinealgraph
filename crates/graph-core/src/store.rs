@@ -376,6 +376,18 @@ pub trait GraphStore {
 
     // --- Explicit ACID Transactions ---
 
+    /// Monotonic schema version incremented whenever indexes or constraints change.
+    #[inline]
+    fn schema_version(&self) -> u64 {
+        0
+    }
+
+    /// Returns `true` if this store has durable WAL persistence active.
+    #[inline]
+    fn is_wal_enabled(&self) -> bool {
+        false
+    }
+
     /// Returns `true` if an explicit transaction is currently active on this store.
     fn in_transaction(&self) -> bool {
         false

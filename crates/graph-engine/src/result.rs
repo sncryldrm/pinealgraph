@@ -585,13 +585,19 @@ impl QueryResult {
 
     /// Formats the query result as an aligned ASCII table with row count and mutation summary.
     pub fn format_table(&self) -> String {
+        self.format_table_with_stats(&self.stats)
+    }
+
+    /// Formats the query result as an aligned ASCII table using explicit mutation `stats`
+    /// (zero-clone helper for multi-statement scripts).
+    pub fn format_table_with_stats(&self, stats: &ExecutionStats) -> String {
         let mut out = String::new();
 
         if self.columns.is_empty() {
-            if self.stats.is_empty() {
+            if stats.is_empty() {
                 out.push_str("(0 rows)");
             } else {
-                out.push_str(&format!("OK ({})", self.stats.format_summary()));
+                out.push_str(&format!("OK ({})", stats.format_summary()));
             }
             return out;
         }
@@ -672,8 +678,8 @@ impl QueryResult {
 
         let row_word = if self.rows.len() == 1 { "row" } else { "rows" };
         out.push_str(&format!("({} {row_word})", self.rows.len()));
-        if !self.stats.is_empty() {
-            out.push_str(&format!(" [{}]", self.stats.format_summary()));
+        if !stats.is_empty() {
+            out.push_str(&format!(" [{}]", stats.format_summary()));
         }
 
         out

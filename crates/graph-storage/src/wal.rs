@@ -22,8 +22,8 @@ const MAX_FRAME_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
 /// Maximum nested `PropertyValue::List` depth allowed during WAL decoding.
 const MAX_LIST_DEPTH: usize = 64;
 
-/// Buffered writer capacity for WAL writes (64 KiB).
-const WAL_BUF_CAPACITY: usize = 64 * 1024;
+/// Buffered writer capacity for WAL writes (256 KiB).
+const WAL_BUF_CAPACITY: usize = 256 * 1024;
 
 /// Target batch frame payload size in bytes during WAL compaction (4 MiB).
 const COMPACT_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
@@ -447,6 +447,7 @@ impl WalWriter {
 
     pub(crate) fn append_create_nodes_batch(&mut self, nodes: &[Node]) -> Result<()> {
         self.encode_buf.clear();
+        self.encode_buf.reserve(nodes.len().saturating_mul(64));
         encode_u8(&mut self.encode_buf, TAG_CREATE_NODES_BATCH);
         encode_len(&mut self.encode_buf, nodes.len())?;
         for node in nodes {
@@ -470,6 +471,7 @@ impl WalWriter {
 
     pub(crate) fn append_create_edges_batch(&mut self, edges: &[Edge]) -> Result<()> {
         self.encode_buf.clear();
+        self.encode_buf.reserve(edges.len().saturating_mul(56));
         encode_u8(&mut self.encode_buf, TAG_CREATE_EDGES_BATCH);
         encode_len(&mut self.encode_buf, edges.len())?;
         for edge in edges {

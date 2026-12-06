@@ -469,3 +469,446 @@ fn algo_knn_cosine_euclidean_params_null_label_where_and_graph_chaining() {
         Err(GraphError::TypeError(_))
     ));
 }
+
+// ===========================================================================
+// Part D — PropertyIndexJoin, Batch UNWIND Fast Paths & Implicit WAL Tx
+// ===========================================================================
+
+#[test]
+fn property_index_join_plans_and_executes_unwind_edge_batch_and_delete() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("phase8_index_join.wal");
+    let cfg = StorageConfig::persistent(&wal_path, SyncMode::Fsync);
+    let engine = QueryEngine::new();
+
+    {
+        let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+        ok(engine.execute(&mut store, "CREATE INDEX FOR (p:Person) ON (p.uid)"));
+
+        // 1. Batch node creation via `UNWIND $rows AS r CREATE (:Person ...)`
+        let mut node_params = QueryParams::new();
+        node_params.insert(
+            "rows".to_owned(),
+            PropertyValue::List(vec![
+                PropertyValue::List(vec![
+                    PropertyValue::Int(10),
+                    PropertyValue::Int(25),
+                    PropertyValue::String("Ankara".to_owned()),
+                    PropertyValue::Float(91.5),
+                ]),
+                PropertyValue::List(vec![
+                    PropertyValue::Int(20),
+                    PropertyValue::Int(31),
+                    PropertyValue::String("Istanbul".to_owned()),
+                    PropertyValue::Float(88.0),
+                ]),
+                PropertyValue::List(vec![
+                    PropertyValue::Int(30),
+                    PropertyValue::Int(28),
+                    PropertyValue::String("Izmir".to_owned()),
+                    PropertyValue::Float(95.0),
+                ]),
+            ]),
+        );
+        let node_res = ok(engine.execute_with_params(
+            &mut store,
+            "UNWIND $rows AS r CREATE (:Person {uid: r[0], age: r[1], city: r[2], score: r[3]})",
+            &node_params,
+        ));
+        assert_eq!(node_res.stats.nodes_created, 3);
+        assert_eq!(store.node_count(), 3);
+
+        // 2. EXPLAIN & execute edge batch via `PropertyIndexJoin` (zero CartesianProduct / LabelScan)
+        let edge_cypher = "UNWIND $rows AS r MATCH (a:Person {uid: r[0]}), (b:Person {uid: r[1]}) CREATE (a)-[:KNOWS {since: r[2], weight: r[3]}]->(b)";
+        let mut edge_params = QueryParams::new();
+        edge_params.insert(
+            "rows".to_owned(),
+            PropertyValue::List(vec![
+                PropertyValue::List(vec![
+                    PropertyValue::Int(10),
+                    PropertyValue::Int(20),
+                    PropertyValue::Int(2021),
+                    PropertyValue::Float(0.8),
+                ]),
+                PropertyValue::List(vec![
+                    PropertyValue::Int(20),
+                    PropertyValue::Int(30),
+                    PropertyValue::Int(2023),
+                    PropertyValue::Float(0.95),
+                ]),
+            ]),
+        );
+
+        let explain_text = ok(engine.explain_with_params(&store, edge_cypher, &edge_params)).explain();
+        assert!(
+            explain_text.contains("PropertyIndexJoin"),
+            "expected PropertyIndexJoin in plan:\n{explain_text}"
+        );
+        assert!(
+            !explain_text.contains("CartesianProduct"),
+            "unexpected CartesianProduct in plan:\n{explain_text}"
+        );
+        assert!(
+            !explain_text.contains("LabelScan"),
+            "unexpected LabelScan in plan:\n{explain_text}"
+        );
+
+        let edge_res = ok(engine.execute_with_params(&mut store, edge_cypher, &edge_params));
+        assert_eq!(edge_res.stats.edges_created, 2);
+        assert_eq!(store.edge_count(), 2);
+
+        // Verify created edge properties end-to-end.
+        let check = ok(engine.execute(
+            &mut store,
+            "MATCH (a:Person {uid: 10})-[e:KNOWS]->(b:Person) RETURN b.uid, e.since, e.weight",
+        ));
+        assert_eq!(check.rows.len(), 1);
+        assert_eq!(check.rows[0][0], EvalValue::from(20_i64));
+        assert_eq!(check.rows[0][1], EvalValue::from(2021_i64));
+        assert_approx(&check.rows[0][2], 0.8, 1e-12, "edge weight");
+
+        // 3. UNWIND + DETACH DELETE uses PropertyIndexJoin as well.
+        let del_cypher = "UNWIND $uids AS uid MATCH (p:Person {uid: uid}) DETACH DELETE p";
+        let mut del_params = QueryParams::new();
+        del_params.insert(
+            "uids".to_owned(),
+            PropertyValue::List(vec![PropertyValue::Int(30)]),
+        );
+        let del_explain = ok(engine.explain_with_params(&store, del_cypher, &del_params)).explain();
+        assert!(
+            del_explain.contains("PropertyIndexJoin"),
+            "expected PropertyIndexJoin in delete plan:\n{del_explain}"
+        );
+        let del_res = ok(engine.execute_with_params(&mut store, del_cypher, &del_params));
+        assert_eq!(del_res.stats.nodes_deleted, 1);
+        assert_eq!(del_res.stats.edges_deleted, 1);
+    }
+
+    // 4. WAL reopen verifies batch nodes, batch edges, and delete all persisted cleanly.
+    let reopened = ok(InMemoryGraphStore::open(cfg));
+    assert_eq!(reopened.node_count(), 2);
+    assert_eq!(reopened.edge_count(), 1);
+    let check_after = ok(engine.execute(
+        &mut { reopened },
+        "MATCH (a:Person {uid: 10})-[e:KNOWS]->(b:Person) RETURN b.uid, e.since",
+    ));
+    assert_eq!(check_after.rows.len(), 1);
+    assert_eq!(check_after.rows[0][0], EvalValue::from(20_i64));
+    assert_eq!(check_after.rows[0][1], EvalValue::from(2021_i64));
+}
+
+#[test]
+fn property_index_join_handles_nulls_non_scalars_limit_profile_multilabel_and_optional_match() {
+    let engine = QueryEngine::new();
+    let mut store = InMemoryGraphStore::new_in_memory();
+    ok(engine.execute(&mut store, "CREATE INDEX FOR (p:Person) ON (p.uid)"));
+    ok(engine.execute(
+        &mut store,
+        "CREATE (:Person:Vip {uid: 1, name: 'Alice', friend_uid: 2}), \
+                (:Person {uid: 2, name: 'Bob', friend_uid: 99}), \
+                (:Person {uid: 3, name: 'Cara'})",
+    ));
+
+    // 1. Null and non-scalar (Map) keys skip cleanly without throwing TypeError.
+    let res = ok(engine.execute(
+        &mut store,
+        "UNWIND [null, {k: 1}, 1, 2] AS key \
+         MATCH (p:Person {uid: key}) \
+         RETURN p.name AS name",
+    ));
+    assert_eq!(
+        res.rows,
+        vec![vec![EvalValue::from("Alice")], vec![EvalValue::from("Bob")]]
+    );
+
+    // 2. LIMIT pushdown + PROFILE reports PropertyIndexJoin row count.
+    let prof = ok(engine.profile(
+        &mut store,
+        "UNWIND [1, 2, 3] AS k MATCH (p:Person {uid: k}) RETURN p.uid LIMIT 2",
+    ));
+    assert_eq!(prof.rows.len(), 2);
+    let prof_text = prof.profile.as_deref().unwrap_or("");
+    assert!(
+        prof_text.contains("PropertyIndexJoin") && prof_text.contains("rows=2"),
+        "expected PropertyIndexJoin rows=2 in profile:\n{prof_text}"
+    );
+
+    // 3. Multi-label check still filters nodes missing the extra label (`:Vip`).
+    let vip = ok(engine.execute(
+        &mut store,
+        "UNWIND [1, 2] AS k MATCH (p:Person:Vip {uid: k}) RETURN p.name",
+    ));
+    assert_eq!(vip.rows, vec![vec![EvalValue::from("Alice")]]);
+
+    // 4. OPTIONAL MATCH with dynamic correlated index join.
+    let opt = ok(engine.execute(
+        &mut store,
+        "MATCH (a:Person) WHERE a.uid IN [1, 2] \
+         OPTIONAL MATCH (b:Person {uid: a.friend_uid}) \
+         RETURN a.uid AS src, coalesce(b.name, 'none') AS friend \
+         ORDER BY src",
+    ));
+    assert_eq!(
+        opt.rows,
+        vec![
+            vec![EvalValue::from(1_i64), EvalValue::from("Bob")],
+            vec![EvalValue::from(2_i64), EvalValue::from("none")],
+        ]
+    );
+}
+
+#[test]
+fn implicit_wal_statement_transaction_persists_merge_and_rolls_back_on_error() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("phase8_implicit_tx.wal");
+    let cfg = StorageConfig::persistent(&wal_path, SyncMode::Fsync);
+    let engine = QueryEngine::new();
+
+    {
+        let mut store = ok(InMemoryGraphStore::open(cfg.clone()));
+        ok(engine.execute(
+            &mut store,
+            "CREATE CONSTRAINT FOR (p:Person) REQUIRE p.uid IS UNIQUE",
+        ));
+
+        // 1. Multi-property MERGE ON CREATE executes atomically inside implicit WAL transaction.
+        let merged = ok(engine.execute(
+            &mut store,
+            "MERGE (p:Person {uid: 1}) \
+             ON CREATE SET p.age = 30, p.city = 'Ankara', p.score = 80.0 \
+             ON MATCH SET p.score = 99.0 \
+             RETURN p.uid, p.city, p.score",
+        ));
+        assert_eq!(merged.rows.len(), 1);
+        assert!(!store.in_transaction());
+
+        // 2. Failing mid-statement (second MERGE collides on unique uid or second CREATE violates constraint)
+        // must roll back ALL mutations from the failing statement!
+        let err = engine.execute(
+            &mut store,
+            "UNWIND [2, 1] AS u CREATE (:Person {uid: u, tag: 'should-rollback'})",
+        );
+        assert!(matches!(err, Err(GraphError::ConstraintViolation { .. })));
+        assert!(!store.in_transaction());
+        assert_eq!(store.node_count(), 1);
+
+        // Also test multi-clause MERGE + CREATE failing mid-statement on unique constraint.
+        let err2 = engine.execute(
+            &mut store,
+            "MERGE (a:Person {uid: 2}) ON CREATE SET a.city = 'Bursa' \
+             CREATE (b:Person {uid: 1})",
+        );
+        assert!(matches!(err2, Err(GraphError::ConstraintViolation { .. })));
+        assert!(!store.in_transaction());
+        assert_eq!(store.node_count(), 1);
+    }
+
+    // 3. Reopening WAL confirms uid=1 survived with all properties and uid=2 never touched disk.
+    let mut reopened = ok(InMemoryGraphStore::open(cfg));
+    assert_eq!(reopened.node_count(), 1);
+    let res = ok(engine.execute(
+        &mut reopened,
+        "MATCH (p:Person {uid: 1}) RETURN p.age, p.city, p.score",
+    ));
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            EvalValue::from(30_i64),
+            EvalValue::from("Ankara"),
+            EvalValue::from(80.0),
+        ]]
+    );
+}
+
+#[test]
+fn phase9_unwind_param_elem_and_null_semantics() {
+    let engine = QueryEngine::new();
+    let mut store = InMemoryGraphStore::new_in_memory();
+    let mut params = QueryParams::new();
+    params.insert(
+        "rows".to_owned(),
+        PropertyValue::List(vec![
+            PropertyValue::List(vec![PropertyValue::Int(10), PropertyValue::String("a".into())]),
+            PropertyValue::Null,
+            PropertyValue::List(vec![PropertyValue::Int(10), PropertyValue::String("a".into())]),
+        ]),
+    );
+
+    let res = ok(engine.execute_with_params(
+        &mut store,
+        "UNWIND $rows AS r RETURN r, r[0] AS first, r[-1] AS last, r[99] AS oob",
+        &params,
+    ));
+    assert_eq!(res.rows.len(), 3);
+    assert_eq!(
+        res.rows[0],
+        vec![
+            EvalValue::Scalar(PropertyValue::List(vec![
+                PropertyValue::Int(10),
+                PropertyValue::String("a".into()),
+            ])),
+            EvalValue::from(10_i64),
+            EvalValue::from("a"),
+            EvalValue::null(),
+        ]
+    );
+    assert_eq!(
+        res.rows[1],
+        vec![
+            EvalValue::null(),
+            EvalValue::null(),
+            EvalValue::null(),
+            EvalValue::null(),
+        ]
+    );
+
+    // Property access and label check on ParamElem propagate Null cleanly and error on scalar/List.
+    let prop_null = ok(engine.execute_with_params(
+        &mut store,
+        "UNWIND $rows AS r WITH r WHERE r IS NULL RETURN r.x AS prop, r:Person AS lbl",
+        &params,
+    ));
+    assert_eq!(prop_null.rows, vec![vec![EvalValue::null(), EvalValue::null()]]);
+
+    let prop_err = engine.execute_with_params(&mut store, "UNWIND $rows AS r RETURN r.x", &params);
+    assert!(matches!(prop_err, Err(GraphError::TypeError(_))));
+    let lbl_err =
+        engine.execute_with_params(&mut store, "UNWIND $rows AS r RETURN r:Person", &params);
+    assert!(matches!(lbl_err, Err(GraphError::TypeError(_))));
+
+    let agg = ok(engine.execute_with_params(
+        &mut store,
+        "UNWIND $rows AS r RETURN count(r) AS c, count(DISTINCT r) AS dc",
+        &params,
+    ));
+    assert_eq!(agg.rows, vec![vec![EvalValue::from(2_i64), EvalValue::from(1_i64)]]);
+}
+
+#[test]
+fn phase9_streaming_create_op_batches_and_constraint_rollback() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("phase9_streaming_create.wal");
+    let cfg = StorageConfig::persistent(&wal_path, SyncMode::Fsync);
+
+    let engine = QueryEngine::new();
+    let mut store = ok(InMemoryGraphStore::open(cfg));
+    ok(engine.execute(
+        &mut store,
+        "CREATE CONSTRAINT FOR (p:Person) REQUIRE p.uid IS UNIQUE",
+    ));
+
+    let mut node_params = QueryParams::new();
+    node_params.insert(
+        "rows".to_owned(),
+        PropertyValue::List(vec![
+            PropertyValue::List(vec![PropertyValue::Int(1), PropertyValue::String("Ada".into())]),
+            PropertyValue::List(vec![PropertyValue::Int(2), PropertyValue::String("Lin".into())]),
+        ]),
+    );
+    let node_res = ok(engine.execute_with_params(
+        &mut store,
+        "UNWIND $rows AS r CREATE (:Person {uid: r[0], name: r[1]})",
+        &node_params,
+    ));
+    assert_eq!(node_res.stats.nodes_created, 2);
+    assert_eq!(store.node_count(), 2);
+
+    let mut edge_params = QueryParams::new();
+    edge_params.insert(
+        "edges".to_owned(),
+        PropertyValue::List(vec![PropertyValue::List(vec![
+            PropertyValue::Int(1),
+            PropertyValue::Int(2),
+            PropertyValue::Float(0.75),
+        ])]),
+    );
+    let edge_res = ok(engine.execute_with_params(
+        &mut store,
+        "UNWIND $edges AS r MATCH (a:Person {uid: r[0]}), (b:Person {uid: r[1]}) CREATE (a)-[:KNOWS {w: r[2]}]->(b)",
+        &edge_params,
+    ));
+    assert_eq!(edge_res.stats.edges_created, 1);
+    assert_eq!(store.edge_count(), 1);
+
+    let mut bad_params = QueryParams::new();
+    bad_params.insert(
+        "rows".to_owned(),
+        PropertyValue::List(vec![
+            PropertyValue::List(vec![PropertyValue::Int(3), PropertyValue::String("New".into())]),
+            PropertyValue::List(vec![PropertyValue::Int(1), PropertyValue::String("Dup".into())]),
+        ]),
+    );
+    let err = engine.execute_with_params(
+        &mut store,
+        "UNWIND $rows AS r CREATE (:Person {uid: r[0], name: r[1]})",
+        &bad_params,
+    );
+    assert!(matches!(err, Err(GraphError::ConstraintViolation { .. })));
+    assert_eq!(store.node_count(), 2);
+}
+
+#[test]
+fn phase9_plan_template_reuse_and_schema_version_invalidation() {
+    let engine = QueryEngine::new();
+    let mut store = InMemoryGraphStore::new_in_memory();
+    let v0 = store.schema_version();
+    ok(engine.execute(&mut store, "CREATE INDEX FOR (p:Person) ON (p.uid)"));
+    let v1 = store.schema_version();
+    assert!(v1 > v0);
+    ok(engine.execute(&mut store, "CREATE RANGE INDEX FOR (p:Person) ON (p.age)"));
+    let v2 = store.schema_version();
+    assert!(v2 > v1);
+
+    ok(engine.execute(
+        &mut store,
+        "CREATE (:Person {uid: 1, age: 20, name: 'Ada'}), (:Person {uid: 2, age: 30, name: 'Lin'})",
+    ));
+
+    let prepared = ok(engine.prepare("MATCH (p:Person {uid: $id}) RETURN p.name"));
+    let tmpl = ok(engine.plan_template(&store, &prepared));
+    let plan = match tmpl {
+        Some(p) => p,
+        None => panic!("expected templateable PropertyIndexSeek plan"),
+    };
+
+    let mut p1 = QueryParams::new();
+    p1.insert("id".to_owned(), PropertyValue::Int(1));
+    let r1 = ok(engine.execute_prepared_plan(&mut store, &prepared, &plan, &p1));
+    assert_eq!(r1.rows, vec![vec![EvalValue::from("Ada")]]);
+
+    let mut p2 = QueryParams::new();
+    p2.insert("id".to_owned(), PropertyValue::Int(2));
+    let r2 = ok(engine.execute_prepared_plan(&mut store, &prepared, &plan, &p2));
+    assert_eq!(r2.rows, vec![vec![EvalValue::from("Lin")]]);
+
+    let mut p_null = QueryParams::new();
+    p_null.insert("id".to_owned(), PropertyValue::Null);
+    let r_null = ok(engine.execute_prepared_plan(&mut store, &prepared, &plan, &p_null));
+    assert!(r_null.rows.is_empty());
+
+    let missing_err = engine.execute_prepared_plan(&mut store, &prepared, &plan, &QueryParams::new());
+    assert!(matches!(missing_err, Err(GraphError::Execution(_))));
+
+    // MERGE template reuse across different $uid values.
+    let merge_prep = ok(engine.prepare("MERGE (p:Person {uid: $id}) ON CREATE SET p.name = 'New' RETURN p.name"));
+    let merge_plan = match ok(engine.plan_template(&store, &merge_prep)) {
+        Some(p) => p,
+        None => panic!("expected templateable MERGE plan"),
+    };
+    let mut p3 = QueryParams::new();
+    p3.insert("id".to_owned(), PropertyValue::Int(3));
+    let r3 = ok(engine.execute_prepared_plan(&mut store, &merge_prep, &merge_plan, &p3));
+    assert_eq!(r3.rows, vec![vec![EvalValue::from("New")]]);
+    let r_hit = ok(engine.execute_prepared_plan(&mut store, &merge_prep, &merge_plan, &p1));
+    assert_eq!(r_hit.rows, vec![vec![EvalValue::from("Ada")]]);
+
+    // Parameterized LIMIT and parameterized range comparisons must return None from plan_template.
+    let lim_prep = ok(engine.prepare("MATCH (p:Person) RETURN p.name LIMIT $n"));
+    assert!(ok(engine.plan_template(&store, &lim_prep)).is_none());
+
+    let range_prep = ok(engine.prepare("MATCH (p:Person) WHERE p.age >= $min RETURN p.name"));
+    assert!(ok(engine.plan_template(&store, &range_prep)).is_none());
+
+    ok(engine.execute(&mut store, "DROP INDEX FOR (p:Person) ON (p.uid)"));
+    assert!(store.schema_version() > v2);
+}

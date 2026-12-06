@@ -112,6 +112,16 @@ impl QueryEngine {
             .plan_with_params(store, &prepared.logical, params)
     }
 
+    /// Compiles a schema-cacheable [`PhysicalPlan`] template reusable across distinct
+    /// [`QueryParams`] bindings, returning `Ok(None)` when planning depends on runtime `$params`.
+    pub fn plan_template<S: GraphStore>(
+        &self,
+        store: &S,
+        prepared: &PreparedQuery,
+    ) -> Result<Option<PhysicalPlan>> {
+        self.planner.plan_template(store, &prepared.logical)
+    }
+
     /// Plans and executes a [`PreparedQuery`] against `store` with the supplied `params`.
     ///
     /// Preserves `EXPLAIN` (returns `"plan"` column without executing mutations) and `PROFILE`
@@ -125,7 +135,18 @@ impl QueryEngine {
         let plan = self
             .planner
             .plan_with_params(store, &prepared.logical, params)?;
+        self.execute_prepared_plan(store, prepared, &plan, params)
+    }
 
+    /// Executes an already-planned [`PreparedQuery`] using a precompiled `plan` without
+    /// re-running the planner.
+    pub fn execute_prepared_plan<S: GraphStore>(
+        &self,
+        store: &mut S,
+        prepared: &PreparedQuery,
+        plan: &PhysicalPlan,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
         if prepared.explain {
             return Ok(QueryResult {
                 columns: vec!["plan".to_owned()],
@@ -136,10 +157,10 @@ impl QueryEngine {
         }
 
         if prepared.profile {
-            return self.executor.profile_with_params(store, &plan, params);
+            return self.executor.profile_with_params(store, plan, params);
         }
 
-        self.executor.execute_with_params(store, &plan, params)
+        self.executor.execute_with_params(store, plan, params)
     }
 
     /// Plans and executes a [`PreparedQuery`] against `store` with per-operator profiling enabled,
@@ -153,7 +174,18 @@ impl QueryEngine {
         let plan = self
             .planner
             .plan_with_params(store, &prepared.logical, params)?;
-        self.executor.profile_with_params(store, &plan, params)
+        self.profile_prepared_plan(store, &plan, params)
+    }
+
+    /// Executes an already-planned `PhysicalPlan` with per-operator profiling enabled without
+    /// re-running the planner.
+    pub fn profile_prepared_plan<S: GraphStore>(
+        &self,
+        store: &mut S,
+        plan: &PhysicalPlan,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        self.executor.profile_with_params(store, plan, params)
     }
 
     /// Parses a Cypher query string and translates it into a `LogicalPlan`.

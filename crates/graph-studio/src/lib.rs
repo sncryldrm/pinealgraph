@@ -17,8 +17,8 @@ pub use server::{RunningStudioServer, StudioServer};
 
 use graph_core::{GraphStore, Result};
 
-/// Opens the store, binds the embedded `tiny_http` server, prints a startup banner, and serves
-/// Graph Studio requests until interrupted.
+/// Opens the store, binds the embedded HTTP/1.1 Keep-Alive server, prints a startup banner, and
+/// serves Graph Studio requests until interrupted.
 pub fn run_studio(args: CliArgs) -> Result<()> {
     let storage_cfg = args.storage_config();
     let app = StudioApp::open(storage_cfg, args.baseline_path.clone(), args.seed_demo)?;

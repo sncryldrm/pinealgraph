@@ -30,9 +30,9 @@ pub struct RustHttpConfig {
     pub connect_timeout_secs: u64,
     /// Per-HTTP-request read/write timeout in seconds.
     pub request_timeout_secs: u64,
-    /// Chunk size for `UNWIND $rows` node batch inserts (kept comfortably below `graph-studio`'s 4 MiB body cap).
+    /// Chunk size for `UNWIND $rows` node batch inserts (matching Neo4j's `5,000` chunk size).
     pub node_batch_chunk_size: usize,
-    /// Chunk size for multi-statement edge batch inserts (kept comfortably below `graph-studio`'s 4 MiB body cap).
+    /// Chunk size for `UNWIND $rows` edge batch inserts (matching Neo4j's `5,000` chunk size).
     pub edge_batch_chunk_size: usize,
 }
 
@@ -42,8 +42,8 @@ impl Default for RustHttpConfig {
             url: RUST_HTTP_DEFAULT_URL.to_owned(),
             connect_timeout_secs: 5,
             request_timeout_secs: 300,
-            node_batch_chunk_size: 2_500,
-            edge_batch_chunk_size: 1_000,
+            node_batch_chunk_size: 5_000,
+            edge_batch_chunk_size: 5_000,
         }
     }
 }
@@ -108,6 +108,12 @@ pub const fn node_batch_cypher(wrap_tx: bool) -> &'static str {
     } else {
         "UNWIND $rows AS r CREATE (:Person {uid: r[0], age: r[1], city: r[2], score: r[3]})"
     }
+}
+
+/// Returns the parameterized `UNWIND $rows` edge batch Cypher statement using runtime
+/// `PropertyIndexJoin` + `create_edges_batch` in a single atomic WAL frame + `sync_data()`.
+pub const fn edge_batch_cypher() -> &'static str {
+    "UNWIND $rows AS r MATCH (a:Person {uid: r[0]}), (b:Person {uid: r[1]}) CREATE (a)-[:KNOWS {since: r[2], weight: r[3]}]->(b)"
 }
 
 /// Builds a multi-statement Cypher edge batch script where each `MATCH` uses O(1)
@@ -244,11 +250,12 @@ impl RustHttpClient {
             .map(ToOwned::to_owned)
     }
 
-    /// Executes a Cypher query (with optional `params` JSON object) via `POST /api/query`.
+    /// Executes a Cypher query (with optional `params` JSON object) via `POST /api/query`
+    /// in compact row-only mode (`"compact": true`) matching Neo4j's HTTP payload shape.
     pub fn execute(&self, cypher: &str, params: Option<Value>) -> Result<Value, String> {
         let body = match params {
-            Some(p) => json!({ "cypher": cypher, "params": p }),
-            None => json!({ "cypher": cypher }),
+            Some(p) => json!({ "cypher": cypher, "compact": true, "params": p }),
+            None => json!({ "cypher": cypher, "compact": true }),
         };
 
         let resp = match self
@@ -286,10 +293,10 @@ impl RustHttpClient {
     }
 
     /// Clears all nodes and edges from the server, using a single transactional `DETACH DELETE`
-    /// when `BEGIN`/`COMMIT` is supported, or `POST /api/clear` otherwise.
+    /// (automatic implicit WAL transaction) or `POST /api/clear` when transactions are unavailable.
     pub fn clear_benchmark_data(&self, supports_transactions: bool) -> Result<(), String> {
         if supports_transactions {
-            self.execute("BEGIN; MATCH (n) DETACH DELETE n; COMMIT", None)?;
+            self.execute("MATCH (n) DETACH DELETE n", None)?;
             return Ok(());
         }
 
@@ -685,8 +692,10 @@ impl RustHttpClient {
             self.execute(merge_stmt, Some(json!({ "uid": uid })))?;
         }
         if !warmup_created.is_empty() {
-            let cleanup = format_delete_uids_script(&warmup_created, wrap_tx);
-            self.execute(&cleanup, None)?;
+            self.execute(
+                "UNWIND $uids AS uid MATCH (p:Person {uid: uid}) DETACH DELETE p",
+                Some(json!({ "uids": warmup_created })),
+            )?;
         }
 
         let (merge_uids, created_uids) = small_graph.merge_upsert_uids(config.query_samples);
@@ -697,8 +706,10 @@ impl RustHttpClient {
             merge_col.record_duration(start.elapsed(), 1);
         }
         if !created_uids.is_empty() {
-            let cleanup = format_delete_uids_script(&created_uids, wrap_tx);
-            self.execute(&cleanup, None)?;
+            self.execute(
+                "UNWIND $uids AS uid MATCH (p:Person {uid: uid}) DETACH DELETE p",
+                Some(json!({ "uids": created_uids })),
+            )?;
         }
         out.insert("query_merge_upsert".to_owned(), merge_col.finish());
 
@@ -733,7 +744,10 @@ impl RustHttpClient {
     ) -> Result<(MetricSummary, MetricSummary), String> {
         let node_chunk_size = self.config.node_batch_chunk_size.max(1);
         let edge_chunk_size = self.config.edge_batch_chunk_size.max(1);
-        let node_query = node_batch_cypher(wrap_tx);
+        // Single-statement `UNWIND` CREATE commits in one atomic `CreateNodesBatch` /
+        // `CreateEdgesBatch` WAL frame + single `sync_data()`, matching Neo4j `/tx/commit`.
+        let node_query = node_batch_cypher(false);
+        let edge_query = edge_batch_cypher();
 
         // Pre-encode request payloads outside the timed loop (mirrors `neo4j.rs` pre-encoding).
         let node_chunks: Vec<Value> = graph
@@ -741,10 +755,10 @@ impl RustHttpClient {
             .chunks(node_chunk_size)
             .map(encode_person_rows_param)
             .collect();
-        let edge_scripts: Vec<String> = graph
+        let edge_chunks: Vec<Value> = graph
             .edges
             .chunks(edge_chunk_size)
-            .map(|chunk| format_edge_batch_script(chunk, wrap_tx))
+            .map(encode_edge_rows_param)
             .collect();
 
         let mut node_col = LatencyCollector::with_capacity(iterations);
@@ -760,8 +774,8 @@ impl RustHttpClient {
             node_col.record_duration(n_start.elapsed(), graph.nodes.len() as u64);
 
             let e_start = Instant::now();
-            for script in &edge_scripts {
-                self.execute(script, None)?;
+            for chunk_params in &edge_chunks {
+                self.execute(edge_query, Some(chunk_params.clone()))?;
             }
             edge_col.record_duration(e_start.elapsed(), graph.edges.len() as u64);
         }
@@ -831,6 +845,13 @@ mod tests {
             node_batch_cypher(false),
             "UNWIND $rows AS r CREATE (:Person {uid: r[0], age: r[1], city: r[2], score: r[3]})"
         );
+        assert_eq!(
+            edge_batch_cypher(),
+            "UNWIND $rows AS r MATCH (a:Person {uid: r[0]}), (b:Person {uid: r[1]}) CREATE (a)-[:KNOWS {since: r[2], weight: r[3]}]->(b)"
+        );
+        let default_cfg = RustHttpConfig::default();
+        assert_eq!(default_cfg.node_batch_chunk_size, 5_000);
+        assert_eq!(default_cfg.edge_batch_chunk_size, 5_000);
 
         let del_script = format_delete_uids_script(&[1000, 1001], true);
         assert!(del_script.starts_with("BEGIN;\n"));

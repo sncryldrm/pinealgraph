@@ -3,8 +3,8 @@
 use crate::algo::execute_procedure;
 use crate::eval::{
     canonical_float, eval_expr, eval_expr_scalar, eval_non_negative_usize, eval_predicate,
-    eval_to_property_value, materialize_binding, try_borrow_scalar, BindingValue, BorrowedScalar,
-    CanonicalNumber, DistinctKey, ExecCtx, ExecRow,
+    eval_to_property_value, materialize_binding, try_borrow_index_key, try_borrow_scalar,
+    BindingValue, BorrowedScalar, CanonicalNumber, DistinctKey, ExecCtx, ExecRow, IndexKeyRef,
 };
 use crate::plan::{
     physical_output_columns, AggregateExpr, IndexKind, PathSegmentRef, PatternSpec, PhysicalPlan,
@@ -172,11 +172,121 @@ impl Executor {
                     }
                 }
             }
+            PhysicalPlan::CreateOp { input, patterns }
+                if is_streamable(input) && patterns.len() == 1 && patterns[0].path_var.is_none() =>
+            {
+                let pat = &patterns[0];
+                if pat.segments.is_empty() && pat.start.variable.is_none() {
+                    let mut batch = Vec::new();
+                    let mut scratch = ExecRow::default();
+                    let _ = self.visit_plan(store, input, None, &mut ctx, &mut scratch, &mut |row, ctx| {
+                        let mut props = PropertyMap::new();
+                        for (k, expr) in &pat.start.properties {
+                            let val = eval_expr_scalar(store, row, expr, ctx)?;
+                            if !val.is_null() {
+                                props.insert(k.clone(), val);
+                            }
+                        }
+                        batch.push((pat.start.labels.clone(), props));
+                        Ok(ControlFlow::Continue(()))
+                    })?;
+                    let mut stats = ExecutionStats::default();
+                    if !batch.is_empty() {
+                        let ids = store.create_nodes_batch(batch)?;
+                        stats.nodes_created += ids.len();
+                    }
+                    return Ok(QueryResult {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        stats,
+                        profile: None,
+                    });
+                } else if pat.segments.len() == 1 {
+                    let (rel, next_node) = &pat.segments[0];
+                    if pat.start.labels.is_empty()
+                        && pat.start.properties.is_empty()
+                        && next_node.labels.is_empty()
+                        && next_node.properties.is_empty()
+                        && rel.direction != Direction::Both
+                        && rel.variable.is_none()
+                        && !matches!(input.as_ref(), PhysicalPlan::SingleRow)
+                    {
+                        if let (Some(sv), Some(ev), Some(rel_type)) = (
+                            pat.start.variable.as_deref(),
+                            next_node.variable.as_deref(),
+                            rel.rel_types.first(),
+                        ) {
+                            let mut batch = Vec::new();
+                            let mut scratch = ExecRow::default();
+                            let mut fallback = false;
+                            let _ = self.visit_plan(
+                                store,
+                                input,
+                                None,
+                                &mut ctx,
+                                &mut scratch,
+                                &mut |row, ctx| {
+                                    if row.get(sv).is_none() || row.get(ev).is_none() {
+                                        fallback = true;
+                                        return Ok(ControlFlow::Break(()));
+                                    }
+                                    let start_id = resolve_bound_node_id(row, sv)?;
+                                    let end_id = resolve_bound_node_id(row, ev)?;
+                                    let (src, dst) = if rel.direction == Direction::Outgoing {
+                                        (start_id, end_id)
+                                    } else {
+                                        (end_id, start_id)
+                                    };
+                                    let mut props = PropertyMap::new();
+                                    for (k, expr) in &rel.properties {
+                                        let val = eval_expr_scalar(store, row, expr, ctx)?;
+                                        if !val.is_null() {
+                                            props.insert(k.clone(), val);
+                                        }
+                                    }
+                                    batch.push((src, dst, rel_type.clone(), props));
+                                    Ok(ControlFlow::Continue(()))
+                                },
+                            )?;
+                            if !fallback {
+                                let mut stats = ExecutionStats::default();
+                                if !batch.is_empty() {
+                                    let ids = store.create_edges_batch(batch)?;
+                                    stats.edges_created += ids.len();
+                                }
+                                return Ok(QueryResult {
+                                    columns: Vec::new(),
+                                    rows: Vec::new(),
+                                    stats,
+                                    profile: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
 
         let mut stats = ExecutionStats::default();
-        let rows = self.eval_plan(store, plan, None, &mut ctx, &mut stats)?;
+        let auto_tx = store.is_wal_enabled() && !store.in_transaction() && plan_needs_implicit_tx(plan);
+        if auto_tx {
+            store.begin_transaction()?;
+        }
+        let rows = match self.eval_plan(store, plan, None, &mut ctx, &mut stats) {
+            Ok(rows) => {
+                if auto_tx {
+                    store.commit_transaction()?;
+                }
+                rows
+            }
+            Err(err) => {
+                if auto_tx {
+                    let _ = store.rollback_transaction();
+                }
+                return Err(err);
+            }
+        };
         let columns = physical_output_columns(plan);
 
         if columns.is_empty() {
@@ -216,7 +326,24 @@ impl Executor {
     ) -> Result<QueryResult> {
         let mut ctx = ExecCtx::new(params, self.config);
         let mut stats = ExecutionStats::default();
-        let (rows, prof_tree) = self.eval_plan_profiled(store, plan, None, &mut ctx, &mut stats)?;
+        let auto_tx = store.is_wal_enabled() && !store.in_transaction() && plan_needs_implicit_tx(plan);
+        if auto_tx {
+            store.begin_transaction()?;
+        }
+        let (rows, prof_tree) = match self.eval_plan_profiled(store, plan, None, &mut ctx, &mut stats) {
+            Ok(res) => {
+                if auto_tx {
+                    store.commit_transaction()?;
+                }
+                res
+            }
+            Err(err) => {
+                if auto_tx {
+                    let _ = store.rollback_transaction();
+                }
+                return Err(err);
+            }
+        };
         let columns = physical_output_columns(plan);
         let profile_str = Some(prof_tree.format());
 
@@ -477,11 +604,16 @@ impl Executor {
                 label,
                 property,
                 value,
+                value_param,
                 early_limit,
             } => {
                 if *early_limit == Some(0) {
                     return Ok(ControlFlow::Break(()));
                 }
+                let Some(seek_val) = resolve_seek_value(value, value_param.as_deref(), ctx.params)?
+                else {
+                    return Ok(ControlFlow::Continue(()));
+                };
                 let saved_len = scratch.bindings.len();
                 scratch
                     .bindings
@@ -490,7 +622,7 @@ impl Executor {
                 let mut err: Option<GraphError> = None;
                 let mut broke = false;
 
-                store.for_each_node_by_property(label, property, value, &mut |nid| {
+                store.for_each_node_by_property(label, property, seek_val, &mut |nid| {
                     scratch.bindings[saved_len].1 = BindingValue::Node(nid);
                     match emit(scratch, ctx) {
                         Ok(ControlFlow::Continue(())) => {
@@ -521,6 +653,82 @@ impl Executor {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
+                })
+            }
+
+            PhysicalPlan::PropertyIndexJoin {
+                input,
+                var,
+                label,
+                property,
+                value_expr,
+                early_limit,
+            } => {
+                if *early_limit == Some(0) {
+                    return Ok(ControlFlow::Break(()));
+                }
+                let mut count: usize = 0;
+                let mut reused_var = Some(var.clone());
+
+                self.visit_plan(store, input, arg, ctx, scratch, &mut |row, ctx| {
+                    let mut owned_prop: Option<PropertyValue> = None;
+                    let borrowed_ref: &PropertyValue = match try_borrow_index_key(
+                        store,
+                        row,
+                        value_expr,
+                        ctx.params,
+                        &ctx.param_lists,
+                    )? {
+                        Some(IndexKeyRef::Skip) => return Ok(ControlFlow::Continue(())),
+                        Some(IndexKeyRef::Ref(pv)) => pv,
+                        Some(IndexKeyRef::Owned(pv)) => owned_prop.insert(pv),
+                        None => match eval_to_index_key(store, row, value_expr, ctx)? {
+                            Some(pv) => owned_prop.insert(pv),
+                            None => return Ok(ControlFlow::Continue(())),
+                        },
+                    };
+
+                    let saved_len = row.bindings.len();
+                    let name = reused_var.take().unwrap_or_else(|| var.clone());
+                    row.bindings.push((name, BindingValue::Node(NodeId::new(0))));
+
+                    let mut err: Option<GraphError> = None;
+                    let mut stop = false;
+
+                    store.for_each_node_by_property(label, property, borrowed_ref, &mut |nid| {
+                        row.bindings[saved_len].1 = BindingValue::Node(nid);
+                        match emit(row, ctx) {
+                            Ok(cf) => {
+                                count += 1;
+                                if cf.is_break() || early_limit.is_some_and(|lim| count >= lim) {
+                                    stop = true;
+                                    ControlFlow::Break(())
+                                } else {
+                                    ControlFlow::Continue(())
+                                }
+                            }
+                            Err(e) => {
+                                err = Some(e);
+                                ControlFlow::Break(())
+                            }
+                        }
+                    });
+
+                    if let Some((name, _)) = row.bindings.pop() {
+                        if reused_var.is_none() {
+                            reused_var = Some(name);
+                        }
+                    }
+                    row.bindings.truncate(saved_len);
+
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    Ok(if stop {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
                 })
             }
 
@@ -1231,6 +1439,81 @@ impl Executor {
                         });
                     }
 
+                    if let PlanExpr::Parameter(param_name) = expr {
+                        let pv = ctx.params.get(param_name).ok_or_else(|| {
+                            GraphError::Execution(format!(
+                                "missing query parameter: ${param_name}"
+                            ))
+                        })?;
+                        match pv {
+                            PropertyValue::Null => return Ok(ControlFlow::Continue(())),
+                            PropertyValue::List(items) => {
+                                if items.is_empty() {
+                                    return Ok(ControlFlow::Continue(()));
+                                }
+                                let items_slice = items.as_slice();
+                                let list_id = if let Some(pos) = ctx.param_lists.iter().position(|s| {
+                                    std::ptr::eq(s.as_ptr(), items_slice.as_ptr())
+                                        && s.len() == items_slice.len()
+                                }) {
+                                    pos as u32
+                                } else {
+                                    let id = ctx.param_lists.len() as u32;
+                                    ctx.param_lists.push(items_slice);
+                                    id
+                                };
+                                row.bindings
+                                    .push((alias.clone(), BindingValue::ParamElem(list_id, 0)));
+                                let mut stop = false;
+                                for idx in 0..items_slice.len() {
+                                    row.bindings[saved_len].1 =
+                                        BindingValue::ParamElem(list_id, idx as u32);
+                                    let cf = match emit(row, ctx) {
+                                        Ok(c) => c,
+                                        Err(e) => {
+                                            row.bindings.truncate(saved_len);
+                                            return Err(e);
+                                        }
+                                    };
+                                    count += 1;
+                                    if cf.is_break()
+                                        || early_limit.is_some_and(|lim| count >= lim)
+                                    {
+                                        stop = true;
+                                        break;
+                                    }
+                                }
+                                row.bindings.truncate(saved_len);
+                                return Ok(if stop {
+                                    ControlFlow::Break(())
+                                } else {
+                                    ControlFlow::Continue(())
+                                });
+                            }
+                            other => {
+                                row.bindings.push((
+                                    alias.clone(),
+                                    BindingValue::Eval(EvalValue::Scalar(other.clone())),
+                                ));
+                                let cf = match emit(row, ctx) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        row.bindings.truncate(saved_len);
+                                        return Err(e);
+                                    }
+                                };
+                                row.bindings.truncate(saved_len);
+                                return Ok(if cf.is_break()
+                                    || early_limit.is_some_and(|lim| count + 1 >= lim)
+                                {
+                                    ControlFlow::Break(())
+                                } else {
+                                    ControlFlow::Continue(())
+                                });
+                            }
+                        }
+                    }
+
                     let val = eval_expr(store, row, expr, ctx)?;
                     if val.is_null() {
                         return Ok(ControlFlow::Continue(()));
@@ -1361,6 +1644,31 @@ impl Executor {
                     }
                 }
                 Ok(out)
+            }
+            PhysicalPlan::PropertyIndexJoin {
+                input,
+                var,
+                label,
+                property,
+                value_expr,
+                early_limit,
+            } => {
+                if *early_limit == Some(0) {
+                    return Ok(Vec::new());
+                }
+                let input_rows = self.eval_readonly_plan(store, input, arg, ctx)?;
+                exec_property_index_join(
+                    store,
+                    input_rows,
+                    PropertyIndexJoinSpec {
+                        var,
+                        label,
+                        property,
+                        value_expr,
+                        early_limit: *early_limit,
+                    },
+                    ctx,
+                )
             }
             PhysicalPlan::Expand {
                 input,
@@ -1715,6 +2023,32 @@ impl Executor {
                     }
                 }
                 Ok(out)
+            }
+
+            PhysicalPlan::PropertyIndexJoin {
+                input,
+                var,
+                label,
+                property,
+                value_expr,
+                early_limit,
+            } => {
+                if *early_limit == Some(0) {
+                    return Ok(Vec::new());
+                }
+                let input_rows = self.eval_plan(store, input, arg, ctx, stats)?;
+                exec_property_index_join(
+                    store,
+                    input_rows,
+                    PropertyIndexJoinSpec {
+                        var,
+                        label,
+                        property,
+                        value_expr,
+                        early_limit: *early_limit,
+                    },
+                    ctx,
+                )
             }
 
             PhysicalPlan::Expand {
@@ -2634,11 +2968,88 @@ impl Executor {
     fn exec_create<S: GraphStore>(
         &self,
         store: &mut S,
-        input_rows: Vec<ExecRow>,
+        mut input_rows: Vec<ExecRow>,
         patterns: &[PatternSpec],
         ctx: &mut ExecCtx<'_>,
         stats: &mut ExecutionStats,
     ) -> Result<Vec<ExecRow>> {
+        if input_rows.len() > 1 && patterns.len() == 1 && patterns[0].path_var.is_none() {
+            let pat = &patterns[0];
+            let start_var_unbound = match pat.start.variable.as_deref() {
+                None => true,
+                Some(v) => !input_rows.iter().any(|r| r.get(v).is_some()),
+            };
+            if pat.segments.is_empty() && start_var_unbound {
+                let mut batch = Vec::with_capacity(input_rows.len());
+                for row in &input_rows {
+                    let mut props = PropertyMap::new();
+                    for (k, expr) in &pat.start.properties {
+                        let val = eval_expr_scalar(store, row, expr, ctx)?;
+                        if !val.is_null() {
+                            props.insert(k.clone(), val);
+                        }
+                    }
+                    batch.push((pat.start.labels.clone(), props));
+                }
+                let ids = store.create_nodes_batch(batch)?;
+                stats.nodes_created += ids.len();
+                if let Some(var) = &pat.start.variable {
+                    for (row, nid) in input_rows.iter_mut().zip(ids) {
+                        row.set(var, BindingValue::Node(nid));
+                    }
+                }
+                return Ok(input_rows);
+            }
+
+            if pat.segments.len() == 1 {
+                let (rel, next_node) = &pat.segments[0];
+                if pat.start.labels.is_empty()
+                    && pat.start.properties.is_empty()
+                    && next_node.labels.is_empty()
+                    && next_node.properties.is_empty()
+                    && rel.direction != Direction::Both
+                {
+                    if let (Some(sv), Some(ev), Some(rel_type)) = (
+                        pat.start.variable.as_deref(),
+                        next_node.variable.as_deref(),
+                        rel.rel_types.first(),
+                    ) {
+                        let all_bound = input_rows
+                            .iter()
+                            .all(|r| r.get(sv).is_some() && r.get(ev).is_some());
+                        if all_bound {
+                            let mut batch = Vec::with_capacity(input_rows.len());
+                            for row in &input_rows {
+                                let start_id = resolve_bound_node_id(row, sv)?;
+                                let end_id = resolve_bound_node_id(row, ev)?;
+                                let (src, dst) = if rel.direction == Direction::Outgoing {
+                                    (start_id, end_id)
+                                } else {
+                                    (end_id, start_id)
+                                };
+                                let mut props = PropertyMap::new();
+                                for (k, expr) in &rel.properties {
+                                    let val = eval_expr_scalar(store, row, expr, ctx)?;
+                                    if !val.is_null() {
+                                        props.insert(k.clone(), val);
+                                    }
+                                }
+                                batch.push((src, dst, rel_type.clone(), props));
+                            }
+                            let ids = store.create_edges_batch(batch)?;
+                            stats.edges_created += ids.len();
+                            if let Some(rv) = &rel.variable {
+                                for (row, eid) in input_rows.iter_mut().zip(ids) {
+                                    row.set(rv, BindingValue::Edge(eid));
+                                }
+                            }
+                            return Ok(input_rows);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut out = Vec::with_capacity(input_rows.len());
         for mut row in input_rows {
             for pat in patterns {
@@ -2668,6 +3079,7 @@ impl Executor {
             label,
             property,
             value,
+            value_param,
             early_limit,
         } = match_plan
         {
@@ -2675,14 +3087,18 @@ impl Executor {
                 let mut out = Vec::with_capacity(input_rows.len());
                 for mut row in input_rows {
                     let mut matched_ids: Vec<NodeId> = Vec::new();
-                    store.for_each_node_by_property(label, property, value, &mut |nid| {
-                        matched_ids.push(nid);
-                        if early_limit.is_some_and(|lim| matched_ids.len() >= lim) {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
-                        }
-                    });
+                    if let Some(seek_val) =
+                        resolve_seek_value(value, value_param.as_deref(), ctx.params)?
+                    {
+                        store.for_each_node_by_property(label, property, seek_val, &mut |nid| {
+                            matched_ids.push(nid);
+                            if early_limit.is_some_and(|lim| matched_ids.len() >= lim) {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        });
+                    }
 
                     if matched_ids.is_empty() {
                         create_pattern_in_store(store, &mut row, pattern, true, ctx, stats)?;
@@ -3132,7 +3548,7 @@ impl Executor {
                             GraphError::Execution(format!("unbound variable `{src_var}`"))
                         })?
                         .clone();
-                    let ev = materialize_binding(store, &b)?;
+                    let ev = materialize_binding(store, &b, ctx)?;
                     (b, ev)
                 } else {
                     let ev = eval_expr(store, &row, &item.expr, ctx)?;
@@ -3273,7 +3689,7 @@ impl Executor {
                     let mut projected = Vec::with_capacity(col_indices.len());
                     for &(schema_idx, _) in &col_indices {
                         let cell = match proc_row.get(schema_idx) {
-                            Some(b) => materialize_binding(store, b)?,
+                            Some(b) => materialize_binding(store, b, ctx)?,
                             None => EvalValue::null(),
                         };
                         projected.push(cell);
@@ -3298,6 +3714,7 @@ fn is_streamable(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::PropertyIndexSeek { .. }
         | PhysicalPlan::PropertyRangeSeek { .. } => true,
         PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::PropertyIndexJoin { input, .. }
         | PhysicalPlan::Expand { input, .. }
         | PhysicalPlan::VarLengthExpand { input, .. }
         | PhysicalPlan::ShortestPath { input, .. }
@@ -4292,6 +4709,7 @@ fn plan_has_mutations(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::ShowOp(_) => false,
 
         PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::PropertyIndexJoin { input, .. }
         | PhysicalPlan::Expand { input, .. }
         | PhysicalPlan::VarLengthExpand { input, .. }
         | PhysicalPlan::ShortestPath { input, .. }
@@ -4315,6 +4733,173 @@ fn plan_has_mutations(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::CallSubquery {
             input, subquery, ..
         } => plan_has_mutations(input) || plan_has_mutations(subquery),
+    }
+}
+
+fn plan_needs_implicit_tx(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::MergeOp { .. }
+        | PhysicalPlan::SetOp { .. }
+        | PhysicalPlan::RemoveOp { .. }
+        | PhysicalPlan::DeleteOp { .. }
+        | PhysicalPlan::ForeachOp { .. } => true,
+
+        PhysicalPlan::CreateOp { input, patterns } => {
+            if plan_needs_implicit_tx(input) {
+                return true;
+            }
+            if patterns.len() != 1 {
+                return true;
+            }
+            let pat = &patterns[0];
+            if pat.segments.is_empty() {
+                return false;
+            }
+            if pat.segments.len() == 1
+                && !matches!(input.as_ref(), PhysicalPlan::SingleRow)
+                && pat.start.labels.is_empty()
+                && pat.start.properties.is_empty()
+                && pat.segments[0].1.labels.is_empty()
+                && pat.segments[0].1.properties.is_empty()
+            {
+                return false;
+            }
+            true
+        }
+
+        PhysicalPlan::BeginTransactionOp
+        | PhysicalPlan::CommitTransactionOp
+        | PhysicalPlan::RollbackTransactionOp
+        | PhysicalPlan::CreateIndexOp { .. }
+        | PhysicalPlan::DropIndexOp { .. }
+        | PhysicalPlan::CreateConstraintOp { .. }
+        | PhysicalPlan::DropConstraintOp { .. }
+        | PhysicalPlan::SingleRow
+        | PhysicalPlan::Argument
+        | PhysicalPlan::AllNodesScan { .. }
+        | PhysicalPlan::LabelScan { .. }
+        | PhysicalPlan::PropertyIndexSeek { .. }
+        | PhysicalPlan::PropertyRangeSeek { .. }
+        | PhysicalPlan::ShowOp(_) => false,
+
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::PropertyIndexJoin { input, .. }
+        | PhysicalPlan::Expand { input, .. }
+        | PhysicalPlan::VarLengthExpand { input, .. }
+        | PhysicalPlan::ShortestPath { input, .. }
+        | PhysicalPlan::BindPath { input, .. }
+        | PhysicalPlan::WithProject { input, .. }
+        | PhysicalPlan::ResetScope { input, .. }
+        | PhysicalPlan::Unwind { input, .. }
+        | PhysicalPlan::CallProcedure { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Aggregate { input, .. }
+        | PhysicalPlan::Distinct { input }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::SkipLimit { input, .. } => plan_needs_implicit_tx(input),
+
+        PhysicalPlan::CartesianProduct { left, right } | PhysicalPlan::Union { left, right, .. } => {
+            plan_needs_implicit_tx(left) || plan_needs_implicit_tx(right)
+        }
+        PhysicalPlan::OptionalMatch { input, inner, .. } => {
+            plan_needs_implicit_tx(input) || plan_needs_implicit_tx(inner)
+        }
+        PhysicalPlan::CallSubquery {
+            input, subquery, ..
+        } => plan_needs_implicit_tx(input) || plan_needs_implicit_tx(subquery),
+    }
+}
+
+#[inline]
+fn resolve_seek_value<'a>(
+    value: &'a PropertyValue,
+    value_param: Option<&str>,
+    params: &'a QueryParams,
+) -> Result<Option<&'a PropertyValue>> {
+    let Some(param_name) = value_param else {
+        return Ok(Some(value));
+    };
+    let pv = params.get(param_name).ok_or_else(|| {
+        GraphError::Execution(format!("missing query parameter: ${param_name}"))
+    })?;
+    if pv.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(pv))
+    }
+}
+
+fn eval_to_index_key<S: GraphStore>(
+    store: &S,
+    row: &ExecRow,
+    value_expr: &PlanExpr,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<Option<PropertyValue>> {
+    match eval_expr(store, row, value_expr, ctx)? {
+        EvalValue::Scalar(PropertyValue::Null) => Ok(None),
+        EvalValue::Scalar(pv) => Ok(Some(pv)),
+        EvalValue::List(items) => Ok(eval_to_property_value(EvalValue::List(items)).ok()),
+        EvalValue::Node(_) | EvalValue::Edge(_) | EvalValue::Path { .. } | EvalValue::Map(_) => {
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PropertyIndexJoinSpec<'a> {
+    var: &'a str,
+    label: &'a str,
+    property: &'a str,
+    value_expr: &'a PlanExpr,
+    early_limit: Option<usize>,
+}
+
+fn exec_property_index_join<S: GraphStore>(
+    store: &S,
+    input_rows: Vec<ExecRow>,
+    spec: PropertyIndexJoinSpec<'_>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<Vec<ExecRow>> {
+    if spec.early_limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(input_rows.len());
+    'outer: for row in input_rows {
+        let Some(prop_val) = eval_to_index_key(store, &row, spec.value_expr, ctx)? else {
+            continue;
+        };
+        let mut matched: Vec<NodeId> = Vec::new();
+        store.for_each_node_by_property(spec.label, spec.property, &prop_val, &mut |nid| {
+            matched.push(nid);
+            if spec.early_limit.is_some_and(|lim| out.len() + matched.len() >= lim) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        for nid in matched {
+            let mut next = row.clone();
+            next.set(spec.var, BindingValue::Node(nid));
+            out.push(next);
+            if spec.early_limit.is_some_and(|lim| out.len() >= lim) {
+                break 'outer;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_bound_node_id(row: &ExecRow, var: &str) -> Result<NodeId> {
+    match row.get(var) {
+        Some(BindingValue::Node(nid)) => Ok(*nid),
+        Some(BindingValue::Eval(EvalValue::Node(n))) => Ok(n.id),
+        Some(other) => Err(GraphError::TypeError(format!(
+            "variable `{var}` is already bound to {}, expected Node",
+            other.type_name()
+        ))),
+        None => Err(GraphError::Execution(format!(
+            "unbound node variable `{var}` in batch CREATE"
+        ))),
     }
 }
 
@@ -4634,6 +5219,16 @@ impl AggAccumulator {
                         | BindingValue::Path { .. } => {
                             *c += 1;
                         }
+                        BindingValue::ParamElem(lid, eidx) => {
+                            let is_non_null = ctx
+                                .param_lists
+                                .get(*lid as usize)
+                                .and_then(|s| s.get(*eidx as usize))
+                                .is_some_and(|pv| !pv.is_null());
+                            if is_non_null {
+                                *c += 1;
+                            }
+                        }
                         BindingValue::Eval(v) => {
                             if !v.is_null() {
                                 *c += 1;
@@ -4672,6 +5267,17 @@ impl AggAccumulator {
                         }
                         BindingValue::Path { nodes, edges } => {
                             set.insert_key(DistinctKey::Path(nodes.clone(), edges.clone()));
+                        }
+                        BindingValue::ParamElem(lid, eidx) => {
+                            if let Some(pv) = ctx
+                                .param_lists
+                                .get(*lid as usize)
+                                .and_then(|s| s.get(*eidx as usize))
+                            {
+                                if !pv.is_null() {
+                                    set.insert_key(DistinctKey::from_property(pv));
+                                }
+                            }
                         }
                         BindingValue::Eval(v) => {
                             if !v.is_null() {
@@ -5393,7 +5999,7 @@ impl<'a> AggregateState<'a> {
                             )
                         }
                         other => {
-                            let eval_v = materialize_binding(store, other)?;
+                            let eval_v = materialize_binding(store, other, ctx)?;
                             let dk = DistinctKey::from_eval(&eval_v);
                             if let Some(&idx) = other_map.get(&dk) {
                                 idx
@@ -5776,6 +6382,7 @@ impl ProfileNode {
             | PhysicalPlan::RollbackTransactionOp => Vec::new(),
 
             PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::PropertyIndexJoin { input, .. }
             | PhysicalPlan::Expand { input, .. }
             | PhysicalPlan::VarLengthExpand { input, .. }
             | PhysicalPlan::ShortestPath { input, .. }
@@ -5890,6 +6497,33 @@ impl Executor {
                         }
                     }
                 }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+            PhysicalPlan::PropertyIndexJoin {
+                input,
+                var,
+                label: prop_label,
+                property,
+                value_expr,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_readonly_plan_profiled(store, input, arg, ctx)?;
+                let start = Instant::now();
+                let out = exec_property_index_join(
+                    store,
+                    input_rows,
+                    PropertyIndexJoinSpec {
+                        var,
+                        label: prop_label,
+                        property,
+                        value_expr,
+                        early_limit: *early_limit,
+                    },
+                    ctx,
+                )?;
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
                 Ok((out, prof))
@@ -6103,6 +6737,34 @@ impl Executor {
                         }
                     }
                 }
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
+                Ok((out, prof))
+            }
+
+            PhysicalPlan::PropertyIndexJoin {
+                input,
+                var,
+                label: prop_label,
+                property,
+                value_expr,
+                early_limit,
+            } => {
+                let (input_rows, in_prof) =
+                    self.eval_plan_profiled(store, input, arg, ctx, stats)?;
+                let start = Instant::now();
+                let out = exec_property_index_join(
+                    store,
+                    input_rows,
+                    PropertyIndexJoinSpec {
+                        var,
+                        label: prop_label,
+                        property,
+                        value_expr,
+                        early_limit: *early_limit,
+                    },
+                    ctx,
+                )?;
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 let prof = ProfileNode::new(label, out.len(), elapsed_us, vec![in_prof]);
                 Ok((out, prof))
