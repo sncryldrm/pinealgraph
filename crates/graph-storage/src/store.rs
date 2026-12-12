@@ -6,7 +6,7 @@ use graph_core::{
     PropertyMap, PropertyValue, Result,
 };
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::ops::{Bound, ControlFlow};
 use std::path::{Path, PathBuf};
@@ -76,6 +76,19 @@ enum UndoOp {
         label: String,
         key: String,
     },
+    UndoCreateNamedIndex {
+        name: String,
+        is_range: bool,
+        label: String,
+        key: String,
+        existed_unnamed: bool,
+    },
+    RestoreDroppedNamedIndex {
+        name: String,
+        is_range: bool,
+        label: String,
+        key: String,
+    },
 }
 
 /// Active explicit ACID transaction state: in-memory undo log + deferred WAL buffer.
@@ -105,6 +118,7 @@ pub struct InMemoryGraphStore {
     property_index: PropertyIndex,
     range_index: RangeIndex,
     constraint_index: PropertyIndex,
+    named_indexes: BTreeMap<String, (bool, String, String)>,
     schema_version: u64,
     wal: Option<WalWriter>,
     active_tx: Option<Box<ActiveTransaction>>,
@@ -133,6 +147,7 @@ impl InMemoryGraphStore {
             property_index: PropertyIndex::default(),
             range_index: RangeIndex::default(),
             constraint_index: PropertyIndex::default(),
+            named_indexes: BTreeMap::new(),
             schema_version: 0,
             wal: None,
             active_tx: None,
@@ -167,6 +182,7 @@ impl InMemoryGraphStore {
             property_index: PropertyIndex::default(),
             range_index: RangeIndex::default(),
             constraint_index: PropertyIndex::default(),
+            named_indexes: BTreeMap::new(),
             schema_version: 0,
             wal: None,
             active_tx: None,
@@ -298,6 +314,32 @@ impl InMemoryGraphStore {
             }
             UndoOp::RestoreDroppedUniqueConstraint { label, key } => {
                 self.apply_create_unique_constraint(label, key);
+            }
+            UndoOp::UndoCreateNamedIndex {
+                name,
+                is_range,
+                label,
+                key,
+                existed_unnamed,
+            } => {
+                self.named_indexes.remove(&name);
+                if !existed_unnamed {
+                    if is_range {
+                        self.apply_drop_range_index(&label, &key);
+                    } else {
+                        self.apply_drop_property_index(&label, &key);
+                    }
+                } else {
+                    self.schema_version = self.schema_version.wrapping_add(1);
+                }
+            }
+            UndoOp::RestoreDroppedNamedIndex {
+                name,
+                is_range,
+                label,
+                key,
+            } => {
+                self.apply_create_named_index(name, is_range, label, key);
             }
         }
     }
@@ -575,6 +617,101 @@ impl InMemoryGraphStore {
         Ok(self.apply_drop_unique_constraint(label, key))
     }
 
+    /// Registers a named secondary equality index (`WAL` tag `23`).
+    pub fn create_named_property_index_persisted(
+        &mut self,
+        name: impl Into<String>,
+        label: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Result<()> {
+        let name = name.into();
+        let label = label.into();
+        let key = key.into();
+        if self.named_indexes.contains_key(&name) {
+            return Ok(());
+        }
+        let existed_unnamed = self.property_index.has_index(&label, &key);
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::UndoCreateNamedIndex {
+                name: name.clone(),
+                is_range: false,
+                label: label.clone(),
+                key: key.clone(),
+                existed_unnamed,
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::CreateNamedPropertyIndex {
+                    name: name.clone(),
+                    label: label.clone(),
+                    key: key.clone(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
+            wal.append_create_named_property_index(&name, &label, &key)?;
+        }
+        self.apply_create_named_index(name, false, label, key);
+        Ok(())
+    }
+
+    /// Registers a named ordered range index (`WAL` tag `24`).
+    pub fn create_named_range_index_persisted(
+        &mut self,
+        name: impl Into<String>,
+        label: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Result<()> {
+        let name = name.into();
+        let label = label.into();
+        let key = key.into();
+        if self.named_indexes.contains_key(&name) {
+            return Ok(());
+        }
+        let existed_unnamed = self.range_index.has_index(&label, &key);
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::UndoCreateNamedIndex {
+                name: name.clone(),
+                is_range: true,
+                label: label.clone(),
+                key: key.clone(),
+                existed_unnamed,
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::CreateNamedRangeIndex {
+                    name: name.clone(),
+                    label: label.clone(),
+                    key: key.clone(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
+            wal.append_create_named_range_index(&name, &label, &key)?;
+        }
+        self.apply_create_named_index(name, true, label, key);
+        Ok(())
+    }
+
+    /// Drops a named equality or range index by `name` (`WAL` tag `25`).
+    pub fn drop_index_by_name_persisted(&mut self, name: &str) -> Result<bool> {
+        let Some((is_range, label, key)) = self.named_indexes.get(name).cloned() else {
+            return Ok(false);
+        };
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.undo.push(UndoOp::RestoreDroppedNamedIndex {
+                name: name.to_owned(),
+                is_range,
+                label,
+                key,
+            });
+            if self.wal.is_some() {
+                tx.pending_wal.push(WalRecord::DropNamedIndex {
+                    name: name.to_owned(),
+                });
+            }
+        } else if let Some(wal) = &mut self.wal {
+            wal.append_drop_named_index(name)?;
+        }
+        Ok(self.apply_drop_named_index(name))
+    }
+
     /// Rewrites persistent WAL state into a crash-safe, atomically replaced snapshot of all live
     /// nodes, live edges, monotonic ID high-water marks, registered secondary equality & ordered
     /// range indexes, and active uniqueness constraints.
@@ -717,16 +854,32 @@ impl InMemoryGraphStore {
             writer.append_advance_next_ids(total_node_slots, total_edge_slots)?;
         }
 
-        // Persist every active secondary property index deterministically.
+        // Persist every active secondary property index deterministically (using named tags when named).
         let property_indexes = self.property_index.list_indexes();
         for (label, key) in &property_indexes {
-            writer.append_create_property_index(label, key)?;
+            if let Some((name, _)) = self
+                .named_indexes
+                .iter()
+                .find(|(_, (r, l, k))| !*r && l == label && k == key)
+            {
+                writer.append_create_named_property_index(name, label, key)?;
+            } else {
+                writer.append_create_property_index(label, key)?;
+            }
         }
 
-        // Persist every active ordered range index deterministically.
+        // Persist every active ordered range index deterministically (using named tags when named).
         let range_indexes = self.range_index.list_indexes();
         for (label, key) in &range_indexes {
-            writer.append_create_range_index(label, key)?;
+            if let Some((name, _)) = self
+                .named_indexes
+                .iter()
+                .find(|(_, (r, l, k))| *r && l == label && k == key)
+            {
+                writer.append_create_named_range_index(name, label, key)?;
+            } else {
+                writer.append_create_range_index(label, key)?;
+            }
         }
 
         // Persist every active uniqueness constraint deterministically.
@@ -917,13 +1070,8 @@ impl InMemoryGraphStore {
                 );
             }
             if !self.range_index.is_empty() {
-                self.range_index.on_property_changed(
-                    id,
-                    &node.labels,
-                    key,
-                    Some(&old_val),
-                    None,
-                );
+                self.range_index
+                    .on_property_changed(id, &node.labels, key, Some(&old_val), None);
             }
             if !self.constraint_index.is_empty() {
                 self.constraint_index.on_property_changed(
@@ -1119,7 +1267,10 @@ impl InMemoryGraphStore {
     }
 
     fn apply_create_property_index(&mut self, label: String, key: String) -> bool {
-        if !self.property_index.register_index(label.clone(), key.clone()) {
+        if !self
+            .property_index
+            .register_index(label.clone(), key.clone())
+        {
             return false;
         }
         for &node_id in self.label_index.nodes_slice(&label) {
@@ -1128,7 +1279,8 @@ impl InMemoryGraphStore {
                 .and_then(Option::as_ref)
             {
                 if let Some(val) = node.property(&key) {
-                    self.property_index.insert_single(&label, &key, val, node_id);
+                    self.property_index
+                        .insert_single(&label, &key, val, node_id);
                 }
             }
         }
@@ -1138,6 +1290,8 @@ impl InMemoryGraphStore {
 
     fn apply_drop_property_index(&mut self, label: &str, key: &str) -> bool {
         let dropped = self.property_index.drop_index(label, key);
+        self.named_indexes
+            .retain(|_, (r, l, k)| *r || l != label || k != key);
         if dropped {
             self.schema_version = self.schema_version.wrapping_add(1);
         }
@@ -1164,14 +1318,53 @@ impl InMemoryGraphStore {
 
     fn apply_drop_range_index(&mut self, label: &str, key: &str) -> bool {
         let dropped = self.range_index.drop_index(label, key);
+        self.named_indexes
+            .retain(|_, (r, l, k)| !*r || l != label || k != key);
         if dropped {
             self.schema_version = self.schema_version.wrapping_add(1);
         }
         dropped
     }
 
+    fn apply_create_named_index(
+        &mut self,
+        name: String,
+        is_range: bool,
+        label: String,
+        key: String,
+    ) {
+        self.named_indexes
+            .insert(name, (is_range, label.clone(), key.clone()));
+        let added = if is_range {
+            self.apply_create_range_index(label, key)
+        } else {
+            self.apply_create_property_index(label, key)
+        };
+        if !added {
+            self.schema_version = self.schema_version.wrapping_add(1);
+        }
+    }
+
+    fn apply_drop_named_index(&mut self, name: &str) -> bool {
+        let Some((is_range, label, key)) = self.named_indexes.remove(name) else {
+            return false;
+        };
+        let dropped = if is_range {
+            self.apply_drop_range_index(&label, &key)
+        } else {
+            self.apply_drop_property_index(&label, &key)
+        };
+        if !dropped {
+            self.schema_version = self.schema_version.wrapping_add(1);
+        }
+        true
+    }
+
     fn apply_create_unique_constraint(&mut self, label: String, key: String) -> bool {
-        if !self.constraint_index.register_index(label.clone(), key.clone()) {
+        if !self
+            .constraint_index
+            .register_index(label.clone(), key.clone())
+        {
             return false;
         }
         for &node_id in self.label_index.nodes_slice(&label) {
@@ -1459,7 +1652,9 @@ impl InMemoryGraphStore {
                     if let Err(err) =
                         self.validate_create_node_constraints(&node.labels, &node.properties)
                     {
-                        return Err(corrupt(format!("CreateNode constraint replay failed: {err}")));
+                        return Err(corrupt(format!(
+                            "CreateNode constraint replay failed: {err}"
+                        )));
                     }
                 }
                 self.apply_created_node(node);
@@ -1661,10 +1856,14 @@ impl InMemoryGraphStore {
                     )));
                 }
                 let target_nodes = usize::try_from(next_node_id).map_err(|_| {
-                    corrupt(format!("AdvanceNextIds node ID {next_node_id} overflows usize"))
+                    corrupt(format!(
+                        "AdvanceNextIds node ID {next_node_id} overflows usize"
+                    ))
                 })?;
                 let target_edges = usize::try_from(next_edge_id).map_err(|_| {
-                    corrupt(format!("AdvanceNextIds edge ID {next_edge_id} overflows usize"))
+                    corrupt(format!(
+                        "AdvanceNextIds edge ID {next_edge_id} overflows usize"
+                    ))
                 })?;
 
                 let add_nodes = target_nodes - self.nodes.len();
@@ -1709,6 +1908,15 @@ impl InMemoryGraphStore {
             }
             WalRecord::DropUniqueConstraint { label, key } => {
                 self.apply_drop_unique_constraint(&label, &key);
+            }
+            WalRecord::CreateNamedPropertyIndex { name, label, key } => {
+                self.apply_create_named_index(name, false, label, key);
+            }
+            WalRecord::CreateNamedRangeIndex { name, label, key } => {
+                self.apply_create_named_index(name, true, label, key);
+            }
+            WalRecord::DropNamedIndex { name } => {
+                self.apply_drop_named_index(&name);
             }
         }
         Ok(())
@@ -1926,6 +2134,33 @@ impl GraphStore for InMemoryGraphStore {
         self.property_index.list_indexes()
     }
 
+    fn create_named_property_index(&mut self, name: &str, label: &str, key: &str) -> Result<()> {
+        self.create_named_property_index_persisted(name, label, key)
+    }
+
+    fn create_named_range_index(&mut self, name: &str, label: &str, key: &str) -> Result<()> {
+        self.create_named_range_index_persisted(name, label, key)
+    }
+
+    fn drop_index_by_name(&mut self, name: &str) -> Result<bool> {
+        self.drop_index_by_name_persisted(name)
+    }
+
+    #[inline]
+    fn has_named_index(&self, name: &str) -> bool {
+        self.named_indexes.contains_key(name)
+    }
+
+    fn list_named_indexes(&self) -> Vec<(String, String, String, String)> {
+        self.named_indexes
+            .iter()
+            .map(|(name, (is_range, label, key))| {
+                let kind = if *is_range { "RANGE" } else { "EXACT" };
+                (name.clone(), kind.to_owned(), label.clone(), key.clone())
+            })
+            .collect()
+    }
+
     #[inline]
     fn has_range_index(&self, label: &str, key: &str) -> bool {
         self.range_index.has_index(label, key)
@@ -2132,8 +2367,10 @@ impl GraphStore for InMemoryGraphStore {
         }
 
         self.nodes.reserve(prepared.len());
-        self.outgoing.resize_with(self.outgoing.len() + prepared.len(), Vec::new);
-        self.incoming.resize_with(self.incoming.len() + prepared.len(), Vec::new);
+        self.outgoing
+            .resize_with(self.outgoing.len() + prepared.len(), Vec::new);
+        self.incoming
+            .resize_with(self.incoming.len() + prepared.len(), Vec::new);
         self.live_nodes += prepared.len();
 
         for node in prepared {
@@ -2220,15 +2457,7 @@ impl GraphStore for InMemoryGraphStore {
                 if self.wal.is_some() {
                     let wal_edges = prepared
                         .iter()
-                        .map(|e| {
-                            (
-                                e.id,
-                                e.src,
-                                e.dst,
-                                e.rel_type.clone(),
-                                e.properties.clone(),
-                            )
-                        })
+                        .map(|e| (e.id, e.src, e.dst, e.rel_type.clone(), e.properties.clone()))
                         .collect();
                     tx.pending_wal
                         .push(WalRecord::CreateEdgesBatch { edges: wal_edges });
@@ -2239,15 +2468,16 @@ impl GraphStore for InMemoryGraphStore {
         }
 
         self.edges.reserve(prepared.len());
-        let uniform_rel_type_id = if let Some(first_rt) = prepared.first().map(|e| e.rel_type.as_str()) {
-            if prepared.iter().all(|e| e.rel_type == first_rt) {
-                Some(self.intern_rel_type(first_rt)?)
+        let uniform_rel_type_id =
+            if let Some(first_rt) = prepared.first().map(|e| e.rel_type.as_str()) {
+                if prepared.iter().all(|e| e.rel_type == first_rt) {
+                    Some(self.intern_rel_type(first_rt)?)
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         if let Some(rel_type_id) = uniform_rel_type_id {
             self.live_edges += prepared.len();

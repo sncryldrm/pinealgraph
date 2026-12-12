@@ -120,12 +120,7 @@ mod tests {
 
     #[test]
     fn parses_exec_with_profile_flag() {
-        let args = parse_ok(&[
-            "graph-cli",
-            "--exec",
-            "MATCH (n) RETURN n",
-            "--profile",
-        ]);
+        let args = parse_ok(&["graph-cli", "--exec", "MATCH (n) RETURN n", "--profile"]);
         assert_eq!(args.exec.as_deref(), Some("MATCH (n) RETURN n"));
         assert!(!args.explain);
         assert!(args.profile);

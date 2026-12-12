@@ -7,6 +7,7 @@ use crate::plan::{
     PlanListPredicateKind, PlanMapProjectionItem, PlanReduceExpr, PlanUnaryOp, Planner, RelSpec,
     RemoveSpec, ReturnSpec, SetSpec, ShortestPathMode, SortSpec,
 };
+use crate::registry::{CypherFunction, CypherProcedure, GraphPlugin, ProcedureRegistry};
 use crate::result::{EvalValue, ExecutionStats, QueryParams, QueryResult};
 use graph_core::{GraphError, GraphStore, Result};
 use graph_cypher::ast::{
@@ -27,6 +28,18 @@ pub struct PreparedQuery {
 }
 
 impl PreparedQuery {
+    /// Constructs a [`PreparedQuery`] from an already-parsed AST and lowered logical plan.
+    pub(crate) fn from_parts(ast: Query, logical: LogicalPlan) -> Self {
+        let explain = ast.explain;
+        let profile = ast.profile;
+        Self {
+            ast,
+            logical,
+            explain,
+            profile,
+        }
+    }
+
     /// Returns the pre-parsed Cypher AST.
     #[inline]
     pub const fn ast(&self) -> &Query {
@@ -54,28 +67,48 @@ impl PreparedQuery {
 
 /// High-level Cypher query engine combining parsing, cardinality-aware planning, and execution
 /// strictly over any `graph_core::GraphStore`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct QueryEngine {
     planner: Planner,
     executor: Executor,
+    registry: ProcedureRegistry,
+}
+
+impl Default for QueryEngine {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl QueryEngine {
-    /// Creates a new `QueryEngine` with default planning and execution settings.
+    /// Creates a new `QueryEngine` with default planning, execution settings, and built-in registry.
     #[inline]
     pub fn new() -> Self {
         Self {
             planner: Planner::new(),
             executor: Executor::new(),
+            registry: ProcedureRegistry::with_builtins(),
         }
     }
 
-    /// Creates a new `QueryEngine` with explicit execution configuration (e.g., unbounded hop limit).
+    /// Creates a new `QueryEngine` with explicit execution configuration and built-in registry.
     #[inline]
-    pub const fn with_config(config: ExecutionConfig) -> Self {
+    pub fn with_config(config: ExecutionConfig) -> Self {
         Self {
             planner: Planner::new(),
             executor: Executor::with_config(config),
+            registry: ProcedureRegistry::with_builtins(),
+        }
+    }
+
+    /// Creates a new `QueryEngine` using an explicit [`ProcedureRegistry`].
+    #[inline]
+    pub const fn with_registry(config: ExecutionConfig, registry: ProcedureRegistry) -> Self {
+        Self {
+            planner: Planner::new(),
+            executor: Executor::with_config(config),
+            registry,
         }
     }
 
@@ -83,6 +116,45 @@ impl QueryEngine {
     #[inline]
     pub const fn config(&self) -> ExecutionConfig {
         self.executor.config()
+    }
+
+    /// Returns an immutable reference to the registered functions & procedures.
+    #[inline]
+    pub const fn registry(&self) -> &ProcedureRegistry {
+        &self.registry
+    }
+
+    /// Returns a mutable reference to the registered functions & procedures.
+    #[inline]
+    pub fn registry_mut(&mut self) -> &mut ProcedureRegistry {
+        &mut self.registry
+    }
+
+    /// Registers a custom [`CypherFunction`] into this engine.
+    pub fn register_function<F: CypherFunction + 'static>(&mut self, func: F) -> Result<&mut Self> {
+        self.registry.register_function(func)?;
+        Ok(self)
+    }
+
+    /// Registers a custom [`CypherProcedure`] into this engine.
+    pub fn register_procedure<P: CypherProcedure + 'static>(
+        &mut self,
+        proc: P,
+    ) -> Result<&mut Self> {
+        self.registry.register_procedure(proc)?;
+        Ok(self)
+    }
+
+    /// Installs a [`GraphPlugin`] bundle into this engine.
+    pub fn register_plugin<P: GraphPlugin>(&mut self, plugin: P) -> Result<&mut Self> {
+        self.registry.register_plugin(plugin)?;
+        Ok(self)
+    }
+
+    /// Builder-style helper installing a [`GraphPlugin`] and returning `Self`.
+    pub fn with_plugin<P: GraphPlugin>(mut self, plugin: P) -> Result<Self> {
+        self.registry.register_plugin(plugin)?;
+        Ok(self)
     }
 
     /// Parses and translates a Cypher query once into an immutable, reusable [`PreparedQuery`],
@@ -109,7 +181,7 @@ impl QueryEngine {
         params: &QueryParams,
     ) -> Result<PhysicalPlan> {
         self.planner
-            .plan_with_params(store, &prepared.logical, params)
+            .plan_with_registry(store, &prepared.logical, params, &self.registry)
     }
 
     /// Compiles a schema-cacheable [`PhysicalPlan`] template reusable across distinct
@@ -119,7 +191,8 @@ impl QueryEngine {
         store: &S,
         prepared: &PreparedQuery,
     ) -> Result<Option<PhysicalPlan>> {
-        self.planner.plan_template(store, &prepared.logical)
+        self.planner
+            .plan_template_with_registry(store, &prepared.logical, &self.registry)
     }
 
     /// Plans and executes a [`PreparedQuery`] against `store` with the supplied `params`.
@@ -132,9 +205,9 @@ impl QueryEngine {
         prepared: &PreparedQuery,
         params: &QueryParams,
     ) -> Result<QueryResult> {
-        let plan = self
-            .planner
-            .plan_with_params(store, &prepared.logical, params)?;
+        let plan =
+            self.planner
+                .plan_with_registry(store, &prepared.logical, params, &self.registry)?;
         self.execute_prepared_plan(store, prepared, &plan, params)
     }
 
@@ -157,10 +230,13 @@ impl QueryEngine {
         }
 
         if prepared.profile {
-            return self.executor.profile_with_params(store, plan, params);
+            return self
+                .executor
+                .profile_with_registry(store, plan, params, &self.registry);
         }
 
-        self.executor.execute_with_params(store, plan, params)
+        self.executor
+            .execute_with_registry(store, plan, params, &self.registry)
     }
 
     /// Plans and executes a [`PreparedQuery`] against `store` with per-operator profiling enabled,
@@ -171,9 +247,9 @@ impl QueryEngine {
         prepared: &PreparedQuery,
         params: &QueryParams,
     ) -> Result<QueryResult> {
-        let plan = self
-            .planner
-            .plan_with_params(store, &prepared.logical, params)?;
+        let plan =
+            self.planner
+                .plan_with_registry(store, &prepared.logical, params, &self.registry)?;
         self.profile_prepared_plan(store, &plan, params)
     }
 
@@ -185,7 +261,8 @@ impl QueryEngine {
         plan: &PhysicalPlan,
         params: &QueryParams,
     ) -> Result<QueryResult> {
-        self.executor.profile_with_params(store, plan, params)
+        self.executor
+            .profile_with_registry(store, plan, params, &self.registry)
     }
 
     /// Parses a Cypher query string and translates it into a `LogicalPlan`.
@@ -199,8 +276,8 @@ impl QueryEngine {
     ///
     /// Works identically whether or not the query string begins with an `EXPLAIN` or `PROFILE` prefix.
     pub fn explain<S: GraphStore>(&self, store: &S, cypher: &str) -> Result<PhysicalPlan> {
-        let logical = self.parse_to_logical(cypher)?;
-        self.planner.plan(store, &logical)
+        let empty = QueryParams::new();
+        self.explain_with_params(store, cypher, &empty)
     }
 
     /// Parses and compiles a parameterized Cypher query into an optimized `PhysicalPlan`,
@@ -212,7 +289,8 @@ impl QueryEngine {
         params: &QueryParams,
     ) -> Result<PhysicalPlan> {
         let logical = self.parse_to_logical(cypher)?;
-        self.planner.plan_with_params(store, &logical, params)
+        self.planner
+            .plan_with_registry(store, &logical, params, &self.registry)
     }
 
     /// Executes an already-compiled `PhysicalPlan` against `store`.
@@ -221,7 +299,8 @@ impl QueryEngine {
         store: &mut S,
         plan: &PhysicalPlan,
     ) -> Result<QueryResult> {
-        self.executor.execute(store, plan)
+        let empty = QueryParams::new();
+        self.execute_plan_with_params(store, plan, &empty)
     }
 
     /// Executes an already-compiled `PhysicalPlan` against `store` with query parameters.
@@ -231,7 +310,8 @@ impl QueryEngine {
         plan: &PhysicalPlan,
         params: &QueryParams,
     ) -> Result<QueryResult> {
-        self.executor.execute_with_params(store, plan, params)
+        self.executor
+            .execute_with_registry(store, plan, params, &self.registry)
     }
 
     /// Parses, plans, and executes a Cypher query against `store`.
@@ -330,6 +410,7 @@ fn clauses_to_logical_over(
         match clause {
             Clause::CreateIndex {
                 kind,
+                name,
                 label,
                 property,
                 if_not_exists,
@@ -341,6 +422,7 @@ fn clauses_to_logical_over(
                 }
                 return Ok(LogicalPlan::CreateIndex {
                     kind: *kind,
+                    name: name.clone(),
                     label: label.clone(),
                     property: property.clone(),
                     if_not_exists: *if_not_exists,
@@ -361,6 +443,17 @@ fn clauses_to_logical_over(
                     kind: *kind,
                     label: label.clone(),
                     property: property.clone(),
+                    if_exists: *if_exists,
+                });
+            }
+            Clause::DropNamedIndex { name, if_exists } => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "DROP INDEX cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                return Ok(LogicalPlan::DropNamedIndex {
+                    name: name.clone(),
                     if_exists: *if_exists,
                 });
             }
@@ -403,6 +496,70 @@ fn clauses_to_logical_over(
                     ));
                 }
                 return Ok(LogicalPlan::Show(*kind));
+            }
+            Clause::ShowTransactions {
+                ids,
+                yield_items,
+                yield_all,
+                where_clause,
+            } => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "SHOW TRANSACTIONS cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                let mut converted_ids = Vec::with_capacity(ids.len());
+                for id_expr in ids {
+                    let pe = convert_expr(id_expr)?;
+                    reject_agg_and_wildcard(&pe, "SHOW TRANSACTIONS")?;
+                    converted_ids.push(pe);
+                }
+                let converted_where = match where_clause {
+                    Some(expr) => {
+                        let pe = convert_expr(expr)?;
+                        reject_agg_and_wildcard(&pe, "SHOW TRANSACTIONS WHERE")?;
+                        Some(pe)
+                    }
+                    None => None,
+                };
+                return Ok(LogicalPlan::ShowTransactions {
+                    ids: converted_ids,
+                    yield_items: yield_items.clone(),
+                    yield_all: *yield_all,
+                    where_clause: converted_where,
+                });
+            }
+            Clause::TerminateTransactions {
+                ids,
+                yield_items,
+                yield_all,
+                where_clause,
+            } => {
+                if total != 1 {
+                    return Err(GraphError::Planning(
+                        "TERMINATE TRANSACTIONS cannot be combined with other clauses".to_owned(),
+                    ));
+                }
+                let mut converted_ids = Vec::with_capacity(ids.len());
+                for id_expr in ids {
+                    let pe = convert_expr(id_expr)?;
+                    reject_agg_and_wildcard(&pe, "TERMINATE TRANSACTIONS")?;
+                    converted_ids.push(pe);
+                }
+                let converted_where = match where_clause {
+                    Some(expr) => {
+                        let pe = convert_expr(expr)?;
+                        reject_agg_and_wildcard(&pe, "TERMINATE TRANSACTIONS WHERE")?;
+                        Some(pe)
+                    }
+                    None => None,
+                };
+                return Ok(LogicalPlan::TerminateTransactions {
+                    ids: converted_ids,
+                    yield_items: yield_items.clone(),
+                    yield_all: *yield_all,
+                    where_clause: converted_where,
+                });
             }
             Clause::BeginTransaction => {
                 if total != 1 {
@@ -483,6 +640,11 @@ fn clauses_to_logical_over(
                         shortest_path_fn_label(mode)
                     )));
                 }
+                if pattern_spec_has_label_disjunction(&converted_pattern) {
+                    return Err(GraphError::Planning(
+                        "label disjunctions (':A|B') are not allowed in MERGE clauses".to_owned(),
+                    ));
+                }
                 let converted_on_create = on_create
                     .iter()
                     .map(convert_set_item)
@@ -509,6 +671,12 @@ fn clauses_to_logical_over(
                             "{} is not allowed in CREATE clauses",
                             shortest_path_fn_label(mode)
                         )));
+                    }
+                    if pattern_spec_has_label_disjunction(pat) {
+                        return Err(GraphError::Planning(
+                            "label disjunctions (':A|B') are not allowed in CREATE clauses"
+                                .to_owned(),
+                        ));
                     }
                 }
                 plan = LogicalPlan::Create {
@@ -648,6 +816,14 @@ fn convert_pattern(pat: &Pattern) -> Result<PatternSpec> {
     })
 }
 
+fn pattern_spec_has_label_disjunction(pat: &PatternSpec) -> bool {
+    !pat.start.label_disjunctions.is_empty()
+        || pat
+            .segments
+            .iter()
+            .any(|(_, node)| !node.label_disjunctions.is_empty())
+}
+
 fn convert_node_pattern(node: &NodePattern) -> Result<NodeSpec> {
     let mut properties = Vec::with_capacity(node.properties.len());
     for (key, expr) in &node.properties {
@@ -658,6 +834,7 @@ fn convert_node_pattern(node: &NodePattern) -> Result<NodeSpec> {
     Ok(NodeSpec {
         variable: node.variable.clone(),
         labels: node.labels.clone(),
+        label_disjunctions: node.label_disjunctions.clone(),
         properties,
     })
 }
@@ -844,10 +1021,7 @@ fn convert_return_item(item: &ReturnItem) -> Result<ReturnSpec> {
             "wildcard `*` cannot have an alias".to_owned(),
         ));
     }
-    let output_name = item
-        .alias
-        .clone()
-        .unwrap_or_else(|| expr.to_string());
+    let output_name = item.alias.clone().unwrap_or_else(|| expr.to_string());
     Ok(ReturnSpec {
         expr,
         alias: item.alias.clone(),
@@ -932,10 +1106,7 @@ fn convert_expr(expr: &Expr) -> Result<PlanExpr> {
             expr: Box::new(convert_expr(inner)?),
             negated: *negated,
         }),
-        Expr::HasLabel {
-            expr: inner,
-            label,
-        } => Ok(PlanExpr::HasLabel {
+        Expr::HasLabel { expr: inner, label } => Ok(PlanExpr::HasLabel {
             expr: Box::new(convert_expr(inner)?),
             label: label.clone(),
         }),
@@ -1105,13 +1276,18 @@ fn logical_plan_has_mutations(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Foreach { .. }
         | LogicalPlan::CreateIndex { .. }
         | LogicalPlan::DropIndex { .. }
+        | LogicalPlan::DropNamedIndex { .. }
         | LogicalPlan::CreateConstraint { .. }
         | LogicalPlan::DropConstraint { .. }
         | LogicalPlan::BeginTransaction
         | LogicalPlan::CommitTransaction
-        | LogicalPlan::RollbackTransaction => true,
+        | LogicalPlan::RollbackTransaction
+        | LogicalPlan::TerminateTransactions { .. } => true,
 
-        LogicalPlan::SingleRow | LogicalPlan::Argument | LogicalPlan::Show(_) => false,
+        LogicalPlan::SingleRow
+        | LogicalPlan::Argument
+        | LogicalPlan::Show(_)
+        | LogicalPlan::ShowTransactions { .. } => false,
 
         LogicalPlan::Match { input, .. }
         | LogicalPlan::OptionalMatch { input, .. }

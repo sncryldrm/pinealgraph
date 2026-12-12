@@ -80,11 +80,9 @@ pub fn prepare_wal_compaction_store(
     graph: &SyntheticGraph,
     wal_path: &Path,
 ) -> Result<(InMemoryGraphStore, usize), String> {
-    let mut store = InMemoryGraphStore::open(StorageConfig::persistent(
-        wal_path,
-        SyncMode::Buffered,
-    ))
-    .map_err(|err| format!("failed to open WAL compaction store: {err}"))?;
+    let mut store =
+        InMemoryGraphStore::open(StorageConfig::persistent(wal_path, SyncMode::Buffered))
+            .map_err(|err| format!("failed to open WAL compaction store: {err}"))?;
 
     let node_ids = store
         .create_nodes_batch(graph.to_node_batch())
@@ -215,6 +213,10 @@ pub fn run_all_scenarios(
     let mut wal_records = run_wal_scenarios(config, small_graph)?;
     records.append(&mut wal_records);
 
+    // Family 7: Plugin SDK UDFs, APOC batch/label/rel helpers, and `:A|B` disjunctions
+    let mut plugin_apoc_records = run_plugin_and_apoc_scenarios(config, small_graph)?;
+    records.append(&mut plugin_apoc_records);
+
     Ok(records)
 }
 
@@ -260,7 +262,10 @@ pub fn run_write_and_mutation_scenarios(
         bench_batch_writes(small_graph, config.warmup_iters.min(2), config.batch_iters)?;
     records.push(ScenarioRecord {
         id: "write_batch_nodes_10k".to_owned(),
-        name: format!("Batch Node Write ({})", format_count(small_graph.nodes.len())),
+        name: format!(
+            "Batch Node Write ({})",
+            format_count(small_graph.nodes.len())
+        ),
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_small_nodes,
@@ -271,7 +276,10 @@ pub fn run_write_and_mutation_scenarios(
     });
     records.push(ScenarioRecord {
         id: "write_batch_edges_10k".to_owned(),
-        name: format!("Batch Edge Write ({})", format_count(small_graph.edges.len())),
+        name: format!(
+            "Batch Edge Write ({})",
+            format_count(small_graph.edges.len())
+        ),
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_small_edges,
@@ -286,7 +294,10 @@ pub fn run_write_and_mutation_scenarios(
         bench_batch_writes(large_graph, 1, config.batch_iters)?;
     records.push(ScenarioRecord {
         id: "write_batch_nodes_100k".to_owned(),
-        name: format!("Batch Node Write ({})", format_count(large_graph.nodes.len())),
+        name: format!(
+            "Batch Node Write ({})",
+            format_count(large_graph.nodes.len())
+        ),
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_large_nodes,
@@ -297,7 +308,10 @@ pub fn run_write_and_mutation_scenarios(
     });
     records.push(ScenarioRecord {
         id: "write_batch_edges_100k".to_owned(),
-        name: format!("Batch Edge Write ({})", format_count(large_graph.edges.len())),
+        name: format!(
+            "Batch Edge Write ({})",
+            format_count(large_graph.edges.len())
+        ),
         category: "Writes".to_owned(),
         unit_label: "batch".to_owned(),
         rust_db: batch_large_edges,
@@ -409,9 +423,12 @@ pub fn run_traversal_and_query_scenarios(
         })
         .collect();
 
-    let hop1_metric = bench_cypher_queries(&engine, &mut store, &hop1_queries, config.warmup_iters)?;
-    let hop2_metric = bench_cypher_queries(&engine, &mut store, &hop2_queries, config.warmup_iters)?;
-    let hop3_metric = bench_cypher_queries(&engine, &mut store, &hop3_queries, config.warmup_iters)?;
+    let hop1_metric =
+        bench_cypher_queries(&engine, &mut store, &hop1_queries, config.warmup_iters)?;
+    let hop2_metric =
+        bench_cypher_queries(&engine, &mut store, &hop2_queries, config.warmup_iters)?;
+    let hop3_metric =
+        bench_cypher_queries(&engine, &mut store, &hop3_queries, config.warmup_iters)?;
     let filtered_metric =
         bench_cypher_queries(&engine, &mut store, &filtered_queries, config.warmup_iters)?;
 
@@ -763,6 +780,190 @@ pub fn run_wal_scenarios(
             rust_docker_http_note: None,
             neo4j: None,
             neo4j_note: wal_note,
+        },
+    ])
+}
+
+/// Runs Plugin SDK zero-clone UDF, APOC batch/label/rel, and `:A|B` label disjunction benchmarks.
+pub fn run_plugin_and_apoc_scenarios(
+    config: &WorkloadConfig,
+    small_graph: &SyntheticGraph,
+) -> Result<Vec<ScenarioRecord>, String> {
+    use graph_engine::{ArgRef, EvalValue as EngEval, FnFunction, FunctionContext};
+    use std::collections::BTreeMap as StdBTreeMap;
+
+    let count = small_graph.nodes.len();
+    let count_label = format_count(count);
+    let batch_size = 500_usize.min(count.max(1));
+
+    // 1. apoc.periodic.iterate batched insert workload
+    let batch_iters = config.batch_iters.max(1);
+    let warmup = config.warmup_iters.min(1);
+    let engine = QueryEngine::new();
+    let mut rows_param = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut m = StdBTreeMap::new();
+        m.insert("uid".to_owned(), EngEval::from(idx as i64));
+        rows_param.push(EngEval::Map(m));
+    }
+    let mut iter_params = QueryParams::new();
+    iter_params.insert("rows", EngEval::List(rows_param));
+    let iterate_cypher = format!(
+        "CALL apoc.periodic.iterate(\
+           'UNWIND $rows AS r RETURN r', \
+           'UNWIND $_batch AS item CREATE (:IterNode {{uid: item.r.uid}})', \
+           {{batchSize: {batch_size}, iterateList: true, params: {{rows: $rows}}}}\
+         ) YIELD committedOperations RETURN committedOperations"
+    );
+    let mut iter_collector = LatencyCollector::with_capacity(batch_iters);
+    for iter in 0..(warmup + batch_iters) {
+        let mut s = InMemoryGraphStore::new_in_memory();
+        let start = Instant::now();
+        let res = engine
+            .execute_with_params(&mut s, &iterate_cypher, &iter_params)
+            .map_err(|e| format!("apoc_periodic_iterate bench failed: {e}"))?;
+        let elapsed = start.elapsed();
+        std::hint::black_box(res.rows.len());
+        if iter >= warmup {
+            iter_collector.record_duration(elapsed, count as u64);
+        }
+    }
+    let periodic_metric = iter_collector.finish();
+
+    // 2. Zero-clone custom CypherFunction hot loop reading NodeId directly
+    let udf_count = (count * 10).max(1_000);
+    let udf_label = format_count(udf_count);
+    let mut udf_engine = QueryEngine::new();
+    udf_engine
+        .register_function(FnFunction::new(
+            "bench.nodeScore",
+            |ctx: &mut FunctionContext<'_>, args: &[ArgRef<'_>]| {
+                let Some(nid) = args.first().and_then(ArgRef::as_node_id) else {
+                    return Ok(EngEval::from(0_i64));
+                };
+                let age = ctx
+                    .store()
+                    .get_node(nid)
+                    .and_then(|n| n.property("age"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                Ok(EngEval::from(age + 1))
+            },
+        ))
+        .map_err(|e| format!("register bench.nodeScore failed: {e}"))?;
+    let mut store = InMemoryGraphStore::new_in_memory();
+    populate_store(&mut store, small_graph, true)?;
+    let udf_samples = config.query_samples.clamp(1, 5);
+    let udf_queries = vec![
+        "UNWIND range(1, 10) AS rep MATCH (p:Person) RETURN count(bench.nodeScore(p))".to_owned();
+        udf_samples
+    ];
+    let udf_metric = bench_cypher_queries(&udf_engine, &mut store, &udf_queries, 1)?;
+
+    // 3. Node label disjunction (:A|B) multi-property index seek
+    for idx in 0..200_i64 {
+        let label = if idx % 2 == 0 {
+            "Breaker"
+        } else {
+            "Disconnector"
+        };
+        let mut p = graph_core::PropertyMap::new();
+        p.insert("uid".to_owned(), graph_core::PropertyValue::Int(idx));
+        store
+            .create_node(vec![label.to_owned()], p)
+            .map_err(|e| format!("disjunction seed failed: {e}"))?;
+    }
+    store.create_property_index("Breaker", "uid");
+    store.create_property_index("Disconnector", "uid");
+    let disj_params: Vec<QueryParams> = (0..config.query_samples.max(1))
+        .map(|i| {
+            let mut qp = QueryParams::new();
+            qp.insert("uid", (i % 200) as i64);
+            qp
+        })
+        .collect();
+    let disj_metric = bench_cypher_prepared_queries(
+        &engine,
+        &mut store,
+        "MATCH (n:Breaker|Disconnector {uid: $uid}) RETURN n.uid",
+        &disj_params,
+        config.warmup_iters.max(1),
+    )?;
+
+    // 4. APOC dynamic addLabels + create.relationship workflow
+    let dyn_samples = config.query_samples.clamp(1, 10);
+    let mut dyn_collector = LatencyCollector::with_capacity(dyn_samples);
+    for iter in 0..(1 + dyn_samples) {
+        let mut dyn_store = InMemoryGraphStore::new_in_memory();
+        engine
+            .execute(
+                &mut dyn_store,
+                "UNWIND range(1, 100) AS id CREATE (:DynSrc {id: id}), (:DynDst {id: id})",
+            )
+            .map_err(|e| format!("dyn seed failed: {e}"))?;
+        let start = Instant::now();
+        let res = engine
+            .execute(
+                &mut dyn_store,
+                "MATCH (a:DynSrc), (b:DynDst) WHERE a.id = b.id \
+                 CALL apoc.create.addLabels(a, ['Active']) YIELD node \
+                 CALL apoc.create.relationship(node, 'LINKED', {w: 1}, b) YIELD rel \
+                 RETURN count(rel)",
+            )
+            .map_err(|e| format!("apoc_dynamic_labels_and_rels failed: {e}"))?;
+        let elapsed = start.elapsed();
+        std::hint::black_box(res.rows.len());
+        if iter >= 1 {
+            dyn_collector.record_duration(elapsed, 100);
+        }
+    }
+    let dyn_metric = dyn_collector.finish();
+
+    let note = Some("N/A (Phase 10+ SDK/APOC)".to_owned());
+    Ok(vec![
+        ScenarioRecord {
+            id: "apoc_periodic_iterate_10k".to_owned(),
+            name: format!("apoc.periodic.iterate ({count_label} rows)"),
+            category: "Plugin & APOC".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: periodic_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
+            neo4j: None,
+            neo4j_note: note.clone(),
+        },
+        ScenarioRecord {
+            id: "udf_hot_loop_100k".to_owned(),
+            name: format!("Zero-Clone UDF Hot Loop ({udf_label} calls)"),
+            category: "Plugin & APOC".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: udf_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
+            neo4j: None,
+            neo4j_note: note.clone(),
+        },
+        ScenarioRecord {
+            id: "node_label_disjunction_or".to_owned(),
+            name: "Node Label Disjunction :Breaker|Disconnector Seek".to_owned(),
+            category: "Plugin & APOC".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: disj_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
+            neo4j: None,
+            neo4j_note: note.clone(),
+        },
+        ScenarioRecord {
+            id: "apoc_dynamic_labels_and_rels".to_owned(),
+            name: "APOC Dynamic addLabels + relationship (100 pairs)".to_owned(),
+            category: "Plugin & APOC".to_owned(),
+            unit_label: "op".to_owned(),
+            rust_db: dyn_metric,
+            rust_docker_http: None,
+            rust_docker_http_note: None,
+            neo4j: None,
+            neo4j_note: note,
         },
     ])
 }
@@ -1252,7 +1453,7 @@ mod tests {
             Err(err) => panic!("run_all_scenarios failed: {err}"),
         };
 
-        assert_eq!(records.len(), 28);
+        assert_eq!(records.len(), 32);
         let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
         for expected in [
             "write_single_node",
@@ -1405,18 +1606,21 @@ mod tests {
             };
             assert_eq!(sp_res.rows.len(), 1);
             let hops = sp_res.rows[0][0].as_i64().unwrap_or(0);
-            assert!((1..=5).contains(&hops), "unexpected shortestPath hops: {hops}");
+            assert!(
+                (1..=5).contains(&hops),
+                "unexpected shortestPath hops: {hops}"
+            );
         }
 
         // 5. Phase 5: parameterized allShortestPaths BFS 1..4
         let asp_params = all_shortest_path_params(&graph, 5);
         assert_eq!(asp_params.len(), 5);
         for params in &asp_params {
-            let asp_plan = match engine.explain_with_params(&store, ALL_SHORTEST_PATHS_QUERY, params)
-            {
-                Ok(p) => p,
-                Err(err) => panic!("explain_with_params allShortestPaths failed: {err}"),
-            };
+            let asp_plan =
+                match engine.explain_with_params(&store, ALL_SHORTEST_PATHS_QUERY, params) {
+                    Ok(p) => p,
+                    Err(err) => panic!("explain_with_params allShortestPaths failed: {err}"),
+                };
             assert!(
                 asp_plan.explain().contains("PropertyIndexSeek"),
                 "expected PropertyIndexSeek for parameterized allShortestPaths:\n{}",
@@ -1461,12 +1665,21 @@ mod tests {
             assert_eq!(rmp_res.columns, vec!["summary"]);
             assert_eq!(rmp_res.rows.len(), 1);
             let Some(map) = rmp_res.rows[0][0].as_map() else {
-                panic!("expected EvalValue::Map summary, got {:?}", rmp_res.rows[0][0]);
+                panic!(
+                    "expected EvalValue::Map summary, got {:?}",
+                    rmp_res.rows[0][0]
+                );
             };
-            assert_eq!(map.get("uid").and_then(|v| v.as_i64()), params.get("uid").and_then(PropertyValue::as_i64));
+            assert_eq!(
+                map.get("uid").and_then(|v| v.as_i64()),
+                params.get("uid").and_then(|v| v.as_i64())
+            );
             assert!(map.get("city").and_then(|v| v.as_str()).is_some());
             let total = map.get("total").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-            assert!(total >= 0.0, "expected non-negative reduced score total, got {total}");
+            assert!(
+                total >= 0.0,
+                "expected non-negative reduced score total, got {total}"
+            );
         }
 
         // 7. MERGE Upsert ON CREATE/MATCH + cleanup returns store to exact original node count
@@ -1600,8 +1813,9 @@ mod tests {
                 Ok(r) => r,
                 Err(err) => panic!("execute_prepared failed: {err}"),
             };
-            let uid = params.get("uid").and_then(PropertyValue::as_i64).unwrap_or(-1);
-            let adhoc_q = format!("MATCH (a:Person {{uid: {uid}}})-[:KNOWS]->(b:Person) RETURN b.uid");
+            let uid = params.get("uid").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let adhoc_q =
+                format!("MATCH (a:Person {{uid: {uid}}})-[:KNOWS]->(b:Person) RETURN b.uid");
             let adhoc_res = match engine.execute(&mut store, &adhoc_q) {
                 Ok(r) => r,
                 Err(err) => panic!("ad-hoc 1-hop failed: {err}"),

@@ -192,7 +192,10 @@ fn part_a_zero_clone_streaming_aggregation_and_new_aggregations() {
     assert_approx(&single_agg.rows[0][2], 42.0, 1e-9, "single percentileCont");
 
     // Out-of-range percentile rejected
-    let bad_p = engine.execute(&mut store, "UNWIND [1, 2] AS x RETURN percentileCont(x, 1.5)");
+    let bad_p = engine.execute(
+        &mut store,
+        "UNWIND [1, 2] AS x RETURN percentileCont(x, 1.5)",
+    );
     assert!(matches!(bad_p, Err(GraphError::Execution(_))));
 }
 
@@ -219,7 +222,10 @@ fn part_a_unwind_early_limit_pushdown_and_regex_cache() {
     );
     let res = ok(engine.execute(&mut store, q));
     assert_eq!(res.rows.len(), 50);
-    assert_eq!(res.rows[0], vec![EvalValue::from(1_i64), EvalValue::from("1")]);
+    assert_eq!(
+        res.rows[0],
+        vec![EvalValue::from(1_i64), EvalValue::from("1")]
+    );
     assert_eq!(
         res.rows[14],
         vec![EvalValue::from(15_i64), EvalValue::from("fb")]
@@ -242,9 +248,11 @@ fn part_a_unwind_early_limit_pushdown_and_regex_cache() {
     assert_eq!(res_skip.rows[9][0], EvalValue::from(15_i64));
 
     // 3. Safety negative tests: Sort and Distinct MUST block early_limit pushdown onto Unwind
-    let plan_sort =
-        ok(engine.explain(&store, "UNWIND range(1, 20) AS x RETURN x ORDER BY x DESC LIMIT 3"))
-            .explain();
+    let plan_sort = ok(engine.explain(
+        &store,
+        "UNWIND range(1, 20) AS x RETURN x ORDER BY x DESC LIMIT 3",
+    ))
+    .explain();
     assert!(
         !plan_sort.contains("Unwind range(1, 20) AS x [limit="),
         "Sort must block early_limit pushdown onto Unwind:\n{plan_sort}"
@@ -281,10 +289,7 @@ fn part_a_unwind_early_limit_pushdown_and_regex_cache() {
     );
 
     // 4. Negative-step lazy range & null range
-    let neg_range = ok(engine.execute(
-        &mut store,
-        "UNWIND range(10, 1, -3) AS x RETURN x LIMIT 3",
-    ));
+    let neg_range = ok(engine.execute(&mut store, "UNWIND range(10, 1, -3) AS x RETURN x LIMIT 3"));
     assert_eq!(
         neg_range.rows,
         vec![
@@ -335,10 +340,7 @@ fn part_b_parameters_and_profile() {
     let mut store = InMemoryGraphStore::new_in_memory();
     let engine = QueryEngine::new();
 
-    ok(engine.execute(
-        &mut store,
-        "CREATE INDEX FOR (p:Person) ON (p.uid)",
-    ));
+    ok(engine.execute(&mut store, "CREATE INDEX FOR (p:Person) ON (p.uid)"));
     for i in 1..=20_i64 {
         let mut p = QueryParams::new();
         p.insert("uid".to_owned(), PropertyValue::Int(i));
@@ -427,10 +429,7 @@ fn part_b_parameters_and_profile() {
     assert!(prof_text.contains("elapsed_us="), "profile:\n{prof_text}");
 
     // 5. QueryEngine::profile() works without PROFILE prefix
-    let direct_prof = ok(engine.profile(
-        &mut store,
-        "MATCH (p:Person) RETURN count(p) AS total",
-    ));
+    let direct_prof = ok(engine.profile(&mut store, "MATCH (p:Person) RETURN count(p) AS total"));
     assert_eq!(direct_prof.rows, vec![vec![EvalValue::from(20_i64)]]);
     assert!(direct_prof
         .profile_plan()

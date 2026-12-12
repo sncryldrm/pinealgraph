@@ -17,7 +17,9 @@ pub enum GraphError {
     NodeHasIncidentEdges(NodeId),
 
     /// Uniqueness constraint violation on `(label, property)`.
-    #[error("uniqueness constraint violation on (:{label} {{{property}}}): duplicate value {value}")]
+    #[error(
+        "uniqueness constraint violation on (:{label} {{{property}}}): duplicate value {value}"
+    )]
     ConstraintViolation {
         /// Constrained label name.
         label: String,

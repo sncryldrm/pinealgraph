@@ -301,10 +301,26 @@ fn full_crud_and_match_where_return_on_in_memory_graph_store() {
     assert_eq!(
         q2.rows,
         vec![
-            vec![EvalValue::from("Bob"), EvalValue::from(1_i64), EvalValue::from(1_i64)],
-            vec![EvalValue::from("Carol"), EvalValue::from(2_i64), EvalValue::from(2_i64)],
-            vec![EvalValue::from("Alice"), EvalValue::from(3_i64), EvalValue::from(3_i64)],
-            vec![EvalValue::from("Dave"), EvalValue::from(3_i64), EvalValue::from(3_i64)],
+            vec![
+                EvalValue::from("Bob"),
+                EvalValue::from(1_i64),
+                EvalValue::from(1_i64)
+            ],
+            vec![
+                EvalValue::from("Carol"),
+                EvalValue::from(2_i64),
+                EvalValue::from(2_i64)
+            ],
+            vec![
+                EvalValue::from("Alice"),
+                EvalValue::from(3_i64),
+                EvalValue::from(3_i64)
+            ],
+            vec![
+                EvalValue::from("Dave"),
+                EvalValue::from(3_i64),
+                EvalValue::from(3_i64)
+            ],
         ]
     );
 
@@ -365,9 +381,21 @@ fn full_crud_and_match_where_return_on_in_memory_graph_store() {
     assert_eq!(
         q5.rows,
         vec![
-            vec![EvalValue::from("Istanbul"), EvalValue::from(2_i64), EvalValue::from(2_i64)],
-            vec![EvalValue::from("Ankara"), EvalValue::from(1_i64), EvalValue::from(1_i64)],
-            vec![EvalValue::null(), EvalValue::from(1_i64), EvalValue::from(0_i64)],
+            vec![
+                EvalValue::from("Istanbul"),
+                EvalValue::from(2_i64),
+                EvalValue::from(2_i64)
+            ],
+            vec![
+                EvalValue::from("Ankara"),
+                EvalValue::from(1_i64),
+                EvalValue::from(1_i64)
+            ],
+            vec![
+                EvalValue::null(),
+                EvalValue::from(1_i64),
+                EvalValue::from(0_i64)
+            ],
         ]
     );
 
@@ -429,7 +457,12 @@ fn planner_uses_property_index_seek_vs_label_scan_on_real_storage() {
         PropertyMap::from([("name".to_owned(), PropertyValue::from("SmallCo"))]),
     ));
     let target_person = NodeId::new(42);
-    ok(store.create_edge(target_person, comp_id, "WORKS_AT".to_owned(), PropertyMap::new()));
+    ok(store.create_edge(
+        target_person,
+        comp_id,
+        "WORKS_AT".to_owned(),
+        PropertyMap::new(),
+    ));
 
     // Before creating property index: Person(100) vs Company(1) -> LabelScan on Company!
     let plan_before = ok(engine.explain(

@@ -211,6 +211,7 @@ impl<'a> Parser<'a> {
             TokenKind::Foreach => self.parse_foreach_clause(),
             TokenKind::Call => self.parse_call_clause(),
             TokenKind::Show => self.parse_show_clause(),
+            TokenKind::Terminate => self.parse_terminate_clause(),
             TokenKind::Begin => self.parse_transaction_clause(Clause::BeginTransaction),
             TokenKind::Commit => self.parse_transaction_clause(Clause::CommitTransaction),
             TokenKind::Rollback => self.parse_transaction_clause(Clause::RollbackTransaction),
@@ -264,6 +265,13 @@ impl<'a> Parser<'a> {
                 line: start_span.line,
                 column: start_span.column,
                 message: format!("{fn_name} is not allowed in CREATE clauses"),
+            });
+        }
+        if patterns.iter().any(pattern_has_label_disjunction) {
+            return Err(GraphError::Parse {
+                line: start_span.line,
+                column: start_span.column,
+                message: "label disjunctions (':A|B') are not allowed in CREATE clauses".to_owned(),
             });
         }
         Ok(Clause::Create(patterns))
@@ -399,6 +407,18 @@ impl<'a> Parser<'a> {
         }
         self.expect(&TokenKind::RParen)?;
 
+        let (yield_items, yield_all, where_clause) = self.parse_optional_yield_tail()?;
+
+        Ok(Clause::CallProcedure {
+            name,
+            args,
+            yield_items,
+            yield_all,
+            where_clause,
+        })
+    }
+
+    fn parse_optional_yield_tail(&mut self) -> Result<(Vec<YieldItem>, bool, Option<Expr>)> {
         let mut yield_items = Vec::new();
         let mut yield_all = false;
         let mut where_clause = None;
@@ -448,13 +468,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(Clause::CallProcedure {
-            name,
-            args,
-            yield_items,
-            yield_all,
-            where_clause,
-        })
+        Ok((yield_items, yield_all, where_clause))
     }
 
     fn parse_show_clause(&mut self) -> Result<Clause> {
@@ -477,6 +491,25 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::Types)?;
                 Ok(Clause::Show(ShowKind::RelationshipTypes))
             }
+            TokenKind::Transactions | TokenKind::Transaction => {
+                self.advance();
+                let mut ids = Vec::new();
+                if !self.at_tx_clause_tail() {
+                    loop {
+                        ids.push(self.parse_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                let (yield_items, yield_all, where_clause) = self.parse_optional_yield_tail()?;
+                Ok(Clause::ShowTransactions {
+                    ids,
+                    yield_items,
+                    yield_all,
+                    where_clause,
+                })
+            }
             other => {
                 let span = self.current_span();
                 let found = other.clone();
@@ -484,11 +517,73 @@ impl<'a> Parser<'a> {
                     line: span.line,
                     column: span.column,
                     message: format!(
-                        "expected INDEXES, CONSTRAINTS, LABELS, or RELATIONSHIP TYPES after SHOW, found {found}"
+                        "expected INDEXES, CONSTRAINTS, LABELS, RELATIONSHIP TYPES, or TRANSACTIONS after SHOW, found {found}"
                     ),
                 })
             }
         }
+    }
+
+    fn parse_terminate_clause(&mut self) -> Result<Clause> {
+        self.expect(&TokenKind::Terminate)?;
+        match self.current_kind() {
+            TokenKind::Transactions | TokenKind::Transaction => {
+                self.advance();
+            }
+            other => {
+                let span = self.current_span();
+                let found = other.clone();
+                return Err(GraphError::Parse {
+                    line: span.line,
+                    column: span.column,
+                    message: format!("expected TRANSACTIONS after TERMINATE, found {found}"),
+                });
+            }
+        }
+        let mut ids = Vec::new();
+        loop {
+            ids.push(self.parse_expr()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let (yield_items, yield_all, where_clause) = self.parse_optional_yield_tail()?;
+        Ok(Clause::TerminateTransactions {
+            ids,
+            yield_items,
+            yield_all,
+            where_clause,
+        })
+    }
+
+    fn at_tx_clause_tail(&self) -> bool {
+        matches!(
+            self.current_kind(),
+            TokenKind::Yield
+                | TokenKind::Return
+                | TokenKind::With
+                | TokenKind::Semicolon
+                | TokenKind::Union
+                | TokenKind::RBrace
+                | TokenKind::Eof
+                | TokenKind::Match
+                | TokenKind::Optional
+                | TokenKind::Create
+                | TokenKind::Drop
+                | TokenKind::Show
+                | TokenKind::Terminate
+                | TokenKind::Call
+                | TokenKind::Unwind
+                | TokenKind::Merge
+                | TokenKind::Set
+                | TokenKind::Remove
+                | TokenKind::Delete
+                | TokenKind::Detach
+                | TokenKind::Foreach
+                | TokenKind::Begin
+                | TokenKind::Commit
+                | TokenKind::Rollback
+        )
     }
 
     fn parse_create_index_clause(&mut self) -> Result<Clause> {
@@ -501,7 +596,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Index)?;
 
         // Optional index name before `IF NOT EXISTS` or `FOR`.
-        self.skip_optional_schema_name();
+        let name = self.take_optional_schema_name(false);
 
         let if_not_exists = if self.eat(&TokenKind::If) {
             self.expect(&TokenKind::Not)?;
@@ -518,6 +613,7 @@ impl<'a> Parser<'a> {
         let (label, property) = self.parse_index_target(ctx)?;
         Ok(Clause::CreateIndex {
             kind,
+            name,
             label,
             property,
             if_not_exists,
@@ -529,7 +625,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Constraint)?;
 
         // Optional constraint name before `IF NOT EXISTS` or `FOR`.
-        self.skip_optional_schema_name();
+        let _ = self.take_optional_schema_name(false);
 
         let if_not_exists = if self.eat(&TokenKind::If) {
             self.expect(&TokenKind::Not)?;
@@ -573,8 +669,8 @@ impl<'a> Parser<'a> {
     fn parse_drop_index_body(&mut self, kind: IndexKind) -> Result<Clause> {
         self.expect(&TokenKind::Index)?;
 
-        // Optional index name before `IF EXISTS` or `FOR`.
-        self.skip_optional_schema_name();
+        // Optional index name before `IF EXISTS` or `FOR` (or standalone `DROP INDEX name [IF EXISTS]`).
+        let name = self.take_optional_schema_name(true);
 
         let if_exists = if self.eat(&TokenKind::If) {
             self.expect(&TokenKind::Exists)?;
@@ -587,20 +683,35 @@ impl<'a> Parser<'a> {
             IndexKind::Exact => "DROP INDEX",
             IndexKind::Range => "DROP RANGE INDEX",
         };
-        let (label, property) = self.parse_index_target(ctx)?;
-        Ok(Clause::DropIndex {
-            kind,
-            label,
-            property,
-            if_exists,
-        })
+        if self.check(&TokenKind::For) {
+            let (label, property) = self.parse_index_target(ctx)?;
+            Ok(Clause::DropIndex {
+                kind,
+                label,
+                property,
+                if_exists,
+            })
+        } else if let Some(idx_name) = name {
+            Ok(Clause::DropNamedIndex {
+                name: idx_name,
+                if_exists,
+            })
+        } else {
+            let span = self.current_span();
+            let found = self.current_kind().clone();
+            Err(GraphError::Parse {
+                line: span.line,
+                column: span.column,
+                message: format!("expected index name or FOR in {ctx}, found {found}"),
+            })
+        }
     }
 
     fn parse_drop_constraint_body(&mut self) -> Result<Clause> {
         self.expect(&TokenKind::Constraint)?;
 
         // Optional constraint name before `IF EXISTS` or `FOR`.
-        self.skip_optional_schema_name();
+        let _ = self.take_optional_schema_name(false);
 
         let if_exists = if self.eat(&TokenKind::If) {
             self.expect(&TokenKind::Exists)?;
@@ -617,7 +728,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn skip_optional_schema_name(&mut self) {
+    fn take_optional_schema_name(&mut self, allow_standalone_drop: bool) -> Option<String> {
         let is_name_before_clause = match self.current_kind() {
             TokenKind::Ident(_) => true,
             kind if kind.is_keyword()
@@ -627,11 +738,18 @@ impl<'a> Parser<'a> {
                 ) =>
             {
                 matches!(self.peek_kind(1), TokenKind::If | TokenKind::For)
+                    || (allow_standalone_drop
+                        && matches!(
+                            self.peek_kind(1),
+                            TokenKind::Semicolon | TokenKind::Eof | TokenKind::RBrace
+                        ))
             }
             _ => false,
         };
         if is_name_before_clause {
-            self.advance();
+            self.parse_symbolic_name("schema object name").ok()
+        } else {
+            None
         }
     }
 
@@ -662,8 +780,7 @@ impl<'a> Parser<'a> {
 
         if allow_on_shorthand {
             if self.eat(&TokenKind::Require) {
-                let property =
-                    self.parse_schema_property(&for_var, context, "REQUIRE", false)?;
+                let property = self.parse_schema_property(&for_var, context, "REQUIRE", false)?;
                 self.expect(&TokenKind::Is)?;
                 self.expect(&TokenKind::Unique)?;
                 return Ok((label, property));
@@ -780,6 +897,13 @@ impl<'a> Parser<'a> {
                 line: pat_span.line,
                 column: pat_span.column,
                 message: format!("{fn_name} is not allowed in MERGE clauses"),
+            });
+        }
+        if pattern_has_label_disjunction(&pattern) {
+            return Err(GraphError::Parse {
+                line: pat_span.line,
+                column: pat_span.column,
+                message: "label disjunctions (':A|B') are not allowed in MERGE clauses".to_owned(),
             });
         }
 
@@ -1037,9 +1161,7 @@ impl<'a> Parser<'a> {
                 return Err(GraphError::Parse {
                     line: sp_span.line,
                     column: sp_span.column,
-                    message: format!(
-                        "{fn_name} requires at least one relationship in the pattern"
-                    ),
+                    message: format!("{fn_name} requires at least one relationship in the pattern"),
                 });
             }
             return Ok(Pattern {
@@ -1076,8 +1198,28 @@ impl<'a> Parser<'a> {
         };
 
         let mut labels = Vec::new();
+        let mut label_disjunctions = Vec::new();
         while self.eat(&TokenKind::Colon) {
-            labels.push(self.parse_symbolic_name("node label")?);
+            let first = self.parse_symbolic_name("node label")?;
+            if self.check(&TokenKind::Pipe) {
+                let mut alts = vec![first];
+                while self.eat(&TokenKind::Pipe) {
+                    self.eat(&TokenKind::Colon);
+                    let next = self.parse_symbolic_name("node label after '|'")?;
+                    if !alts.iter().any(|existing| existing == &next) {
+                        alts.push(next);
+                    }
+                }
+                if alts.len() == 1 {
+                    if let Some(only) = alts.pop() {
+                        labels.push(only);
+                    }
+                } else {
+                    label_disjunctions.push(alts);
+                }
+            } else {
+                labels.push(first);
+            }
         }
 
         let properties = if self.check(&TokenKind::LBrace) {
@@ -1090,6 +1232,7 @@ impl<'a> Parser<'a> {
         Ok(NodePattern {
             variable,
             labels,
+            label_disjunctions,
             properties,
         })
     }
@@ -1572,32 +1715,19 @@ impl<'a> Parser<'a> {
                     items,
                 };
             } else if self.eat(&TokenKind::Colon) {
-                let first_label = self.parse_symbolic_name("label name after ':'")?;
-                if self.check(&TokenKind::Colon) {
-                    // Chained label checks `n:Person:Admin` desugar to `n:Person AND n:Admin`.
-                    let base = expr;
-                    let mut combined = Expr::HasLabel {
-                        expr: Box::new(base.clone()),
-                        label: first_label,
-                    };
-                    while self.eat(&TokenKind::Colon) {
-                        let next_label = self.parse_symbolic_name("label name after ':'")?;
-                        combined = Expr::Binary {
-                            left: Box::new(combined),
-                            op: BinaryOp::And,
-                            right: Box::new(Expr::HasLabel {
-                                expr: Box::new(base.clone()),
-                                label: next_label,
-                            }),
-                        };
-                    }
-                    expr = combined;
-                } else {
-                    expr = Expr::HasLabel {
-                        expr: Box::new(expr),
-                        label: first_label,
+                // Chained label checks `n:Person:Admin` desugar to `n:Person AND n:Admin`,
+                // while `n:A|B` desugars to `n:A OR n:B`.
+                let base = expr;
+                let mut combined = self.parse_label_disjunction_expr(&base)?;
+                while self.eat(&TokenKind::Colon) {
+                    let next_group = self.parse_label_disjunction_expr(&base)?;
+                    combined = Expr::Binary {
+                        left: Box::new(combined),
+                        op: BinaryOp::And,
+                        right: Box::new(next_group),
                     };
                 }
+                expr = combined;
                 break;
             } else {
                 break;
@@ -1695,6 +1825,52 @@ impl<'a> Parser<'a> {
         self.parse_function_call(name)
     }
 
+    fn parse_label_disjunction_expr(&mut self, base: &Expr) -> Result<Expr> {
+        let first_label = self.parse_symbolic_name("label name after ':'")?;
+        let mut combined = Expr::HasLabel {
+            expr: Box::new(base.clone()),
+            label: first_label,
+        };
+        while self.eat(&TokenKind::Pipe) {
+            self.eat(&TokenKind::Colon);
+            let alt_label = self.parse_symbolic_name("label name after '|'")?;
+            combined = Expr::Binary {
+                left: Box::new(combined),
+                op: BinaryOp::Or,
+                right: Box::new(Expr::HasLabel {
+                    expr: Box::new(base.clone()),
+                    label: alt_label,
+                }),
+            };
+        }
+        Ok(combined)
+    }
+
+    fn has_dotted_function_call_ahead(&self) -> bool {
+        let mut idx = self.pos;
+        let mut segments = 0_usize;
+        while let Some(raw) = self.tokens.get(idx) {
+            if raw.token.kind != TokenKind::Dot {
+                break;
+            }
+            let Some(next_raw) = self.tokens.get(idx + 1) else {
+                return false;
+            };
+            let valid_seg = matches!(next_raw.token.kind, TokenKind::Ident(_))
+                || next_raw.token.kind.is_keyword();
+            if !valid_seg {
+                return false;
+            }
+            segments += 1;
+            idx += 2;
+        }
+        segments > 0
+            && self
+                .tokens
+                .get(idx)
+                .is_some_and(|raw| raw.token.kind == TokenKind::LParen)
+    }
+
     fn parse_ident_primary(&mut self) -> Result<Expr> {
         let raw = self.current_raw();
         let is_backtick = self
@@ -1704,9 +1880,17 @@ impl<'a> Parser<'a> {
         let TokenKind::Ident(name) = &raw.token.kind else {
             return self.unexpected_expr_err();
         };
-        let name = name.clone();
+        let mut name = name.clone();
         self.advance();
         if self.eat(&TokenKind::LParen) {
+            self.parse_function_call(name)
+        } else if !is_backtick && self.has_dotted_function_call_ahead() {
+            while self.eat(&TokenKind::Dot) {
+                let seg = self.parse_symbolic_name("function name segment after '.'")?;
+                name.push('.');
+                name.push_str(&seg);
+            }
+            self.expect(&TokenKind::LParen)?;
             self.parse_function_call(name)
         } else if !is_backtick
             && self.check(&TokenKind::LBrace)
@@ -2252,10 +2436,21 @@ const fn shortest_path_fn_name(mode: ShortestPathMode) -> &'static str {
     }
 }
 
+/// Returns `true` when any node in `pat` specifies a label disjunction (`:A|B`).
+fn pattern_has_label_disjunction(pat: &Pattern) -> bool {
+    !pat.start.label_disjunctions.is_empty()
+        || pat
+            .segments
+            .iter()
+            .any(|(_, node)| !node.label_disjunctions.is_empty())
+}
+
 /// Returns `true` when a parsed pattern inside `EXISTS(...)` is unambiguously a graph pattern
 /// rather than a bare parenthesized variable like `EXISTS((a))`.
 fn is_exists_pattern(pat: &Pattern) -> bool {
-    is_strictly_pattern_only(pat) || !pat.start.labels.is_empty()
+    is_strictly_pattern_only(pat)
+        || !pat.start.labels.is_empty()
+        || !pat.start.label_disjunctions.is_empty()
 }
 
 /// Returns `true` when a parsed pattern inside `EXISTS(...)` cannot possibly be a prefix of
@@ -2351,6 +2546,7 @@ mod tests {
             start: NodePattern {
                 variable: Some("a".to_owned()),
                 labels: vec!["Person".to_owned(), "Admin".to_owned()],
+                label_disjunctions: vec![],
                 properties: vec![
                     (
                         "name".to_owned(),
@@ -2383,6 +2579,7 @@ mod tests {
                 NodePattern {
                     variable: Some("b".to_owned()),
                     labels: vec!["Person".to_owned()],
+                    label_disjunctions: vec![],
                     properties: vec![(
                         "name".to_owned(),
                         Expr::Literal(PropertyValue::String("Bob".to_owned())),
@@ -2710,17 +2907,20 @@ mod tests {
             q1.clauses,
             vec![Clause::CreateIndex {
                 kind: IndexKind::Exact,
+                name: None,
                 label: "Person".to_owned(),
                 property: "email".to_owned(),
                 if_not_exists: false,
             }]
         );
 
-        let q2 = parse_ok("CREATE INDEX person_email_idx IF NOT EXISTS FOR (n:Person) ON (n.email)");
+        let q2 =
+            parse_ok("CREATE INDEX person_email_idx IF NOT EXISTS FOR (n:Person) ON (n.email)");
         assert_eq!(
             q2.clauses,
             vec![Clause::CreateIndex {
                 kind: IndexKind::Exact,
+                name: Some("person_email_idx".to_owned()),
                 label: "Person".to_owned(),
                 property: "email".to_owned(),
                 if_not_exists: true,
@@ -2732,6 +2932,7 @@ mod tests {
             q3.clauses,
             vec![Clause::CreateIndex {
                 kind: IndexKind::Exact,
+                name: None,
                 label: "Order".to_owned(),
                 property: "index".to_owned(),
                 if_not_exists: true,
@@ -2764,7 +2965,9 @@ mod tests {
     #[test]
     fn parses_case_map_index_slice_and_regex() {
         // Simple CASE with ELSE
-        let simple_case = parse_where_expr("CASE a.tier WHEN 1 THEN 'gold' WHEN 2 THEN 'silver' ELSE 'std' END = 'gold'");
+        let simple_case = parse_where_expr(
+            "CASE a.tier WHEN 1 THEN 'gold' WHEN 2 THEN 'silver' ELSE 'std' END = 'gold'",
+        );
         let Expr::Binary {
             left,
             op: BinaryOp::Eq,
@@ -3081,8 +3284,9 @@ mod tests {
             }))
         );
 
-        let ex_paren_expr =
-            parse_where_expr("EXISTS((a.email)) AND EXISTS((a) - b) AND EXISTS((a:Person) AND (b:Person))");
+        let ex_paren_expr = parse_where_expr(
+            "EXISTS((a.email)) AND EXISTS((a) - b) AND EXISTS((a:Person) AND (b:Person))",
+        );
         assert!(matches!(
             ex_paren_expr,
             Expr::Binary {
@@ -3137,12 +3341,24 @@ mod tests {
         let Clause::With(w) = &q_star.clauses[1] else {
             panic!("expected WITH");
         };
-        assert_eq!(w.items, vec![ReturnItem { expr: Expr::Wildcard, alias: None }]);
+        assert_eq!(
+            w.items,
+            vec![ReturnItem {
+                expr: Expr::Wildcard,
+                alias: None
+            }]
+        );
         let Clause::Return(r) = &q_star.clauses[2] else {
             panic!("expected RETURN");
         };
         assert!(r.distinct);
-        assert_eq!(r.items, vec![ReturnItem { expr: Expr::Wildcard, alias: None }]);
+        assert_eq!(
+            r.items,
+            vec![ReturnItem {
+                expr: Expr::Wildcard,
+                alias: None
+            }]
+        );
     }
 
     #[test]
@@ -3650,11 +3866,7 @@ mod tests {
         let (_line, _col, msg) = parse_err(&deep_map);
         assert!(msg.contains("maximum depth"));
 
-        let deep_comp = format!(
-            "RETURN {}[1]{}",
-            "[x IN ".repeat(80),
-            " | x]".repeat(80)
-        );
+        let deep_comp = format!("RETURN {}[1]{}", "[x IN ".repeat(80), " | x]".repeat(80));
         let (_line, _col, msg) = parse_err(&deep_comp);
         assert!(msg.contains("maximum depth"));
 
@@ -3849,10 +4061,7 @@ mod tests {
             Clause::Foreach { variable, mutations: inner, .. }
                 if variable == "cell" && inner.len() == 1 && matches!(inner[0], Clause::Create(_))
         ));
-        assert!(matches!(
-            &mutations[1],
-            Clause::Delete { detach: true, .. }
-        ));
+        assert!(matches!(&mutations[1], Clause::Delete { detach: true, .. }));
         assert!(matches!(
             &q2.clauses[1],
             Clause::Foreach { mutations, .. }
@@ -4127,7 +4336,11 @@ mod tests {
         ));
         assert!(matches!(
             &ret.items[6].expr,
-            Expr::ListComprehension { filter: Some(_), map: Some(_), .. }
+            Expr::ListComprehension {
+                filter: Some(_),
+                map: Some(_),
+                ..
+            }
         ));
         assert!(matches!(
             &ret.items[7].expr,
@@ -4325,6 +4538,7 @@ mod tests {
             idx_q.clauses,
             vec![Clause::CreateIndex {
                 kind: IndexKind::Exact,
+                name: Some("show".to_owned()),
                 label: "Profile".to_owned(),
                 property: "types".to_owned(),
                 if_not_exists: true,
@@ -4375,11 +4589,11 @@ mod tests {
         // SHOW errors
         let (line, col, msg) = parse_err("SHOW");
         assert_eq!((line, col), (1, 5));
-        assert!(msg.contains("INDEXES, CONSTRAINTS, LABELS, or RELATIONSHIP TYPES"));
+        assert!(msg.contains("INDEXES, CONSTRAINTS, LABELS, RELATIONSHIP TYPES, or TRANSACTIONS"));
 
         let (line, col, msg) = parse_err("SHOW FOO");
         assert_eq!((line, col), (1, 6));
-        assert!(msg.contains("INDEXES, CONSTRAINTS, LABELS, or RELATIONSHIP TYPES"));
+        assert!(msg.contains("INDEXES, CONSTRAINTS, LABELS, RELATIONSHIP TYPES, or TRANSACTIONS"));
 
         let (line, col, msg) = parse_err("SHOW RELATIONSHIP");
         assert_eq!((line, col), (1, 18));
@@ -4461,11 +4675,7 @@ mod tests {
         let (_line, _col, msg) = parse_err(&deep_map_proj);
         assert!(msg.contains("maximum depth"));
 
-        let deep_call = format!(
-            "{}RETURN 1{}",
-            "CALL { ".repeat(80),
-            " }".repeat(80)
-        );
+        let deep_call = format!("{}RETURN 1{}", "CALL { ".repeat(80), " }".repeat(80));
         let (_line, _col, msg) = parse_err(&deep_call);
         assert!(msg.contains("maximum depth"));
 
@@ -4489,19 +4699,20 @@ mod tests {
             q1.clauses,
             vec![Clause::CreateIndex {
                 kind: IndexKind::Range,
+                name: None,
                 label: "Person".to_owned(),
                 property: "age".to_owned(),
                 if_not_exists: false,
             }]
         );
 
-        let q2 = parse_ok(
-            "create range index person_age_range IF NOT EXISTS FOR (n:Person) ON (n.age)",
-        );
+        let q2 =
+            parse_ok("create range index person_age_range IF NOT EXISTS FOR (n:Person) ON (n.age)");
         assert_eq!(
             q2.clauses,
             vec![Clause::CreateIndex {
                 kind: IndexKind::Range,
+                name: Some("person_age_range".to_owned()),
                 label: "Person".to_owned(),
                 property: "age".to_owned(),
                 if_not_exists: true,
@@ -4514,6 +4725,7 @@ mod tests {
             q3.clauses,
             vec![Clause::CreateIndex {
                 kind: IndexKind::Range,
+                name: Some("range".to_owned()),
                 label: "Range".to_owned(),
                 property: "unique".to_owned(),
                 if_not_exists: true,
@@ -4531,8 +4743,7 @@ mod tests {
             }]
         );
 
-        let q5 =
-            parse_ok("drop range index person_age_range IF EXISTS FOR (n:Person) ON (n.age)");
+        let q5 = parse_ok("drop range index person_age_range IF EXISTS FOR (n:Person) ON (n.age)");
         assert_eq!(
             q5.clauses,
             vec![Clause::DropIndex {
@@ -4739,10 +4950,18 @@ mod tests {
              CALL topLevelProc()",
         );
         assert_eq!(q6.clauses.len(), 4);
-        assert!(matches!(&q6.clauses[0], Clause::CallProcedure { name, .. } if name == "db.constraints"));
-        assert!(matches!(&q6.clauses[1], Clause::CallProcedure { name, .. } if name == "db.relationship.types"));
-        assert!(matches!(&q6.clauses[2], Clause::CallProcedure { name, args, .. } if name == "algo.range" && args.len() == 2));
-        assert!(matches!(&q6.clauses[3], Clause::CallProcedure { name, args, .. } if name == "topLevelProc" && args.is_empty()));
+        assert!(
+            matches!(&q6.clauses[0], Clause::CallProcedure { name, .. } if name == "db.constraints")
+        );
+        assert!(
+            matches!(&q6.clauses[1], Clause::CallProcedure { name, .. } if name == "db.relationship.types")
+        );
+        assert!(
+            matches!(&q6.clauses[2], Clause::CallProcedure { name, args, .. } if name == "algo.range" && args.len() == 2)
+        );
+        assert!(
+            matches!(&q6.clauses[3], Clause::CallProcedure { name, args, .. } if name == "topLevelProc" && args.is_empty())
+        );
 
         // Procedure call nested inside a CALL { ... } subquery.
         let q7 = parse_ok("CALL { CALL db.labels() YIELD label RETURN label } RETURN label");
@@ -4750,7 +4969,9 @@ mod tests {
         let Clause::CallSubquery(sub) = &q7.clauses[0] else {
             panic!("expected CallSubquery");
         };
-        assert!(matches!(&sub.clauses[0], Clause::CallProcedure { name, .. } if name == "db.labels"));
+        assert!(
+            matches!(&sub.clauses[0], Clause::CallProcedure { name, .. } if name == "db.labels")
+        );
     }
 
     #[test]
@@ -4812,7 +5033,12 @@ mod tests {
                     COUNT(*) AS total, COUNT(DISTINCT a.city) AS cities",
         );
         let Clause::Match {
-            where_clause: Some(Expr::Binary { left, op: BinaryOp::Gt, .. }),
+            where_clause:
+                Some(Expr::Binary {
+                    left,
+                    op: BinaryOp::Gt,
+                    ..
+                }),
             ..
         } = &q_cnt.clauses[0]
         else {
@@ -4874,7 +5100,11 @@ mod tests {
         ));
         assert!(matches!(
             &ret.items[4].expr,
-            Expr::ListComprehension { filter: Some(_), map: Some(_), .. }
+            Expr::ListComprehension {
+                filter: Some(_),
+                map: Some(_),
+                ..
+            }
         ));
         // Backtick-escaped `count` { .name } still parses as MapProjection on variable `count`.
         assert!(matches!(
@@ -4938,7 +5168,14 @@ mod tests {
         assert_eq!(patterns[0].start.labels, vec!["Range", "Unique", "Yield"]);
         assert_eq!(
             patterns[0].segments[0].0.rel_types,
-            vec!["RANGE", "UNIQUE", "YIELD", "REQUIRE", "CONSTRAINT", "CONSTRAINTS"]
+            vec![
+                "RANGE",
+                "UNIQUE",
+                "YIELD",
+                "REQUIRE",
+                "CONSTRAINT",
+                "CONSTRAINTS"
+            ]
         );
         assert_eq!(patterns[0].segments[0].1.labels, vec!["Require"]);
 
@@ -5161,19 +5398,12 @@ mod tests {
         let (_line, _col, msg) = parse_err(&deep_collect_sub);
         assert!(msg.contains("maximum depth"));
 
-        let deep_call_proc_in_sub = format!(
-            "{}CALL db.stats(){}",
-            "CALL { ".repeat(65),
-            " }".repeat(65)
-        );
+        let deep_call_proc_in_sub =
+            format!("{}CALL db.stats(){}", "CALL { ".repeat(65), " }".repeat(65));
         let (_line, _col, msg) = parse_err(&deep_call_proc_in_sub);
         assert!(msg.contains("maximum depth"));
 
-        let deep_call_proc_args = format!(
-            "CALL db.foo({}1{})",
-            "(".repeat(80),
-            ")".repeat(80)
-        );
+        let deep_call_proc_args = format!("CALL db.foo({}1{})", "(".repeat(80), ")".repeat(80));
         let (_line, _col, msg) = parse_err(&deep_call_proc_args);
         assert!(msg.contains("maximum depth"));
     }
@@ -5200,9 +5430,8 @@ mod tests {
         );
 
         // Contextual keyword property names preserve exact casing.
-        let q = parse_ok(
-            "MATCH (n:Transaction) RETURN n.begin, n.Commit, n.rollback, n.transaction",
-        );
+        let q =
+            parse_ok("MATCH (n:Transaction) RETURN n.begin, n.Commit, n.rollback, n.transaction");
         assert_eq!(q.clauses.len(), 2);
         match &q.clauses[0] {
             Clause::Match { patterns, .. } => {
@@ -5243,5 +5472,124 @@ mod tests {
                 "unexpected error for {bad:?}: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn parses_phase10_namespaced_functions_and_label_disjunctions() {
+        // Dotted / namespaced function calls (including keyword segments like `create`, `set`, `all`).
+        let q = parse_ok(
+            "RETURN apoc.coll.toSet([1, 1, 2]), \
+             apoc.text.split('a,b', ','), \
+             elc.entity.isActiveAtTime(n, $h, $t), \
+             com.siemens.gemini.procedure.generateUUIDFromAttributes(a, b), \
+             n.prop.sub",
+        );
+        let Clause::Return(ret) = &q.clauses[0] else {
+            panic!("expected RETURN");
+        };
+        assert_eq!(ret.items.len(), 5);
+        assert!(matches!(
+            &ret.items[0].expr,
+            Expr::FunctionCall { name, args, .. } if name == "apoc.coll.toSet" && args.len() == 1
+        ));
+        assert!(matches!(
+            &ret.items[1].expr,
+            Expr::FunctionCall { name, args, .. } if name == "apoc.text.split" && args.len() == 2
+        ));
+        assert!(matches!(
+            &ret.items[2].expr,
+            Expr::FunctionCall { name, args, .. } if name == "elc.entity.isActiveAtTime" && args.len() == 3
+        ));
+        assert!(matches!(
+            &ret.items[3].expr,
+            Expr::FunctionCall { name, args, .. }
+                if name == "com.siemens.gemini.procedure.generateUUIDFromAttributes" && args.len() == 2
+        ));
+        // Property chain without `(` stays nested Property.
+        assert!(matches!(
+            &ret.items[4].expr,
+            Expr::Property { key, .. } if key == "sub"
+        ));
+
+        // Node pattern label disjunctions (`:A|B`, `:A|:B|C`, `:Base:A|B`) and predicate disjunctions (`n:A|B`).
+        let q2 = parse_ok(
+            "MATCH (n:Switch|Breaker:Active) WHERE n:Switch|Disconnector RETURN n.`cim:Switch.normalOpen`",
+        );
+        let Clause::Match {
+            patterns,
+            where_clause,
+            ..
+        } = &q2.clauses[0]
+        else {
+            panic!("expected MATCH");
+        };
+        assert_eq!(patterns[0].start.labels, vec!["Active".to_owned()]);
+        assert_eq!(
+            patterns[0].start.label_disjunctions,
+            vec![vec!["Switch".to_owned(), "Breaker".to_owned()]]
+        );
+        assert!(matches!(
+            where_clause,
+            Some(Expr::Binary {
+                op: BinaryOp::Or,
+                ..
+            })
+        ));
+
+        // Reject label disjunctions in CREATE and MERGE.
+        for bad in [
+            "CREATE (n:Switch|Breaker)",
+            "MERGE (n:Switch|Breaker {id: '1'})",
+        ] {
+            let (_line, _col, msg) = parse_err(bad);
+            assert!(msg.contains("label disjunction"), "unexpected error: {msg}");
+        }
+    }
+
+    #[test]
+    fn parses_phase11_named_indexes_show_and_terminate_transactions() {
+        let q1 = parse_ok("CREATE INDEX idx_sw IF NOT EXISTS FOR (n:Switch) ON (n.mRID)");
+        assert!(matches!(
+            &q1.clauses[0],
+            Clause::CreateIndex {
+                kind: IndexKind::Exact,
+                name: Some(name),
+                label,
+                property,
+                if_not_exists: true,
+            } if name == "idx_sw" && label == "Switch" && property == "mRID"
+        ));
+
+        let q2 = parse_ok("DROP INDEX idx_sw IF EXISTS");
+        assert!(matches!(
+            &q2.clauses[0],
+            Clause::DropNamedIndex {
+                name,
+                if_exists: true,
+            } if name == "idx_sw"
+        ));
+
+        let q3 = parse_ok(
+            "SHOW TRANSACTIONS 'tx-1' YIELD transactionId, status WHERE status = 'Running'",
+        );
+        assert!(matches!(
+            &q3.clauses[0],
+            Clause::ShowTransactions {
+                ids,
+                yield_items,
+                yield_all: false,
+                where_clause: Some(_),
+            } if ids.len() == 1 && yield_items.len() == 2
+        ));
+
+        let q4 = parse_ok("TERMINATE TRANSACTIONS 'tx-1', 'tx-2' YIELD *");
+        assert!(matches!(
+            &q4.clauses[0],
+            Clause::TerminateTransactions {
+                ids,
+                yield_all: true,
+                ..
+            } if ids.len() == 2
+        ));
     }
 }

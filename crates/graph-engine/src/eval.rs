@@ -6,6 +6,7 @@ use crate::plan::{
     is_aggregate_function_name, physical_output_columns, LogicalPlan, PlanBinaryOp, PlanExpr,
     PlanListPredicateKind, PlanMapProjectionItem, PlanUnaryOp, Planner,
 };
+use crate::registry::{ArgRef, FunctionContext, ProcedureRegistry};
 use crate::result::{EvalValue, QueryParams};
 use graph_core::{EdgeId, GraphError, GraphStore, NodeId, PropertyValue, Result};
 use regex::Regex;
@@ -16,24 +17,81 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Borrowed slice of `$param` list elements for zero-clone `UNWIND $param`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ParamListRef<'a> {
+    Prop(&'a [PropertyValue]),
+    Eval(&'a [EvalValue]),
+}
+
+impl<'a> ParamListRef<'a> {
+    #[inline]
+    pub(crate) fn ptr_eq_prop(self, s: &[PropertyValue]) -> bool {
+        matches!(self, Self::Prop(p) if std::ptr::eq(p.as_ptr(), s.as_ptr()) && p.len() == s.len())
+    }
+
+    #[inline]
+    pub(crate) fn ptr_eq_eval(self, s: &[EvalValue]) -> bool {
+        matches!(self, Self::Eval(e) if std::ptr::eq(e.as_ptr(), s.as_ptr()) && e.len() == s.len())
+    }
+
+    #[inline]
+    pub(crate) fn is_null_at(self, idx: usize) -> bool {
+        match self {
+            Self::Prop(items) => items.get(idx).map_or(true, PropertyValue::is_null),
+            Self::Eval(items) => items.get(idx).map_or(true, EvalValue::is_null),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_prop(self, idx: usize) -> Option<&'a PropertyValue> {
+        match self {
+            Self::Prop(items) => items.get(idx),
+            Self::Eval(items) => items.get(idx).and_then(EvalValue::as_scalar),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_eval_ref(self, idx: usize) -> Option<&'a EvalValue> {
+        match self {
+            Self::Prop(_) => None,
+            Self::Eval(items) => items.get(idx),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clone_eval(self, idx: usize) -> Option<EvalValue> {
+        match self {
+            Self::Prop(items) => items.get(idx).cloned().map(EvalValue::Scalar),
+            Self::Eval(items) => items.get(idx).cloned(),
+        }
+    }
+}
+
 /// Per-execution runtime context holding query parameters, executor config, a lock-free
 /// compiled regex cache, and borrowed `$param` list slices for zero-clone `UNWIND`.
 #[derive(Debug)]
 pub(crate) struct ExecCtx<'a> {
     pub(crate) params: &'a QueryParams,
-    pub(crate) param_lists: Vec<&'a [PropertyValue]>,
+    pub(crate) param_lists: Vec<ParamListRef<'a>>,
     pub(crate) regex_cache: HashMap<String, Regex>,
     pub(crate) config: ExecutionConfig,
+    pub(crate) registry: &'a ProcedureRegistry,
 }
 
 impl<'a> ExecCtx<'a> {
     #[inline]
-    pub(crate) fn new(params: &'a QueryParams, config: ExecutionConfig) -> Self {
+    pub(crate) fn new(
+        params: &'a QueryParams,
+        config: ExecutionConfig,
+        registry: &'a ProcedureRegistry,
+    ) -> Self {
         Self {
             params,
             param_lists: Vec::new(),
             regex_cache: HashMap::new(),
             config,
+            registry,
         }
     }
 }
@@ -310,9 +368,8 @@ pub(crate) fn materialize_binding<S: GraphStore>(
         BindingValue::ParamElem(list_id, elem_idx) => Ok(ctx
             .param_lists
             .get(*list_id as usize)
-            .and_then(|items| items.get(*elem_idx as usize))
-            .cloned()
-            .map_or_else(EvalValue::null, EvalValue::Scalar)),
+            .and_then(|items| items.clone_eval(*elem_idx as usize))
+            .unwrap_or_else(EvalValue::null)),
         BindingValue::Eval(v) => Ok(v.clone()),
     }
 }
@@ -330,7 +387,7 @@ pub(crate) fn try_borrow_index_key<'a, S: GraphStore>(
     row: &ExecRow,
     expr: &'a PlanExpr,
     params: &'a QueryParams,
-    param_lists: &[&'a [PropertyValue]],
+    param_lists: &[ParamListRef<'a>],
 ) -> Result<Option<IndexKeyRef<'a>>> {
     match expr {
         PlanExpr::Literal(pv) => {
@@ -341,13 +398,12 @@ pub(crate) fn try_borrow_index_key<'a, S: GraphStore>(
             }
         }
         PlanExpr::Parameter(name) => {
-            let pv = params.get(name).ok_or_else(|| {
+            let val = params.get(name).ok_or_else(|| {
                 GraphError::Execution(format!("missing query parameter: ${name}"))
             })?;
-            if pv.is_null() {
-                Ok(Some(IndexKeyRef::Skip))
-            } else {
-                Ok(Some(IndexKeyRef::Ref(pv)))
+            match val {
+                EvalValue::Scalar(pv) if !pv.is_null() => Ok(Some(IndexKeyRef::Ref(pv))),
+                _ => Ok(Some(IndexKeyRef::Skip)),
             }
         }
         PlanExpr::Variable(var) => {
@@ -356,16 +412,17 @@ pub(crate) fn try_borrow_index_key<'a, S: GraphStore>(
             };
             match binding {
                 BindingValue::ParamElem(lid, eidx) => {
-                    let Some(pv) = param_lists
-                        .get(*lid as usize)
-                        .and_then(|s| s.get(*eidx as usize))
-                    else {
+                    let Some(list_ref) = param_lists.get(*lid as usize) else {
                         return Ok(Some(IndexKeyRef::Skip));
                     };
-                    if pv.is_null() {
-                        Ok(Some(IndexKeyRef::Skip))
+                    if let Some(pv) = list_ref.get_prop(*eidx as usize) {
+                        if pv.is_null() {
+                            Ok(Some(IndexKeyRef::Skip))
+                        } else {
+                            Ok(Some(IndexKeyRef::Ref(pv)))
+                        }
                     } else {
-                        Ok(Some(IndexKeyRef::Ref(pv)))
+                        Ok(Some(IndexKeyRef::Skip))
                     }
                 }
                 BindingValue::Eval(EvalValue::Scalar(pv)) => {
@@ -382,39 +439,101 @@ pub(crate) fn try_borrow_index_key<'a, S: GraphStore>(
                 | BindingValue::Eval(_) => Ok(Some(IndexKeyRef::Skip)),
             }
         }
-        PlanExpr::Index { expr: target, index } => {
-            let (PlanExpr::Variable(var), PlanExpr::Literal(PropertyValue::Int(raw_idx))) =
-                (target.as_ref(), index.as_ref())
-            else {
+        PlanExpr::Index {
+            expr: target,
+            index,
+        } => {
+            let PlanExpr::Variable(var) = target.as_ref() else {
                 return Ok(None);
             };
             let Some(BindingValue::ParamElem(lid, eidx)) = row.get(var) else {
                 return Ok(None);
             };
-            let Some(pv) = param_lists
-                .get(*lid as usize)
-                .and_then(|s| s.get(*eidx as usize))
-            else {
+            let Some(list_ref) = param_lists.get(*lid as usize) else {
                 return Ok(Some(IndexKeyRef::Skip));
             };
-            match pv {
-                PropertyValue::Null => Ok(Some(IndexKeyRef::Skip)),
-                PropertyValue::List(items) => {
-                    let len = items.len() as i64;
-                    let pos = if *raw_idx < 0 {
-                        len + *raw_idx
-                    } else {
-                        *raw_idx
-                    };
-                    if pos < 0 || pos >= len {
-                        Ok(Some(IndexKeyRef::Skip))
-                    } else {
-                        let elem = &items[pos as usize];
-                        if elem.is_null() {
-                            Ok(Some(IndexKeyRef::Skip))
-                        } else {
-                            Ok(Some(IndexKeyRef::Ref(elem)))
+            match (list_ref, index.as_ref()) {
+                (ParamListRef::Prop(items), PlanExpr::Literal(PropertyValue::Int(raw_idx))) => {
+                    match items.get(*eidx as usize) {
+                        Some(PropertyValue::Null) | None => Ok(Some(IndexKeyRef::Skip)),
+                        Some(PropertyValue::List(elems)) => {
+                            let len = elems.len() as i64;
+                            let pos = if *raw_idx < 0 {
+                                len + *raw_idx
+                            } else {
+                                *raw_idx
+                            };
+                            if pos < 0 || pos >= len {
+                                Ok(Some(IndexKeyRef::Skip))
+                            } else {
+                                let elem = &elems[pos as usize];
+                                if elem.is_null() {
+                                    Ok(Some(IndexKeyRef::Skip))
+                                } else {
+                                    Ok(Some(IndexKeyRef::Ref(elem)))
+                                }
+                            }
                         }
+                        _ => Ok(None),
+                    }
+                }
+                (ParamListRef::Eval(items), PlanExpr::Literal(PropertyValue::Int(raw_idx))) => {
+                    match items.get(*eidx as usize) {
+                        Some(EvalValue::Scalar(PropertyValue::List(elems))) => {
+                            let len = elems.len() as i64;
+                            let pos = if *raw_idx < 0 {
+                                len + *raw_idx
+                            } else {
+                                *raw_idx
+                            };
+                            if pos < 0 || pos >= len {
+                                Ok(Some(IndexKeyRef::Skip))
+                            } else {
+                                let elem = &elems[pos as usize];
+                                if elem.is_null() {
+                                    Ok(Some(IndexKeyRef::Skip))
+                                } else {
+                                    Ok(Some(IndexKeyRef::Ref(elem)))
+                                }
+                            }
+                        }
+                        Some(EvalValue::List(elems)) => {
+                            let len = elems.len() as i64;
+                            let pos = if *raw_idx < 0 {
+                                len + *raw_idx
+                            } else {
+                                *raw_idx
+                            };
+                            if pos < 0 || pos >= len {
+                                Ok(Some(IndexKeyRef::Skip))
+                            } else if let Some(pv) = elems[pos as usize].as_scalar() {
+                                if pv.is_null() {
+                                    Ok(Some(IndexKeyRef::Skip))
+                                } else {
+                                    Ok(Some(IndexKeyRef::Ref(pv)))
+                                }
+                            } else {
+                                Ok(Some(IndexKeyRef::Skip))
+                            }
+                        }
+                        Some(EvalValue::Scalar(PropertyValue::Null)) | None => {
+                            Ok(Some(IndexKeyRef::Skip))
+                        }
+                        _ => Ok(None),
+                    }
+                }
+                (ParamListRef::Eval(items), PlanExpr::Literal(PropertyValue::String(key))) => {
+                    match items.get(*eidx as usize) {
+                        Some(EvalValue::Map(map)) => match map.get(key) {
+                            Some(EvalValue::Scalar(pv)) if !pv.is_null() => {
+                                Ok(Some(IndexKeyRef::Ref(pv)))
+                            }
+                            _ => Ok(Some(IndexKeyRef::Skip)),
+                        },
+                        Some(EvalValue::Scalar(PropertyValue::Null)) | None => {
+                            Ok(Some(IndexKeyRef::Skip))
+                        }
+                        _ => Ok(None),
                     }
                 }
                 _ => Ok(None),
@@ -429,22 +548,41 @@ pub(crate) fn try_borrow_index_key<'a, S: GraphStore>(
             };
             match binding {
                 BindingValue::Node(nid) => {
-                    let node = store
-                        .get_node(*nid)
-                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    let node = store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                     Ok(Some(match node.property(key) {
                         Some(p) if !p.is_null() => IndexKeyRef::Ref(p),
                         _ => IndexKeyRef::Skip,
                     }))
                 }
                 BindingValue::Edge(eid) => {
-                    let edge = store
-                        .get_edge(*eid)
-                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    let edge = store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                     Ok(Some(match edge.property(key) {
                         Some(p) if !p.is_null() => IndexKeyRef::Ref(p),
                         _ => IndexKeyRef::Skip,
                     }))
+                }
+                BindingValue::ParamElem(lid, eidx) => {
+                    let Some(list_ref) = param_lists.get(*lid as usize) else {
+                        return Ok(Some(IndexKeyRef::Skip));
+                    };
+                    match list_ref.get_eval_ref(*eidx as usize) {
+                        Some(EvalValue::Map(map)) => Ok(Some(match map.get(key) {
+                            Some(EvalValue::Scalar(pv)) if !pv.is_null() => IndexKeyRef::Ref(pv),
+                            _ => IndexKeyRef::Skip,
+                        })),
+                        Some(EvalValue::Node(node)) => Ok(Some(match node.property(key) {
+                            Some(pv) if !pv.is_null() => IndexKeyRef::Ref(pv),
+                            _ => IndexKeyRef::Skip,
+                        })),
+                        Some(EvalValue::Edge(edge)) => Ok(Some(match edge.property(key) {
+                            Some(pv) if !pv.is_null() => IndexKeyRef::Ref(pv),
+                            _ => IndexKeyRef::Skip,
+                        })),
+                        Some(EvalValue::Scalar(PropertyValue::Null)) | None => {
+                            Ok(Some(IndexKeyRef::Skip))
+                        }
+                        _ => Ok(None),
+                    }
                 }
                 _ => Ok(None),
             }
@@ -531,10 +669,10 @@ pub(crate) fn try_borrow_scalar<'a, S: GraphStore>(
             let v = params.get(name).ok_or_else(|| {
                 GraphError::Execution(format!("missing query parameter: ${name}"))
             })?;
-            if v.is_null() {
-                Ok(Some(BorrowedScalar::Null))
-            } else {
-                Ok(Some(BorrowedScalar::Ref(v)))
+            match v {
+                EvalValue::Scalar(pv) if pv.is_null() => Ok(Some(BorrowedScalar::Null)),
+                EvalValue::Scalar(pv) => Ok(Some(BorrowedScalar::Ref(pv))),
+                _ => Ok(None),
             }
         }
         PlanExpr::Variable(var) => {
@@ -561,18 +699,14 @@ pub(crate) fn try_borrow_scalar<'a, S: GraphStore>(
             };
             match binding {
                 BindingValue::Node(nid) => {
-                    let node = store
-                        .get_node(*nid)
-                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    let node = store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                     Ok(Some(match node.property(key) {
                         Some(p) if !p.is_null() => BorrowedScalar::Ref(p),
                         _ => BorrowedScalar::Null,
                     }))
                 }
                 BindingValue::Edge(eid) => {
-                    let edge = store
-                        .get_edge(*eid)
-                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    let edge = store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                     Ok(Some(match edge.property(key) {
                         Some(p) if !p.is_null() => BorrowedScalar::Ref(p),
                         _ => BorrowedScalar::Null,
@@ -661,9 +795,7 @@ pub(crate) fn eval_predicate<S: GraphStore>(
         } => {
             if let PlanExpr::Variable(var) = target.as_ref() {
                 if let Some(BindingValue::Node(nid)) = row.get(var) {
-                    let node = store
-                        .get_node(*nid)
-                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    let node = store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                     return Ok(node.has_label(label));
                 }
             }
@@ -761,7 +893,6 @@ pub(crate) fn eval_expr<S: GraphStore>(
             .params
             .get(name)
             .cloned()
-            .map(EvalValue::Scalar)
             .ok_or_else(|| GraphError::Execution(format!("missing query parameter: ${name}"))),
 
         PlanExpr::Variable(name) => {
@@ -780,18 +911,16 @@ pub(crate) fn eval_expr<S: GraphStore>(
                 if let Some(binding) = row.get(var) {
                     return match binding {
                         BindingValue::Node(nid) => {
-                            let node = store
-                                .get_node(*nid)
-                                .ok_or(GraphError::NodeNotFound(*nid))?;
+                            let node =
+                                store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                             Ok(node
                                 .property(key)
                                 .cloned()
                                 .map_or_else(EvalValue::null, EvalValue::Scalar))
                         }
                         BindingValue::Edge(eid) => {
-                            let edge = store
-                                .get_edge(*eid)
-                                .ok_or(GraphError::EdgeNotFound(*eid))?;
+                            let edge =
+                                store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                             Ok(edge
                                 .property(key)
                                 .cloned()
@@ -812,16 +941,40 @@ pub(crate) fn eval_expr<S: GraphStore>(
                             Ok(m.get(key).cloned().unwrap_or_else(EvalValue::null))
                         }
                         BindingValue::ParamElem(lid, eidx) => {
-                            let elem = ctx
-                                .param_lists
-                                .get(*lid as usize)
-                                .and_then(|items| items.get(*eidx as usize));
-                            match elem {
-                                None | Some(PropertyValue::Null) => Ok(EvalValue::null()),
-                                Some(pv) => Err(GraphError::TypeError(format!(
-                                    "cannot access property `{key}` on {}",
-                                    EvalValue::Scalar(pv.clone()).type_name()
-                                ))),
+                            let list_ref = ctx.param_lists.get(*lid as usize).copied();
+                            match list_ref {
+                                None => Ok(EvalValue::null()),
+                                Some(ParamListRef::Prop(items)) => {
+                                    match items.get(*eidx as usize) {
+                                        None | Some(PropertyValue::Null) => Ok(EvalValue::null()),
+                                        Some(pv) => Err(GraphError::TypeError(format!(
+                                            "cannot access property `{key}` on {}",
+                                            EvalValue::Scalar(pv.clone()).type_name()
+                                        ))),
+                                    }
+                                }
+                                Some(ParamListRef::Eval(items)) => {
+                                    match items.get(*eidx as usize) {
+                                        None | Some(EvalValue::Scalar(PropertyValue::Null)) => {
+                                            Ok(EvalValue::null())
+                                        }
+                                        Some(EvalValue::Map(m)) => {
+                                            Ok(m.get(key).cloned().unwrap_or_else(EvalValue::null))
+                                        }
+                                        Some(EvalValue::Node(n)) => Ok(n
+                                            .property(key)
+                                            .cloned()
+                                            .map_or_else(EvalValue::null, EvalValue::Scalar)),
+                                        Some(EvalValue::Edge(e)) => Ok(e
+                                            .property(key)
+                                            .cloned()
+                                            .map_or_else(EvalValue::null, EvalValue::Scalar)),
+                                        Some(other) => Err(GraphError::TypeError(format!(
+                                            "cannot access property `{key}` on {}",
+                                            other.type_name()
+                                        ))),
+                                    }
+                                }
                             }
                         }
                         other => Err(GraphError::TypeError(format!(
@@ -896,25 +1049,40 @@ pub(crate) fn eval_expr<S: GraphStore>(
                 if let Some(binding) = row.get(var) {
                     return match binding {
                         BindingValue::Node(nid) => {
-                            let node = store
-                                .get_node(*nid)
-                                .ok_or(GraphError::NodeNotFound(*nid))?;
+                            let node =
+                                store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                             Ok(EvalValue::from(node.has_label(label)))
                         }
                         BindingValue::Eval(EvalValue::Scalar(PropertyValue::Null)) => {
                             Ok(EvalValue::null())
                         }
                         BindingValue::ParamElem(lid, eidx) => {
-                            let elem = ctx
-                                .param_lists
-                                .get(*lid as usize)
-                                .and_then(|items| items.get(*eidx as usize));
-                            match elem {
-                                None | Some(PropertyValue::Null) => Ok(EvalValue::null()),
-                                Some(pv) => Err(GraphError::TypeError(format!(
-                                    "cannot check label `:{label}` on {}",
-                                    EvalValue::Scalar(pv.clone()).type_name()
-                                ))),
+                            let list_ref = ctx.param_lists.get(*lid as usize).copied();
+                            match list_ref {
+                                None => Ok(EvalValue::null()),
+                                Some(ParamListRef::Prop(items)) => {
+                                    match items.get(*eidx as usize) {
+                                        None | Some(PropertyValue::Null) => Ok(EvalValue::null()),
+                                        Some(pv) => Err(GraphError::TypeError(format!(
+                                            "cannot check label `:{label}` on {}",
+                                            EvalValue::Scalar(pv.clone()).type_name()
+                                        ))),
+                                    }
+                                }
+                                Some(ParamListRef::Eval(items)) => {
+                                    match items.get(*eidx as usize) {
+                                        None | Some(EvalValue::Scalar(PropertyValue::Null)) => {
+                                            Ok(EvalValue::null())
+                                        }
+                                        Some(EvalValue::Node(n)) => {
+                                            Ok(EvalValue::from(n.has_label(label)))
+                                        }
+                                        Some(other) => Err(GraphError::TypeError(format!(
+                                            "cannot check label `:{label}` on {}",
+                                            other.type_name()
+                                        ))),
+                                    }
+                                }
                             }
                         }
                         BindingValue::Eval(EvalValue::Node(n)) => {
@@ -937,20 +1105,16 @@ pub(crate) fn eval_expr<S: GraphStore>(
             }
         }
 
-        PlanExpr::Index { expr: target, index } => eval_index(store, row, target, index, ctx),
+        PlanExpr::Index {
+            expr: target,
+            index,
+        } => eval_index(store, row, target, index, ctx),
 
         PlanExpr::Slice {
             expr: target,
             start,
             end,
-        } => eval_slice(
-            store,
-            row,
-            target,
-            start.as_deref(),
-            end.as_deref(),
-            ctx,
-        ),
+        } => eval_slice(store, row, target, start.as_deref(), end.as_deref(), ctx),
 
         PlanExpr::Case {
             operand,
@@ -1035,34 +1199,119 @@ fn eval_index<S: GraphStore>(
 ) -> Result<EvalValue> {
     if let PlanExpr::Variable(var) = target_expr {
         if let Some(BindingValue::ParamElem(lid, eidx)) = row.get(var) {
-            if let Some(PropertyValue::List(items)) = ctx
-                .param_lists
-                .get(*lid as usize)
-                .and_then(|s| s.get(*eidx as usize))
-            {
-                let items_len = items.len();
-                let index = eval_expr(store, row, index_expr, ctx)?;
-                if index.is_null() {
-                    return Ok(EvalValue::null());
+            if let Some(list_ref) = ctx.param_lists.get(*lid as usize).copied() {
+                match list_ref {
+                    ParamListRef::Prop(items) => {
+                        if let Some(PropertyValue::List(elems)) = items.get(*eidx as usize) {
+                            let items_len = elems.len();
+                            let index = eval_expr(store, row, index_expr, ctx)?;
+                            if index.is_null() {
+                                return Ok(EvalValue::null());
+                            }
+                            let Some(i) = index.as_i64() else {
+                                return Err(GraphError::TypeError(format!(
+                                    "list index must be an Integer, got {}",
+                                    index.type_name()
+                                )));
+                            };
+                            let len = items_len as i64;
+                            let pos = if i < 0 { len + i } else { i };
+                            return if pos < 0 || pos >= len {
+                                Ok(EvalValue::null())
+                            } else {
+                                let elem = ctx
+                                    .param_lists
+                                    .get(*lid as usize)
+                                    .and_then(|lr| lr.get_prop(*eidx as usize))
+                                    .and_then(|pv| pv.as_list())
+                                    .and_then(|list| list.get(pos as usize))
+                                    .cloned()
+                                    .unwrap_or(PropertyValue::Null);
+                                Ok(EvalValue::Scalar(elem))
+                            };
+                        }
+                    }
+                    ParamListRef::Eval(items) => match items.get(*eidx as usize) {
+                        Some(EvalValue::Scalar(PropertyValue::List(elems))) => {
+                            let items_len = elems.len();
+                            let index = eval_expr(store, row, index_expr, ctx)?;
+                            if index.is_null() {
+                                return Ok(EvalValue::null());
+                            }
+                            let Some(i) = index.as_i64() else {
+                                return Err(GraphError::TypeError(format!(
+                                    "list index must be an Integer, got {}",
+                                    index.type_name()
+                                )));
+                            };
+                            let len = items_len as i64;
+                            let pos = if i < 0 { len + i } else { i };
+                            return if pos < 0 || pos >= len {
+                                Ok(EvalValue::null())
+                            } else {
+                                let elem = ctx
+                                    .param_lists
+                                    .get(*lid as usize)
+                                    .and_then(|lr| lr.get_prop(*eidx as usize))
+                                    .and_then(|pv| pv.as_list())
+                                    .and_then(|list| list.get(pos as usize))
+                                    .cloned()
+                                    .unwrap_or(PropertyValue::Null);
+                                Ok(EvalValue::Scalar(elem))
+                            };
+                        }
+                        Some(EvalValue::List(elems)) => {
+                            let items_len = elems.len();
+                            let index = eval_expr(store, row, index_expr, ctx)?;
+                            if index.is_null() {
+                                return Ok(EvalValue::null());
+                            }
+                            let Some(i) = index.as_i64() else {
+                                return Err(GraphError::TypeError(format!(
+                                    "list index must be an Integer, got {}",
+                                    index.type_name()
+                                )));
+                            };
+                            let len = items_len as i64;
+                            let pos = if i < 0 { len + i } else { i };
+                            return if pos < 0 || pos >= len {
+                                Ok(EvalValue::null())
+                            } else {
+                                let elem = ctx
+                                    .param_lists
+                                    .get(*lid as usize)
+                                    .and_then(|lr| lr.get_eval_ref(*eidx as usize))
+                                    .and_then(|ev| match ev {
+                                        EvalValue::List(list) => list.get(pos as usize).cloned(),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(EvalValue::null);
+                                Ok(elem)
+                            };
+                        }
+                        Some(EvalValue::Map(_)) => {
+                            let index = eval_expr(store, row, index_expr, ctx)?;
+                            if index.is_null() {
+                                return Ok(EvalValue::null());
+                            }
+                            let Some(key) = index.as_str() else {
+                                return Err(GraphError::TypeError(format!(
+                                    "map subscript key must be a String, got {}",
+                                    index.type_name()
+                                )));
+                            };
+                            let val = ctx
+                                .param_lists
+                                .get(*lid as usize)
+                                .and_then(|lr| lr.get_eval_ref(*eidx as usize))
+                                .and_then(EvalValue::as_map)
+                                .and_then(|m| m.get(key).cloned())
+                                .unwrap_or_else(EvalValue::null);
+                            return Ok(val);
+                        }
+                        _ => {}
+                    },
                 }
-                let Some(i) = index.as_i64() else {
-                    return Err(GraphError::TypeError(format!(
-                        "list index must be an Integer, got {}",
-                        index.type_name()
-                    )));
-                };
-                let len = items_len as i64;
-                let pos = if i < 0 { len + i } else { i };
-                return if pos < 0 || pos >= len {
-                    Ok(EvalValue::null())
-                } else {
-                    let elem = ctx.param_lists[*lid as usize][*eidx as usize]
-                        .as_list()
-                        .and_then(|list| list.get(pos as usize))
-                        .cloned()
-                        .unwrap_or(PropertyValue::Null);
-                    Ok(EvalValue::Scalar(elem))
-                };
             }
         }
     }
@@ -1436,9 +1685,7 @@ fn eval_map_projection<S: GraphStore>(
         if let Some(binding) = row.get(var) {
             match binding {
                 BindingValue::Node(nid) => {
-                    let node = store
-                        .get_node(*nid)
-                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    let node = store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                     let mut out = BTreeMap::new();
                     for item in items {
                         match item {
@@ -1463,9 +1710,7 @@ fn eval_map_projection<S: GraphStore>(
                     return Ok(EvalValue::Map(out));
                 }
                 BindingValue::Edge(eid) => {
-                    let edge = store
-                        .get_edge(*eid)
-                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    let edge = store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                     let mut out = BTreeMap::new();
                     for item in items {
                         match item {
@@ -1607,8 +1852,14 @@ fn eval_exists_subquery<S: GraphStore>(
     ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     let bound_vars = collect_visible_bound_vars(row);
-    let sub_plan =
-        Planner::new().plan_subquery_expr(store, subquery, &bound_vars, ctx.params, true)?;
+    let sub_plan = Planner::new().plan_subquery_expr_with_registry(
+        store,
+        subquery,
+        &bound_vars,
+        ctx.params,
+        true,
+        ctx.registry,
+    )?;
     let found = Executor::with_config(ctx.config).probe_exists(store, &sub_plan, row, ctx)?;
     Ok(EvalValue::from(found))
 }
@@ -1620,8 +1871,14 @@ fn eval_count_subquery<S: GraphStore>(
     ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     let bound_vars = collect_visible_bound_vars(row);
-    let sub_plan =
-        Planner::new().plan_subquery_expr(store, subquery, &bound_vars, ctx.params, false)?;
+    let sub_plan = Planner::new().plan_subquery_expr_with_registry(
+        store,
+        subquery,
+        &bound_vars,
+        ctx.params,
+        false,
+        ctx.registry,
+    )?;
     let count =
         Executor::with_config(ctx.config).count_readonly_rows(store, &sub_plan, row, ctx)?;
     Ok(EvalValue::from(count as i64))
@@ -1634,8 +1891,14 @@ fn eval_collect_subquery<S: GraphStore>(
     ctx: &mut ExecCtx<'_>,
 ) -> Result<EvalValue> {
     let bound_vars = collect_visible_bound_vars(row);
-    let sub_plan =
-        Planner::new().plan_subquery_expr(store, subquery, &bound_vars, ctx.params, false)?;
+    let sub_plan = Planner::new().plan_subquery_expr_with_registry(
+        store,
+        subquery,
+        &bound_vars,
+        ctx.params,
+        false,
+        ctx.registry,
+    )?;
     let cols = physical_output_columns(&sub_plan);
     if cols.len() != 1 {
         return Err(GraphError::Planning(format!(
@@ -1888,8 +2151,9 @@ fn eval_regex_strs_bool(text: &str, pattern: &str, ctx: &mut ExecCtx<'_>) -> Res
         return Ok(re.is_match(text));
     }
     let anchored = format!("^(?:{pattern})$");
-    let re = Regex::new(&anchored)
-        .map_err(|err| GraphError::Execution(format!("invalid regular expression `{pattern}`: {err}")))?;
+    let re = Regex::new(&anchored).map_err(|err| {
+        GraphError::Execution(format!("invalid regular expression `{pattern}`: {err}"))
+    })?;
     let matched = re.is_match(text);
     if ctx.regex_cache.len() < 256 {
         ctx.regex_cache.insert(pattern.to_owned(), re);
@@ -2244,8 +2508,12 @@ fn eval_function<S: GraphStore>(
             if let PlanExpr::Variable(var) = &args[0] {
                 if let Some(binding) = row.get(var) {
                     return match binding {
-                        BindingValue::Node(nid) => Ok(EvalValue::from(format!("node:{}", nid.as_u64()))),
-                        BindingValue::Edge(eid) => Ok(EvalValue::from(format!("rel:{}", eid.as_u64()))),
+                        BindingValue::Node(nid) => {
+                            Ok(EvalValue::from(format!("node:{}", nid.as_u64())))
+                        }
+                        BindingValue::Edge(eid) => {
+                            Ok(EvalValue::from(format!("rel:{}", eid.as_u64())))
+                        }
                         BindingValue::Eval(EvalValue::Scalar(PropertyValue::Null)) => {
                             Ok(EvalValue::null())
                         }
@@ -2276,9 +2544,7 @@ fn eval_function<S: GraphStore>(
             expect_arity("labels", args, 1)?;
             if let PlanExpr::Variable(var) = &args[0] {
                 if let Some(BindingValue::Node(nid)) = row.get(var) {
-                    let node = store
-                        .get_node(*nid)
-                        .ok_or(GraphError::NodeNotFound(*nid))?;
+                    let node = store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                     let list = node
                         .labels
                         .iter()
@@ -2304,9 +2570,7 @@ fn eval_function<S: GraphStore>(
             expect_arity("type", args, 1)?;
             if let PlanExpr::Variable(var) = &args[0] {
                 if let Some(BindingValue::Edge(eid)) = row.get(var) {
-                    let edge = store
-                        .get_edge(*eid)
-                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    let edge = store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                     return Ok(EvalValue::from(edge.rel_type.clone()));
                 }
             }
@@ -2325,9 +2589,8 @@ fn eval_function<S: GraphStore>(
                 if let Some(binding) = row.get(var) {
                     match binding {
                         BindingValue::Node(nid) => {
-                            let node = store
-                                .get_node(*nid)
-                                .ok_or(GraphError::NodeNotFound(*nid))?;
+                            let node =
+                                store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                             let keys = node
                                 .properties
                                 .keys()
@@ -2337,9 +2600,8 @@ fn eval_function<S: GraphStore>(
                             return Ok(EvalValue::Scalar(PropertyValue::List(keys)));
                         }
                         BindingValue::Edge(eid) => {
-                            let edge = store
-                                .get_edge(*eid)
-                                .ok_or(GraphError::EdgeNotFound(*eid))?;
+                            let edge =
+                                store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                             let keys = edge
                                 .properties
                                 .keys()
@@ -2386,9 +2648,8 @@ fn eval_function<S: GraphStore>(
                 if let Some(binding) = row.get(var) {
                     match binding {
                         BindingValue::Node(nid) => {
-                            let node = store
-                                .get_node(*nid)
-                                .ok_or(GraphError::NodeNotFound(*nid))?;
+                            let node =
+                                store.get_node(*nid).ok_or(GraphError::NodeNotFound(*nid))?;
                             let map = node
                                 .properties
                                 .iter()
@@ -2397,9 +2658,8 @@ fn eval_function<S: GraphStore>(
                             return Ok(EvalValue::Map(map));
                         }
                         BindingValue::Edge(eid) => {
-                            let edge = store
-                                .get_edge(*eid)
-                                .ok_or(GraphError::EdgeNotFound(*eid))?;
+                            let edge =
+                                store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                             let map = edge
                                 .properties
                                 .iter()
@@ -2504,9 +2764,7 @@ fn eval_function<S: GraphStore>(
                 if let Some(BindingValue::Path { nodes, .. }) = row.get(var) {
                     let mut out = Vec::with_capacity(nodes.len());
                     for &nid in nodes {
-                        let node = store
-                            .get_node(nid)
-                            .ok_or(GraphError::NodeNotFound(nid))?;
+                        let node = store.get_node(nid).ok_or(GraphError::NodeNotFound(nid))?;
                         out.push(EvalValue::Node(node.clone()));
                     }
                     return Ok(EvalValue::from_list(out));
@@ -2517,9 +2775,7 @@ fn eval_function<S: GraphStore>(
                 EvalValue::Path { nodes, .. } => {
                     let mut out = Vec::with_capacity(nodes.len());
                     for nid in nodes {
-                        let node = store
-                            .get_node(nid)
-                            .ok_or(GraphError::NodeNotFound(nid))?;
+                        let node = store.get_node(nid).ok_or(GraphError::NodeNotFound(nid))?;
                         out.push(EvalValue::Node(node.clone()));
                     }
                     Ok(EvalValue::from_list(out))
@@ -2536,9 +2792,7 @@ fn eval_function<S: GraphStore>(
                 if let Some(BindingValue::Path { edges, .. }) = row.get(var) {
                     let mut out = Vec::with_capacity(edges.len());
                     for &eid in edges {
-                        let edge = store
-                            .get_edge(eid)
-                            .ok_or(GraphError::EdgeNotFound(eid))?;
+                        let edge = store.get_edge(eid).ok_or(GraphError::EdgeNotFound(eid))?;
                         out.push(EvalValue::Edge(edge.clone()));
                     }
                     return Ok(EvalValue::from_list(out));
@@ -2549,9 +2803,7 @@ fn eval_function<S: GraphStore>(
                 EvalValue::Path { edges, .. } => {
                     let mut out = Vec::with_capacity(edges.len());
                     for eid in edges {
-                        let edge = store
-                            .get_edge(eid)
-                            .ok_or(GraphError::EdgeNotFound(eid))?;
+                        let edge = store.get_edge(eid).ok_or(GraphError::EdgeNotFound(eid))?;
                         out.push(EvalValue::Edge(edge.clone()));
                     }
                     Ok(EvalValue::from_list(out))
@@ -2566,9 +2818,7 @@ fn eval_function<S: GraphStore>(
             expect_arity("startNode", args, 1)?;
             if let PlanExpr::Variable(var) = &args[0] {
                 if let Some(BindingValue::Edge(eid)) = row.get(var) {
-                    let edge = store
-                        .get_edge(*eid)
-                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    let edge = store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                     let node = store
                         .get_node(edge.src)
                         .ok_or(GraphError::NodeNotFound(edge.src))?;
@@ -2593,9 +2843,7 @@ fn eval_function<S: GraphStore>(
             expect_arity("endNode", args, 1)?;
             if let PlanExpr::Variable(var) = &args[0] {
                 if let Some(BindingValue::Edge(eid)) = row.get(var) {
-                    let edge = store
-                        .get_edge(*eid)
-                        .ok_or(GraphError::EdgeNotFound(*eid))?;
+                    let edge = store.get_edge(*eid).ok_or(GraphError::EdgeNotFound(*eid))?;
                     let node = store
                         .get_node(edge.dst)
                         .ok_or(GraphError::NodeNotFound(edge.dst))?;
@@ -2718,7 +2966,9 @@ fn eval_function<S: GraphStore>(
                 )));
             };
             if step == 0 {
-                return Err(GraphError::Execution("range() step cannot be zero".to_owned()));
+                return Err(GraphError::Execution(
+                    "range() step cannot be zero".to_owned(),
+                ));
             }
             let mut items = Vec::new();
             let mut cur = start;
@@ -2847,12 +3097,10 @@ fn eval_function<S: GraphStore>(
                 EvalValue::Scalar(PropertyValue::Null) => Ok(EvalValue::null()),
                 EvalValue::Scalar(PropertyValue::Float(f)) => Ok(EvalValue::from(f)),
                 EvalValue::Scalar(PropertyValue::Int(i)) => Ok(EvalValue::from(i as f64)),
-                EvalValue::Scalar(PropertyValue::String(s)) => {
-                    match s.trim().parse::<f64>() {
-                        Ok(f) if f.is_finite() => Ok(EvalValue::from(f)),
-                        _ => Ok(EvalValue::null()),
-                    }
-                }
+                EvalValue::Scalar(PropertyValue::String(s)) => match s.trim().parse::<f64>() {
+                    Ok(f) if f.is_finite() => Ok(EvalValue::from(f)),
+                    _ => Ok(EvalValue::null()),
+                },
                 other => Err(GraphError::TypeError(format!(
                     "toFloat() cannot convert {}",
                     other.type_name()
@@ -3136,7 +3384,7 @@ fn eval_function<S: GraphStore>(
             eval_float_math(store, row, &args[0], "floor", f64::floor, ctx)
         }
         "round" => {
-            expect_arity_range("round", args, 1, 2)?;
+            expect_arity_range("round", args, 1, 3)?;
             let val = eval_expr(store, row, &args[0], ctx)?;
             if val.is_null() {
                 return Ok(EvalValue::null());
@@ -3157,7 +3405,23 @@ fn eval_function<S: GraphStore>(
             };
             let clamped = prec.clamp(-308, 308) as i32;
             let factor = 10_f64.powi(clamped);
-            Ok(EvalValue::from((num * factor).round() / factor))
+            let scaled = num * factor;
+            let rounded = if args.len() == 3 {
+                let mode_v = eval_expr(store, row, &args[2], ctx)?;
+                if mode_v.is_null() {
+                    return Ok(EvalValue::null());
+                }
+                let Some(mode) = mode_v.as_str() else {
+                    return Err(GraphError::TypeError(format!(
+                        "round() mode expects String, got {}",
+                        mode_v.type_name()
+                    )));
+                };
+                apply_rounding_mode(scaled, mode)?
+            } else {
+                scaled.round()
+            };
+            Ok(EvalValue::from(rounded / factor))
         }
         "sqrt" => {
             expect_arity("sqrt", args, 1)?;
@@ -3215,6 +3479,37 @@ fn eval_function<S: GraphStore>(
             expect_arity("tan", args, 1)?;
             eval_float_math(store, row, &args[0], "tan", f64::tan, ctx)
         }
+        "acos" => {
+            expect_arity("acos", args, 1)?;
+            eval_float_math(store, row, &args[0], "acos", f64::acos, ctx)
+        }
+        "asin" => {
+            expect_arity("asin", args, 1)?;
+            eval_float_math(store, row, &args[0], "asin", f64::asin, ctx)
+        }
+        "atan" => {
+            expect_arity("atan", args, 1)?;
+            eval_float_math(store, row, &args[0], "atan", f64::atan, ctx)
+        }
+        "atan2" => {
+            expect_arity("atan2", args, 2)?;
+            let y_val = eval_expr(store, row, &args[0], ctx)?;
+            let x_val = eval_expr(store, row, &args[1], ctx)?;
+            if y_val.is_null() || x_val.is_null() {
+                return Ok(EvalValue::null());
+            }
+            let y = expect_number(&y_val, "atan2")?;
+            let x = expect_number(&x_val, "atan2")?;
+            Ok(EvalValue::from(y.atan2(x)))
+        }
+        "radians" => {
+            expect_arity("radians", args, 1)?;
+            eval_float_math(store, row, &args[0], "radians", f64::to_radians, ctx)
+        }
+        "degrees" => {
+            expect_arity("degrees", args, 1)?;
+            eval_float_math(store, row, &args[0], "degrees", f64::to_degrees, ctx)
+        }
         "timestamp" => {
             expect_arity("timestamp", args, 0)?;
             let ms = SystemTime::now()
@@ -3254,32 +3549,48 @@ fn eval_function<S: GraphStore>(
         // --- Vector Similarity Functions ---
         "cosinesimilarity" => {
             expect_arity("cosineSimilarity", args, 2)?;
-            eval_vector_binary(store, row, &args[0], &args[1], "cosineSimilarity", ctx, |a, b| {
-                let mut dot = 0.0_f64;
-                let mut norm_a_sq = 0.0_f64;
-                let mut norm_b_sq = 0.0_f64;
-                for (&x, &y) in a.iter().zip(b.iter()) {
-                    dot += x * y;
-                    norm_a_sq += x * x;
-                    norm_b_sq += y * y;
-                }
-                if norm_a_sq == 0.0 || norm_b_sq == 0.0 {
-                    0.0_f64
-                } else {
-                    dot / (norm_a_sq.sqrt() * norm_b_sq.sqrt())
-                }
-            })
+            eval_vector_binary(
+                store,
+                row,
+                &args[0],
+                &args[1],
+                "cosineSimilarity",
+                ctx,
+                |a, b| {
+                    let mut dot = 0.0_f64;
+                    let mut norm_a_sq = 0.0_f64;
+                    let mut norm_b_sq = 0.0_f64;
+                    for (&x, &y) in a.iter().zip(b.iter()) {
+                        dot += x * y;
+                        norm_a_sq += x * x;
+                        norm_b_sq += y * y;
+                    }
+                    if norm_a_sq == 0.0 || norm_b_sq == 0.0 {
+                        0.0_f64
+                    } else {
+                        dot / (norm_a_sq.sqrt() * norm_b_sq.sqrt())
+                    }
+                },
+            )
         }
         "euclideandistance" => {
             expect_arity("euclideanDistance", args, 2)?;
-            eval_vector_binary(store, row, &args[0], &args[1], "euclideanDistance", ctx, |a, b| {
-                let mut sum_sq = 0.0_f64;
-                for (&x, &y) in a.iter().zip(b.iter()) {
-                    let diff = x - y;
-                    sum_sq += diff * diff;
-                }
-                sum_sq.sqrt()
-            })
+            eval_vector_binary(
+                store,
+                row,
+                &args[0],
+                &args[1],
+                "euclideanDistance",
+                ctx,
+                |a, b| {
+                    let mut sum_sq = 0.0_f64;
+                    for (&x, &y) in a.iter().zip(b.iter()) {
+                        let diff = x - y;
+                        sum_sq += diff * diff;
+                    }
+                    sum_sq.sqrt()
+                },
+            )
         }
         "dotproduct" => {
             expect_arity("dotProduct", args, 2)?;
@@ -3292,9 +3603,38 @@ fn eval_function<S: GraphStore>(
             })
         }
 
-        _ => Err(GraphError::Execution(format!(
-            "unknown function `{name}`"
-        ))),
+        _ => {
+            if let Some(func) = ctx.registry.get_function(&lower).cloned() {
+                let mut evaluated_owned: Vec<Option<EvalValue>> = Vec::with_capacity(args.len());
+                for arg in args {
+                    if let PlanExpr::Variable(var) = arg {
+                        if row.get(var).is_some() {
+                            evaluated_owned.push(None);
+                            continue;
+                        }
+                    }
+                    evaluated_owned.push(Some(eval_expr(store, row, arg, ctx)?));
+                }
+                let mut arg_refs: Vec<ArgRef<'_>> = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some(val) = evaluated_owned[i].as_ref() {
+                        arg_refs.push(ArgRef::from_eval(val));
+                    } else if let PlanExpr::Variable(var) = arg {
+                        if let Some(binding) = row.get(var) {
+                            arg_refs.push(ArgRef::from_binding(binding, &ctx.param_lists));
+                        } else {
+                            arg_refs.push(ArgRef::Null);
+                        }
+                    }
+                }
+                let mut fn_ctx = FunctionContext {
+                    store,
+                    regex_cache: &mut ctx.regex_cache,
+                };
+                return func.call(&mut fn_ctx, &arg_refs);
+            }
+            Err(GraphError::Execution(format!("unknown function `{name}`")))
+        }
     }
 }
 
@@ -3433,6 +3773,37 @@ fn eval_string_unary<S: GraphStore>(
         other => Err(GraphError::TypeError(format!(
             "{name}() expects String, got {}",
             other.type_name()
+        ))),
+    }
+}
+
+fn apply_rounding_mode(scaled: f64, mode: &str) -> Result<f64> {
+    if !scaled.is_finite() {
+        return Ok(scaled);
+    }
+    match mode.to_ascii_uppercase().as_str() {
+        "HALF_UP" => Ok(scaled.round()),
+        "HALF_DOWN" => {
+            let frac = scaled.fract().abs();
+            if (frac - 0.5).abs() < f64::EPSILON {
+                Ok(scaled.trunc())
+            } else {
+                Ok(scaled.round())
+            }
+        }
+        "HALF_EVEN" => Ok(scaled.round_ties_even()),
+        "UP" => {
+            if scaled >= 0.0 {
+                Ok(scaled.ceil())
+            } else {
+                Ok(scaled.floor())
+            }
+        }
+        "DOWN" => Ok(scaled.trunc()),
+        "CEILING" => Ok(scaled.ceil()),
+        "FLOOR" => Ok(scaled.floor()),
+        other => Err(GraphError::Execution(format!(
+            "unsupported round() mode `{other}`"
         ))),
     }
 }

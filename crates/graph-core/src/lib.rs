@@ -63,7 +63,13 @@ mod tests {
         let a = NodeId::new(1);
         let b = NodeId::new(2);
         let c = NodeId::new(3);
-        let edge = Edge::new(EdgeId::new(10), a, b, "KNOWS".to_owned(), PropertyMap::new());
+        let edge = Edge::new(
+            EdgeId::new(10),
+            a,
+            b,
+            "KNOWS".to_owned(),
+            PropertyMap::new(),
+        );
         assert_eq!(edge.other_node(a), Some(b));
         assert_eq!(edge.other_node(b), Some(a));
         assert_eq!(edge.other_node(c), None);

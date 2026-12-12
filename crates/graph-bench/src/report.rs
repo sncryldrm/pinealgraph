@@ -454,10 +454,7 @@ pub fn append_markdown_log(path: &Path, section: &str) -> Result<(), String> {
         }
     }
 
-    let needs_header = !path.exists()
-        || fs::metadata(path)
-            .map(|m| m.len() == 0)
-            .unwrap_or(false);
+    let needs_header = !path.exists() || fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false);
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -493,7 +490,11 @@ fn format_percentiles(m: &MetricSummary) -> String {
 }
 
 fn format_compact_cell(m: &MetricSummary) -> String {
-    format!("{} ops/s ({:.1} µs p50)", format_ops(m.ops_per_sec), m.p50_us)
+    format!(
+        "{} ops/s ({:.1} µs p50)",
+        format_ops(m.ops_per_sec),
+        m.p50_us
+    )
 }
 
 #[cfg(test)]
@@ -777,7 +778,10 @@ mod tests {
             "query_with_aggregation".to_owned(),
             sample_metric(1_585.6, 595.1),
         );
-        prior_map.insert("query_unwind_case".to_owned(), sample_metric(66.8, 14_440.0));
+        prior_map.insert(
+            "query_unwind_case".to_owned(),
+            sample_metric(66.8, 14_440.0),
+        );
         let prior = BaselineFile {
             schema_version: BASELINE_SCHEMA_VERSION,
             recorded_at_utc: "2026-11-26T21:37:25Z".to_owned(),
@@ -844,8 +848,7 @@ mod tests {
             },
         ];
 
-        let evaluated =
-            evaluate_scenarios(records, Some(&prior), "full", REGRESSION_THRESHOLD_PCT);
+        let evaluated = evaluate_scenarios(records, Some(&prior), "full", REGRESSION_THRESHOLD_PCT);
         assert_eq!(evaluated.len(), 5);
         assert_eq!(evaluated[0].gate, GateStatus::Improved);
         assert_eq!(evaluated[1].gate, GateStatus::Improved);
@@ -947,8 +950,7 @@ mod tests {
             },
         ];
 
-        let evaluated =
-            evaluate_scenarios(records, Some(&prior), "full", REGRESSION_THRESHOLD_PCT);
+        let evaluated = evaluate_scenarios(records, Some(&prior), "full", REGRESSION_THRESHOLD_PCT);
         assert_eq!(evaluated.len(), 5);
         assert_eq!(evaluated[0].gate, GateStatus::Pass);
         assert_eq!(evaluated[1].gate, GateStatus::NewBaseline);

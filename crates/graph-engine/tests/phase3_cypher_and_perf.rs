@@ -189,7 +189,10 @@ fn build_perf_graph(num_nodes: usize) -> InMemoryGraphStore {
             "city".to_owned(),
             PropertyValue::from(cities[i % cities.len()]),
         );
-        props.insert("age".to_owned(), PropertyValue::from(20_i64 + (i % 40) as i64));
+        props.insert(
+            "age".to_owned(),
+            PropertyValue::from(20_i64 + (i % 40) as i64),
+        );
         props.insert(
             "score".to_owned(),
             PropertyValue::from(40.0 + ((i * 7) % 60) as f64),
@@ -273,7 +276,9 @@ fn part_a_filter_fusion_and_limit_early_stop_pushdown() {
     // 5. Leaf LabelScan with LIMIT 5 visits exactly 5 nodes.
     let leaf_q = "MATCH (a:Person) RETURN a.uid LIMIT 5";
     let leaf_plan = ok(engine.explain(&store, leaf_q));
-    assert!(leaf_plan.explain().contains("LabelScan (a:Person) [limit=5]"));
+    assert!(leaf_plan
+        .explain()
+        .contains("LabelScan (a:Person) [limit=5]"));
     store.reset_counts();
     let leaf_res = ok(engine.execute(&mut store, leaf_q));
     assert_eq!(leaf_res.rows.len(), 5);
@@ -317,7 +322,11 @@ fn part_a_filter_fusion_and_limit_early_stop_pushdown() {
     let vl_lim_q = "MATCH (a:Person {uid: 0})-[:KNOWS*1..2]->(b:Person) WHERE b.score >= 70.0 RETURN b.uid LIMIT 5";
     let vl_plan = ok(engine.explain(&store, vl_lim_q));
     let vl_txt = vl_plan.explain();
-    assert!(vl_txt.contains("VarLengthExpand") && vl_txt.contains("[filter=") && vl_txt.contains("[limit=5]"));
+    assert!(
+        vl_txt.contains("VarLengthExpand")
+            && vl_txt.contains("[filter=")
+            && vl_txt.contains("[limit=5]")
+    );
     let vl_lim = ok(engine.execute(&mut store, vl_lim_q));
     assert_eq!(vl_lim.rows.len(), 5);
     assert_eq!(vl_lim.rows, vl_full.rows[..5]);
@@ -355,11 +364,31 @@ fn part_b_optional_match_with_unwind_and_return_star() {
     assert_eq!(
         opt.rows,
         vec![
-            vec![EvalValue::from("Alice"), EvalValue::from("Bob"), EvalValue::from("KNOWS")],
-            vec![EvalValue::from("Alice"), EvalValue::from("Carol"), EvalValue::from("KNOWS")],
-            vec![EvalValue::from("Bob"), EvalValue::from("Carol"), EvalValue::from("KNOWS")],
-            vec![EvalValue::from("Carol"), EvalValue::null(), EvalValue::null()],
-            vec![EvalValue::from("Dave"), EvalValue::null(), EvalValue::null()],
+            vec![
+                EvalValue::from("Alice"),
+                EvalValue::from("Bob"),
+                EvalValue::from("KNOWS")
+            ],
+            vec![
+                EvalValue::from("Alice"),
+                EvalValue::from("Carol"),
+                EvalValue::from("KNOWS")
+            ],
+            vec![
+                EvalValue::from("Bob"),
+                EvalValue::from("Carol"),
+                EvalValue::from("KNOWS")
+            ],
+            vec![
+                EvalValue::from("Carol"),
+                EvalValue::null(),
+                EvalValue::null()
+            ],
+            vec![
+                EvalValue::from("Dave"),
+                EvalValue::null(),
+                EvalValue::null()
+            ],
         ]
     );
 
@@ -378,10 +407,7 @@ fn part_b_optional_match_with_unwind_and_return_star() {
     );
 
     // Standalone OPTIONAL MATCH over empty label -> 1 null row.
-    let standalone_opt = ok(engine.execute(
-        &mut store,
-        "OPTIONAL MATCH (x:NonExistent) RETURN x",
-    ));
+    let standalone_opt = ok(engine.execute(&mut store, "OPTIONAL MATCH (x:NonExistent) RETURN x"));
     assert_eq!(standalone_opt.rows, vec![vec![EvalValue::null()]]);
 
     // WITH + aggregation + WHERE + ORDER BY + entity binding preservation across WITH!
@@ -449,10 +475,7 @@ fn part_b_optional_match_with_unwind_and_return_star() {
     assert!(ret_star.rows[0][2].as_edge().is_some());
 
     // UNWIND list, empty list, null, scalar, and map objects into CREATE!
-    let unwind_list = ok(engine.execute(
-        &mut store,
-        "UNWIND [10, 20, 30] AS n RETURN n",
-    ));
+    let unwind_list = ok(engine.execute(&mut store, "UNWIND [10, 20, 30] AS n RETURN n"));
     assert_eq!(
         unwind_list.rows,
         vec![
@@ -461,8 +484,12 @@ fn part_b_optional_match_with_unwind_and_return_star() {
             vec![EvalValue::from(30_i64)],
         ]
     );
-    assert!(ok(engine.execute(&mut store, "UNWIND [] AS x RETURN x")).rows.is_empty());
-    assert!(ok(engine.execute(&mut store, "UNWIND null AS x RETURN x")).rows.is_empty());
+    assert!(ok(engine.execute(&mut store, "UNWIND [] AS x RETURN x"))
+        .rows
+        .is_empty());
+    assert!(ok(engine.execute(&mut store, "UNWIND null AS x RETURN x"))
+        .rows
+        .is_empty());
     assert_eq!(
         ok(engine.execute(&mut store, "UNWIND 99 AS x RETURN x")).rows,
         vec![vec![EvalValue::from(99_i64)]]
@@ -541,9 +568,21 @@ fn part_b_merge_remove_set_maps_union_explain_and_indexes() {
     assert_eq!(
         m1.rows,
         vec![
-            vec![EvalValue::from("Rust"), EvalValue::from(2_i64), EvalValue::from("matched")],
-            vec![EvalValue::from("Rust"), EvalValue::from(2_i64), EvalValue::from("matched")],
-            vec![EvalValue::from("Cypher"), EvalValue::from(1_i64), EvalValue::from("new")],
+            vec![
+                EvalValue::from("Rust"),
+                EvalValue::from(2_i64),
+                EvalValue::from("matched")
+            ],
+            vec![
+                EvalValue::from("Rust"),
+                EvalValue::from(2_i64),
+                EvalValue::from("matched")
+            ],
+            vec![
+                EvalValue::from("Cypher"),
+                EvalValue::from(1_i64),
+                EvalValue::from("new")
+            ],
         ]
     );
 
@@ -615,10 +654,7 @@ fn part_b_merge_remove_set_maps_union_explain_and_indexes() {
     );
 
     // REMOVE property & REMOVE label (on node, edge, and null from OPTIONAL MATCH)
-    ok(engine.execute(
-        &mut store,
-        "MATCH (t:Tech {name: 'Rust'}) SET t:TempLabel",
-    ));
+    ok(engine.execute(&mut store, "MATCH (t:Tech {name: 'Rust'}) SET t:TempLabel"));
     let rm = ok(engine.execute(
         &mut store,
         "MATCH (t:Tech {name: 'Rust'}) REMOVE t.edition, t:TempLabel RETURN t.edition IS NULL, t:TempLabel, labels(t)",
@@ -716,14 +752,18 @@ fn part_b_merge_remove_set_maps_union_explain_and_indexes() {
     assert_eq!(p_with.explain(), p_without.explain());
 
     // CREATE INDEX / DROP INDEX DDL + IF NOT EXISTS / IF EXISTS
-    assert!(!ok(engine.explain(&store, "MATCH (t:Tech {name: 'Rust'}) RETURN t"))
-        .explain()
-        .contains("PropertyIndexSeek"));
+    assert!(
+        !ok(engine.explain(&store, "MATCH (t:Tech {name: 'Rust'}) RETURN t"))
+            .explain()
+            .contains("PropertyIndexSeek")
+    );
 
     ok(engine.execute(&mut store, "CREATE INDEX FOR (t:Tech) ON (t.name)"));
-    assert!(ok(engine.explain(&store, "MATCH (t:Tech {name: 'Rust'}) RETURN t"))
-        .explain()
-        .contains("PropertyIndexSeek (t:Tech {name = \"Rust\"})"));
+    assert!(
+        ok(engine.explain(&store, "MATCH (t:Tech {name: 'Rust'}) RETURN t"))
+            .explain()
+            .contains("PropertyIndexSeek (t:Tech {name = \"Rust\"})")
+    );
 
     // Duplicate CREATE INDEX without IF NOT EXISTS errors; with IF NOT EXISTS succeeds.
     assert!(engine
@@ -736,18 +776,17 @@ fn part_b_merge_remove_set_maps_union_explain_and_indexes() {
 
     // DROP INDEX reverts to LabelScan.
     ok(engine.execute(&mut store, "DROP INDEX FOR (t:Tech) ON (t.name)"));
-    assert!(!ok(engine.explain(&store, "MATCH (t:Tech {name: 'Rust'}) RETURN t"))
-        .explain()
-        .contains("PropertyIndexSeek"));
+    assert!(
+        !ok(engine.explain(&store, "MATCH (t:Tech {name: 'Rust'}) RETURN t"))
+            .explain()
+            .contains("PropertyIndexSeek")
+    );
 
     // Duplicate DROP INDEX without IF EXISTS errors; with IF EXISTS succeeds.
     assert!(engine
         .execute(&mut store, "DROP INDEX FOR (t:Tech) ON (t.name)")
         .is_err());
-    ok(engine.execute(
-        &mut store,
-        "DROP INDEX IF EXISTS FOR (t:Tech) ON (t.name)",
-    ));
+    ok(engine.execute(&mut store, "DROP INDEX IF EXISTS FOR (t:Tech) ON (t.name)"));
 
     // Dynamic SKIP / LIMIT expressions & negative/type validation
     let dyn_sl = ok(engine.execute(
@@ -764,7 +803,8 @@ fn part_b_merge_remove_set_maps_union_explain_and_indexes() {
 }
 
 #[test]
-fn part_b_expressions_case_regex_maps_indexing_comprehensions_predicates_exists_and_shortest_path() {
+fn part_b_expressions_case_regex_maps_indexing_comprehensions_predicates_exists_and_shortest_path()
+{
     let mut store = InMemoryGraphStore::new_in_memory();
     let engine = QueryEngine::new();
 
@@ -941,7 +981,10 @@ fn part_b_expressions_case_regex_maps_indexing_comprehensions_predicates_exists_
     ));
     assert_eq!(
         exists_prop.rows,
-        vec![vec![EvalValue::from("Alice")], vec![EvalValue::from("Carol")]]
+        vec![
+            vec![EvalValue::from("Alice")],
+            vec![EvalValue::from("Carol")]
+        ]
     );
 
     // shortestPath: Alice -> Dave has A->C->D (2 hops) vs A->B->C->D (3 hops): BFS MUST pick 2!

@@ -318,6 +318,7 @@ fn node_spec(var: Option<&str>, labels: &[&str]) -> NodeSpec {
     NodeSpec {
         variable: var.map(str::to_owned),
         labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+        label_disjunctions: Vec::new(),
         properties: Vec::new(),
     }
 }
@@ -345,9 +346,7 @@ fn prop_expr(var: &str, key: &str) -> PlanExpr {
 }
 
 fn ret_item(expr: PlanExpr, alias: Option<&str>) -> ReturnSpec {
-    let output_name = alias
-        .map(str::to_owned)
-        .unwrap_or_else(|| expr.to_string());
+    let output_name = alias.map(str::to_owned).unwrap_or_else(|| expr.to_string());
     ReturnSpec {
         expr,
         alias: alias.map(str::to_owned),
@@ -427,7 +426,7 @@ fn planner_selects_property_index_seek_and_pushes_down_filters() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("a"), &["Person"]),
                 segments: vec![(
@@ -459,8 +458,20 @@ fn planner_selects_property_index_seek_and_pushes_down_filters() {
 #[test]
 fn planner_pushes_single_var_filters_below_cartesian_product() {
     let mut store = MockStore::new();
-    store.add_node(&["Person"], vec![("age", PropertyValue::from(40_i64)), ("city", PropertyValue::from("Istanbul"))]);
-    store.add_node(&["Company"], vec![("size", PropertyValue::from(500_i64)), ("city", PropertyValue::from("Istanbul"))]);
+    store.add_node(
+        &["Person"],
+        vec![
+            ("age", PropertyValue::from(40_i64)),
+            ("city", PropertyValue::from("Istanbul")),
+        ],
+    );
+    store.add_node(
+        &["Company"],
+        vec![
+            ("size", PropertyValue::from(500_i64)),
+            ("city", PropertyValue::from("Istanbul")),
+        ],
+    );
 
     // a.age > 30 AND b.size > 100 AND a.city = b.city
     let predicate = PlanExpr::and_all(vec![
@@ -485,13 +496,13 @@ fn planner_pushes_single_var_filters_below_cartesian_product() {
         input: Box::new(LogicalPlan::SingleRow),
         patterns: vec![
             PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("a"), &["Person"]),
                 segments: vec![],
             },
             PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("b"), &["Company"]),
                 segments: vec![],
@@ -533,12 +544,16 @@ fn multi_hop_and_var_length_cycle_safety() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: Some("p".to_owned()),
                 start: NodeSpec {
                     variable: Some("a".to_owned()),
                     labels: vec!["Person".to_owned()],
-                    properties: vec![("name".to_owned(), PlanExpr::Literal(PropertyValue::from("A")))],
+                    label_disjunctions: vec![],
+                    properties: vec![(
+                        "name".to_owned(),
+                        PlanExpr::Literal(PropertyValue::from("A")),
+                    )],
                 },
                 segments: vec![(
                     rel_spec(
@@ -595,10 +610,26 @@ fn multi_hop_and_var_length_cycle_safety() {
     assert_eq!(
         res.rows,
         vec![
-            vec![EvalValue::from("B"), EvalValue::from(1_i64), EvalValue::from(1_i64)],
-            vec![EvalValue::from("C"), EvalValue::from(2_i64), EvalValue::from(2_i64)],
-            vec![EvalValue::from("A"), EvalValue::from(3_i64), EvalValue::from(3_i64)],
-            vec![EvalValue::from("D"), EvalValue::from(3_i64), EvalValue::from(3_i64)],
+            vec![
+                EvalValue::from("B"),
+                EvalValue::from(1_i64),
+                EvalValue::from(1_i64)
+            ],
+            vec![
+                EvalValue::from("C"),
+                EvalValue::from(2_i64),
+                EvalValue::from(2_i64)
+            ],
+            vec![
+                EvalValue::from("A"),
+                EvalValue::from(3_i64),
+                EvalValue::from(3_i64)
+            ],
+            vec![
+                EvalValue::from("D"),
+                EvalValue::from(3_i64),
+                EvalValue::from(3_i64)
+            ],
         ]
     );
 
@@ -607,15 +638,24 @@ fn multi_hop_and_var_length_cycle_safety() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: NodeSpec {
                     variable: Some("a".to_owned()),
                     labels: vec!["Person".to_owned()],
-                    properties: vec![("name".to_owned(), PlanExpr::Literal(PropertyValue::from("A")))],
+                    label_disjunctions: vec![],
+                    properties: vec![(
+                        "name".to_owned(),
+                        PlanExpr::Literal(PropertyValue::from("A")),
+                    )],
                 },
                 segments: vec![(
-                    rel_spec(None, &["KNOWS"], Direction::Outgoing, Some(LengthSpec::new(1, None))),
+                    rel_spec(
+                        None,
+                        &["KNOWS"],
+                        Direction::Outgoing,
+                        Some(LengthSpec::new(1, None)),
+                    ),
                     node_spec(Some("b"), &["Person"]),
                 )],
             }],
@@ -644,15 +684,24 @@ fn multi_hop_and_var_length_cycle_safety() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: NodeSpec {
                     variable: Some("s".to_owned()),
                     labels: vec!["N".to_owned()],
-                    properties: vec![("i".to_owned(), PlanExpr::Literal(PropertyValue::from(0_i64)))],
+                    label_disjunctions: vec![],
+                    properties: vec![(
+                        "i".to_owned(),
+                        PlanExpr::Literal(PropertyValue::from(0_i64)),
+                    )],
                 },
                 segments: vec![(
-                    rel_spec(None, &["NEXT"], Direction::Outgoing, Some(LengthSpec::new(1, None))),
+                    rel_spec(
+                        None,
+                        &["NEXT"],
+                        Direction::Outgoing,
+                        Some(LengthSpec::new(1, None)),
+                    ),
                     node_spec(Some("t"), &["N"]),
                 )],
             }],
@@ -675,7 +724,13 @@ fn multi_hop_and_var_length_cycle_safety() {
 #[test]
 fn undirected_edge_isomorphism_and_three_valued_logic_and_builtins() {
     let mut store = MockStore::new();
-    let a = store.add_node(&["Person"], vec![("name", PropertyValue::from("Alice")), ("age", PropertyValue::from(30_i64))]);
+    let a = store.add_node(
+        &["Person"],
+        vec![
+            ("name", PropertyValue::from("Alice")),
+            ("age", PropertyValue::from(30_i64)),
+        ],
+    );
     let b = store.add_node(&["Person"], vec![("name", PropertyValue::from("Bob"))]); // missing age -> null
     store.add_edge(a, b, "KNOWS", vec![]);
 
@@ -684,7 +739,7 @@ fn undirected_edge_isomorphism_and_three_valued_logic_and_builtins() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("x"), &["Person"]),
                 segments: vec![
@@ -835,7 +890,11 @@ fn mutations_create_set_delete_and_detach_delete() {
             start: NodeSpec {
                 variable: Some("a".to_owned()),
                 labels: vec!["Person".to_owned()],
-                properties: vec![("name".to_owned(), PlanExpr::Literal(PropertyValue::from("Alice")))],
+                label_disjunctions: vec![],
+                properties: vec![(
+                    "name".to_owned(),
+                    PlanExpr::Literal(PropertyValue::from("Alice")),
+                )],
             },
             segments: vec![(
                 RelSpec {
@@ -843,12 +902,19 @@ fn mutations_create_set_delete_and_detach_delete() {
                     rel_types: vec!["KNOWS".to_owned()],
                     direction: Direction::Outgoing,
                     length: None,
-                    properties: vec![("since".to_owned(), PlanExpr::Literal(PropertyValue::from(2020_i64)))],
+                    properties: vec![(
+                        "since".to_owned(),
+                        PlanExpr::Literal(PropertyValue::from(2020_i64)),
+                    )],
                 },
                 NodeSpec {
                     variable: Some("b".to_owned()),
                     labels: vec!["Person".to_owned()],
-                    properties: vec![("name".to_owned(), PlanExpr::Literal(PropertyValue::from("Bob")))],
+                    label_disjunctions: vec![],
+                    properties: vec![(
+                        "name".to_owned(),
+                        PlanExpr::Literal(PropertyValue::from("Bob")),
+                    )],
                 },
             )],
         }],
@@ -866,22 +932,30 @@ fn mutations_create_set_delete_and_detach_delete() {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![
                 PatternSpec {
-            shortest_path: None,
+                    shortest_path: None,
                     path_var: None,
                     start: NodeSpec {
                         variable: Some("a".to_owned()),
                         labels: vec!["Person".to_owned()],
-                        properties: vec![("name".to_owned(), PlanExpr::Literal(PropertyValue::from("Alice")))],
+                        label_disjunctions: vec![],
+                        properties: vec![(
+                            "name".to_owned(),
+                            PlanExpr::Literal(PropertyValue::from("Alice")),
+                        )],
                     },
                     segments: vec![],
                 },
                 PatternSpec {
-            shortest_path: None,
+                    shortest_path: None,
                     path_var: None,
                     start: NodeSpec {
                         variable: Some("b".to_owned()),
                         labels: vec!["Person".to_owned()],
-                        properties: vec![("name".to_owned(), PlanExpr::Literal(PropertyValue::from("Bob")))],
+                        label_disjunctions: vec![],
+                        properties: vec![(
+                            "name".to_owned(),
+                            PlanExpr::Literal(PropertyValue::from("Bob")),
+                        )],
                     },
                     segments: vec![],
                 },
@@ -911,12 +985,16 @@ fn mutations_create_set_delete_and_detach_delete() {
             input: Box::new(LogicalPlan::Match {
                 input: Box::new(LogicalPlan::SingleRow),
                 patterns: vec![PatternSpec {
-            shortest_path: None,
+                    shortest_path: None,
                     path_var: None,
                     start: NodeSpec {
                         variable: Some("a".to_owned()),
                         labels: vec!["Person".to_owned()],
-                        properties: vec![("name".to_owned(), PlanExpr::Literal(PropertyValue::from("Alice")))],
+                        label_disjunctions: vec![],
+                        properties: vec![(
+                            "name".to_owned(),
+                            PlanExpr::Literal(PropertyValue::from("Alice")),
+                        )],
                     },
                     segments: vec![],
                 }],
@@ -977,7 +1055,7 @@ fn mutations_create_set_delete_and_detach_delete() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("a"), &["Staff"]),
                 segments: vec![],
@@ -996,7 +1074,7 @@ fn mutations_create_set_delete_and_detach_delete() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("a"), &["Staff"]),
                 segments: vec![],
@@ -1025,7 +1103,7 @@ fn aggregation_distinct_order_skip_limit() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("n"), &["Person"]),
                 segments: vec![],
@@ -1065,7 +1143,7 @@ fn aggregation_distinct_order_skip_limit() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("n"), &["Person"]),
                 segments: vec![],
@@ -1131,7 +1209,7 @@ fn aggregation_distinct_order_skip_limit() {
         input: Box::new(LogicalPlan::Match {
             input: Box::new(LogicalPlan::SingleRow),
             patterns: vec![PatternSpec {
-            shortest_path: None,
+                shortest_path: None,
                 path_var: None,
                 start: node_spec(Some("n"), &["Person"]),
                 segments: vec![],

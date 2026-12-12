@@ -96,9 +96,8 @@ fn full_cypher_lifecycle_via_session() {
     );
 
     // DISTINCT + ORDER BY
-    let cities = ok(session.execute_cypher(
-        "MATCH (p:Person) RETURN DISTINCT p.city AS city ORDER BY p.city ASC",
-    ));
+    let cities = ok(session
+        .execute_cypher("MATCH (p:Person) RETURN DISTINCT p.city AS city ORDER BY p.city ASC"));
     assert_eq!(
         cities.result.rows,
         vec![
@@ -134,9 +133,8 @@ fn full_cypher_lifecycle_via_session() {
     assert_eq!(set_exec.result.stats.properties_set, 2);
     assert_eq!(set_exec.result.stats.labels_added, 1);
 
-    let verified = ok(session.execute_cypher(
-        "MATCH (a:Verified) RETURN a.name, a.age, a.temp IS NULL AS removed",
-    ));
+    let verified = ok(session
+        .execute_cypher("MATCH (a:Verified) RETURN a.name, a.age, a.temp IS NULL AS removed"));
     assert_eq!(
         verified.result.rows,
         vec![vec![
@@ -619,11 +617,7 @@ fn persisted_index_across_restart_and_show_indexes() {
         CREATE INDEX FOR (p:Person) ON (p.uid)\
     ";
     let out1 = run_bin(&["--db", wal, "--fsync", "on", "--exec", setup]);
-    assert!(
-        out1.status.success(),
-        "setup failed: {}",
-        stderr_str(&out1)
-    );
+    assert!(out1.status.success(), "setup failed: {}", stderr_str(&out1));
 
     // Process 2 (fresh OS process): SHOW INDEXES must list :Person(uid)
     let show_out = run_bin(&["--db", wal, "--exec", "SHOW INDEXES"]);
@@ -670,11 +664,17 @@ fn persisted_index_across_restart_and_show_indexes() {
         stderr_str(&query_out)
     );
     let query_stdout = stdout_str(&query_out);
-    assert!(query_stdout.contains("\"Alice\""), "stdout:\n{query_stdout}");
+    assert!(
+        query_stdout.contains("\"Alice\""),
+        "stdout:\n{query_stdout}"
+    );
     assert!(query_stdout.contains("(1 row)"), "stdout:\n{query_stdout}");
 
     // Process 5: `:index Person name` in REPL also persists via WAL tag 16 across restart
-    let repl_idx_out = run_bin_piped(&["--db", wal, "--fsync", "on"], ":index Person name\n:quit\n");
+    let repl_idx_out = run_bin_piped(
+        &["--db", wal, "--fsync", "on"],
+        ":index Person name\n:quit\n",
+    );
     assert!(
         repl_idx_out.status.success(),
         "REPL :index failed: {}",
@@ -839,7 +839,10 @@ fn profile_flag_repl_meta_and_inline_profile_statement() {
         stderr_str(&cli_profile)
     );
     let cli_stdout = stdout_str(&cli_profile);
-    assert!(cli_stdout.contains("nodes_created=2"), "stdout:\n{cli_stdout}");
+    assert!(
+        cli_stdout.contains("nodes_created=2"),
+        "stdout:\n{cli_stdout}"
+    );
     assert!(cli_stdout.contains("\"Alice\""), "stdout:\n{cli_stdout}");
     assert!(cli_stdout.contains("\"Bob\""), "stdout:\n{cli_stdout}");
     assert!(cli_stdout.contains("Time:"), "stdout:\n{cli_stdout}");
@@ -870,13 +873,22 @@ fn profile_flag_repl_meta_and_inline_profile_statement() {
         repl_stdout.contains(":profile <CYPHER>"),
         "stdout:\n{repl_stdout}"
     );
-    assert!(repl_stdout.contains("SHOW INDEXES"), "stdout:\n{repl_stdout}");
+    assert!(
+        repl_stdout.contains("SHOW INDEXES"),
+        "stdout:\n{repl_stdout}"
+    );
     assert!(repl_stdout.contains("FOREACH"), "stdout:\n{repl_stdout}");
     assert!(repl_stdout.contains("CALL"), "stdout:\n{repl_stdout}");
 
     // Both inline `PROFILE` and `:profile` emitted result tables AND operator profile trees
-    assert!(repl_stdout.contains("| \"Alice\" |"), "stdout:\n{repl_stdout}");
-    assert!(repl_stdout.contains("| \"Bob\"   |"), "stdout:\n{repl_stdout}");
+    assert!(
+        repl_stdout.contains("| \"Alice\" |"),
+        "stdout:\n{repl_stdout}"
+    );
+    assert!(
+        repl_stdout.contains("| \"Bob\"   |"),
+        "stdout:\n{repl_stdout}"
+    );
     assert!(
         repl_stdout.matches("Profile:").count() >= 2,
         "expected Profile output for both inline PROFILE and :profile, stdout:\n{repl_stdout}"
@@ -885,7 +897,10 @@ fn profile_flag_repl_meta_and_inline_profile_statement() {
         repl_stdout.matches("[rows=").count() >= 2,
         "expected [rows=...] entries for both inline PROFILE and :profile, stdout:\n{repl_stdout}"
     );
-    assert!(repl_stdout.contains("elapsed_us="), "stdout:\n{repl_stdout}");
+    assert!(
+        repl_stdout.contains("elapsed_us="),
+        "stdout:\n{repl_stdout}"
+    );
 
     // Missing argument to `:profile` reports usage cleanly on stderr without exiting REPL
     assert!(
@@ -896,14 +911,9 @@ fn profile_flag_repl_meta_and_inline_profile_statement() {
     // 3. CLI flag validation: `--profile` without `--exec` and `--explain` + `--profile` both fail
     assert!(!run_bin(&["--profile"]).status.success());
     assert!(
-        !run_bin(&[
-            "--exec",
-            "MATCH (n) RETURN n",
-            "--explain",
-            "--profile",
-        ])
-        .status
-        .success()
+        !run_bin(&["--exec", "MATCH (n) RETURN n", "--explain", "--profile",])
+            .status
+            .success()
     );
 }
 
@@ -1065,7 +1075,9 @@ fn persisted_unique_constraint_compaction_and_violation_across_restart() {
     );
     let show_stdout = stdout_str(&show_out);
     assert!(
-        show_stdout.contains("| label") && show_stdout.contains("| property") && show_stdout.contains("| type"),
+        show_stdout.contains("| label")
+            && show_stdout.contains("| property")
+            && show_stdout.contains("| type"),
         "expected SHOW CONSTRAINTS header, stdout:\n{show_stdout}"
     );
     assert!(
@@ -1346,12 +1358,7 @@ fn phase7_cli_transactions_rollback_commit_stats_help_and_vector_knn() {
         stderr_str(&rb_out)
     );
 
-    let check_empty = run_bin(&[
-        "--db",
-        wal,
-        "--exec",
-        "MATCH (n) RETURN count(n) AS cnt",
-    ]);
+    let check_empty = run_bin(&["--db", wal, "--exec", "MATCH (n) RETURN count(n) AS cnt"]);
     assert!(
         check_empty.status.success(),
         "post-rollback check failed: {}",

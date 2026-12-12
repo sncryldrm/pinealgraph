@@ -1,7 +1,8 @@
 //! Internal expression IR, logical & physical query plans, and cardinality-aware planner.
 
-use crate::algo::resolve_procedure_yields;
-use crate::result::QueryParams;
+use crate::algo::resolve_columns_yield;
+use crate::registry::{ProcedureMode, ProcedureRegistry};
+use crate::result::{EvalValue, QueryParams};
 use graph_core::{Direction, GraphError, GraphStore, PropertyValue, Result};
 pub use graph_cypher::ast::{IndexKind, ShortestPathMode, ShowKind, YieldItem};
 use serde::{Deserialize, Serialize};
@@ -715,7 +716,7 @@ impl PlanExpr {
     pub fn try_eval_const_with_params(&self, params: &QueryParams) -> Option<PropertyValue> {
         match self {
             Self::Literal(v) => Some(v.clone()),
-            Self::Parameter(name) => params.get(name).cloned(),
+            Self::Parameter(name) => params.get(name).and_then(EvalValue::as_scalar).cloned(),
             Self::Unary {
                 op: PlanUnaryOp::Neg,
                 expr,
@@ -811,9 +812,12 @@ fn collect_logical_plan_vars(plan: &LogicalPlan, out: &mut BTreeSet<String>) {
         | LogicalPlan::Argument
         | LogicalPlan::CreateIndex { .. }
         | LogicalPlan::DropIndex { .. }
+        | LogicalPlan::DropNamedIndex { .. }
         | LogicalPlan::CreateConstraint { .. }
         | LogicalPlan::DropConstraint { .. }
         | LogicalPlan::Show(_)
+        | LogicalPlan::ShowTransactions { .. }
+        | LogicalPlan::TerminateTransactions { .. }
         | LogicalPlan::BeginTransaction
         | LogicalPlan::CommitTransaction
         | LogicalPlan::RollbackTransaction => {}
@@ -1118,8 +1122,11 @@ impl LengthSpec {
 pub struct NodeSpec {
     /// Optional user-specified variable binding name.
     pub variable: Option<String>,
-    /// Labels attached to the node pattern.
+    /// Conjunctive labels attached to the node pattern (`:A:B`).
     pub labels: Vec<String>,
+    /// Disjunctive label groups (`:A|B`), each satisfied if the node has any label in the group.
+    #[serde(default)]
+    pub label_disjunctions: Vec<Vec<String>>,
     /// Inline property key-expression pairs.
     pub properties: Vec<(String, PlanExpr)>,
 }
@@ -1484,6 +1491,9 @@ pub enum LogicalPlan {
     CreateIndex {
         /// Exact-match or ordered range index kind.
         kind: IndexKind,
+        /// Optional explicit index name.
+        #[serde(default)]
+        name: Option<String>,
         /// Node label to index.
         label: String,
         /// Property key to index.
@@ -1499,6 +1509,13 @@ pub enum LogicalPlan {
         label: String,
         /// Property key whose index is dropped.
         property: String,
+        /// Whether `IF EXISTS` was supplied.
+        if_exists: bool,
+    },
+    /// Named property/range index removal DDL (`DROP INDEX <name> [IF EXISTS]`).
+    DropNamedIndex {
+        /// Index name to drop.
+        name: String,
         /// Whether `IF EXISTS` was supplied.
         if_exists: bool,
     },
@@ -1557,6 +1574,28 @@ pub enum LogicalPlan {
     },
     /// `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW LABELS`, or `SHOW RELATIONSHIP TYPES`.
     Show(ShowKind),
+    /// `SHOW TRANSACTIONS [ids...] [YIELD ... [WHERE ...]]`
+    ShowTransactions {
+        /// Optional transaction ID filter expressions.
+        ids: Vec<PlanExpr>,
+        /// Explicit `YIELD` items.
+        yield_items: Vec<YieldItem>,
+        /// Whether `YIELD *` was supplied.
+        yield_all: bool,
+        /// Optional `WHERE` predicate.
+        where_clause: Option<PlanExpr>,
+    },
+    /// `TERMINATE TRANSACTIONS <ids...> [YIELD ... [WHERE ...]]`
+    TerminateTransactions {
+        /// Target transaction ID expressions.
+        ids: Vec<PlanExpr>,
+        /// Explicit `YIELD` items.
+        yield_items: Vec<YieldItem>,
+        /// Whether `YIELD *` was supplied.
+        yield_all: bool,
+        /// Optional `WHERE` predicate.
+        where_clause: Option<PlanExpr>,
+    },
     /// Begins an explicit ACID transaction (`BEGIN [TRANSACTION]`).
     BeginTransaction,
     /// Commits the active ACID transaction (`COMMIT [TRANSACTION]`).
@@ -1612,12 +1651,36 @@ pub enum PhysicalPlan {
         /// Optional pushed-down early-stop row limit.
         early_limit: Option<usize>,
     },
+    /// Deduplicated multi-label scan over live nodes carrying any label in `labels` (`:A|B`).
+    MultiLabelScan {
+        /// Variable bound to each scanned node.
+        var: String,
+        /// Disjunctive labels to scan.
+        labels: Vec<String>,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
+    },
     /// Direct lookup via a secondary `(label, property)` equality index.
     PropertyIndexSeek {
         /// Variable bound to each matching node.
         var: String,
         /// Indexed label.
         label: String,
+        /// Indexed property key.
+        property: String,
+        /// Constant equality target value (used when `value_param` is `None`).
+        value: PropertyValue,
+        /// Optional runtime `$parameter` name for schema-cached template plans.
+        value_param: Option<String>,
+        /// Optional pushed-down early-stop row limit.
+        early_limit: Option<usize>,
+    },
+    /// Deduplicated lookup across multiple indexed labels for `:A|B` disjunctions.
+    MultiPropertyIndexSeek {
+        /// Variable bound to each matching node.
+        var: String,
+        /// Indexed disjunctive labels.
+        labels: Vec<String>,
         /// Indexed property key.
         property: String,
         /// Constant equality target value (used when `value_param` is `None`).
@@ -1852,6 +1915,9 @@ pub enum PhysicalPlan {
     CreateIndexOp {
         /// Exact-match or ordered range index kind.
         kind: IndexKind,
+        /// Optional explicit index name.
+        #[serde(default)]
+        name: Option<String>,
         /// Node label to index.
         label: String,
         /// Property key to index.
@@ -1867,6 +1933,13 @@ pub enum PhysicalPlan {
         label: String,
         /// Property key whose index is dropped.
         property: String,
+        /// Whether `IF EXISTS` was supplied.
+        if_exists: bool,
+    },
+    /// Drops a named index (`DROP INDEX <name> [IF EXISTS]`).
+    DropNamedIndexOp {
+        /// Index name to drop.
+        name: String,
         /// Whether `IF EXISTS` was supplied.
         if_exists: bool,
     },
@@ -1910,7 +1983,7 @@ pub enum PhysicalPlan {
         /// Whether `subquery` imports variables from `input` via an initial `WITH`.
         correlated: bool,
     },
-    /// Executes a built-in procedure (`CALL algo.* / db.*`) per incoming row.
+    /// Executes a procedure (`CALL algo.* / db.* / apoc.* / custom.*`) per incoming row.
     CallProcedure {
         /// Upstream plan (`SingleRow` when standalone, or upstream rows when chained).
         input: Box<PhysicalPlan>,
@@ -1924,9 +1997,36 @@ pub enum PhysicalPlan {
         where_clause: Option<PlanExpr>,
         /// When `true` (final/standalone `CALL`), populates `row.projected` for output.
         project_output: bool,
+        /// Execution mode (`Read` vs `Write`) captured from the registry at plan time.
+        #[serde(default)]
+        mode: ProcedureMode,
+        /// Whether this procedure yields no columns (`ProcedureOutput::Void`).
+        #[serde(default)]
+        is_void: bool,
+        /// Whether this procedure opens/commits its own internal transactions (e.g. `apoc.periodic.iterate`).
+        #[serde(default)]
+        manages_own_tx: bool,
     },
     /// Introspects metadata via `GraphStore` (`SHOW INDEXES` / `CONSTRAINTS` / `LABELS` / `RELATIONSHIP TYPES`).
     ShowOp(ShowKind),
+    /// Lists active transactions (`SHOW TRANSACTIONS`).
+    ShowTransactionsOp {
+        /// Optional transaction ID filter expressions.
+        ids: Vec<PlanExpr>,
+        /// `(canonical_column, local_output_name)` pairs.
+        yield_columns: Vec<(String, String)>,
+        /// Optional `WHERE` predicate filtering yielded rows.
+        where_clause: Option<PlanExpr>,
+    },
+    /// Terminates active transactions (`TERMINATE TRANSACTIONS`).
+    TerminateTransactionsOp {
+        /// Target transaction ID expressions.
+        ids: Vec<PlanExpr>,
+        /// `(canonical_column, local_output_name)` pairs.
+        yield_columns: Vec<(String, String)>,
+        /// Optional `WHERE` predicate filtering yielded rows.
+        where_clause: Option<PlanExpr>,
+    },
     /// Begins an explicit ACID transaction via `GraphStore::begin_transaction`.
     BeginTransactionOp,
     /// Commits the active ACID transaction via `GraphStore::commit_transaction`.
@@ -2009,6 +2109,14 @@ impl PhysicalPlan {
                 let lim = format_limit_tag(*early_limit);
                 format!("LabelScan ({var}:{label}){lim}")
             }
+            Self::MultiLabelScan {
+                var,
+                labels,
+                early_limit,
+            } => {
+                let lim = format_limit_tag(*early_limit);
+                format!("MultiLabelScan ({var}:{}){lim}", labels.join("|"))
+            }
             Self::PropertyIndexSeek {
                 var,
                 label,
@@ -2022,6 +2130,22 @@ impl PhysicalPlan {
                     format!("PropertyIndexSeek ({var}:{label} {{{property} = ${pname}}}){lim}")
                 } else {
                     format!("PropertyIndexSeek ({var}:{label} {{{property} = {value}}}){lim}")
+                }
+            }
+            Self::MultiPropertyIndexSeek {
+                var,
+                labels,
+                property,
+                value,
+                value_param,
+                early_limit,
+            } => {
+                let lim = format_limit_tag(*early_limit);
+                let lspec = labels.join("|");
+                if let Some(pname) = value_param {
+                    format!("MultiPropertyIndexSeek ({var}:{lspec} {{{property} = ${pname}}}){lim}")
+                } else {
+                    format!("MultiPropertyIndexSeek ({var}:{lspec} {{{property} = {value}}}){lim}")
                 }
             }
             Self::PropertyIndexJoin {
@@ -2185,6 +2309,7 @@ impl PhysicalPlan {
             }
             Self::CreateIndexOp {
                 kind,
+                name,
                 label,
                 property,
                 if_not_exists,
@@ -2193,8 +2318,12 @@ impl PhysicalPlan {
                     IndexKind::Exact => "",
                     IndexKind::Range => " RANGE",
                 };
+                let name_tag = match name {
+                    Some(n) => format!(" {n}"),
+                    None => String::new(),
+                };
                 let ine = if *if_not_exists { " IF NOT EXISTS" } else { "" };
-                format!("CreateIndexOp{kind_tag}{ine} (:{label} {{{property}}})")
+                format!("CreateIndexOp{kind_tag}{name_tag}{ine} (:{label} {{{property}}})")
             }
             Self::DropIndexOp {
                 kind,
@@ -2208,6 +2337,10 @@ impl PhysicalPlan {
                 };
                 let ie = if *if_exists { " IF EXISTS" } else { "" };
                 format!("DropIndexOp{kind_tag}{ie} (:{label} {{{property}}})")
+            }
+            Self::DropNamedIndexOp { name, if_exists } => {
+                let ie = if *if_exists { " IF EXISTS" } else { "" };
+                format!("DropNamedIndexOp {name}{ie}")
             }
             Self::CreateConstraintOp {
                 label,
@@ -2244,7 +2377,10 @@ impl PhysicalPlan {
                 ..
             } => {
                 let args_s: Vec<String> = args.iter().map(ToString::to_string).collect();
-                let yields_s: Vec<&str> = yield_columns.iter().map(|(_, local)| local.as_str()).collect();
+                let yields_s: Vec<&str> = yield_columns
+                    .iter()
+                    .map(|(_, local)| local.as_str())
+                    .collect();
                 let filter_tag = format_filter_tag(where_clause.as_ref());
                 format!(
                     "CallProcedure {name}({}) YIELD [{}]{filter_tag}",
@@ -2258,6 +2394,14 @@ impl PhysicalPlan {
                 ShowKind::Labels => "ShowLabels".to_owned(),
                 ShowKind::RelationshipTypes => "ShowRelationshipTypes".to_owned(),
             },
+            Self::ShowTransactionsOp { yield_columns, .. } => {
+                let cols: Vec<&str> = yield_columns.iter().map(|(_, l)| l.as_str()).collect();
+                format!("ShowTransactionsOp [{}]", cols.join(", "))
+            }
+            Self::TerminateTransactionsOp { yield_columns, .. } => {
+                let cols: Vec<&str> = yield_columns.iter().map(|(_, l)| l.as_str()).collect();
+                format!("TerminateTransactionsOp [{}]", cols.join(", "))
+            }
             Self::BeginTransactionOp => "BeginTransaction".to_owned(),
             Self::CommitTransactionOp => "CommitTransaction".to_owned(),
             Self::RollbackTransactionOp => "RollbackTransaction".to_owned(),
@@ -2270,14 +2414,10 @@ impl PhysicalPlan {
                 aggregates,
                 ..
             } => {
-                let groups: Vec<String> = group_by
-                    .iter()
-                    .map(|(k, e)| format!("{k}={e}"))
-                    .collect();
-                let aggs: Vec<String> = aggregates
-                    .iter()
-                    .map(|(k, a)| format!("{k}={a}"))
-                    .collect();
+                let groups: Vec<String> =
+                    group_by.iter().map(|(k, e)| format!("{k}={e}")).collect();
+                let aggs: Vec<String> =
+                    aggregates.iter().map(|(k, a)| format!("{k}={a}")).collect();
                 format!(
                     "Aggregate group_by=[{}] aggs=[{}]",
                     groups.join(", "),
@@ -2322,13 +2462,18 @@ impl PhysicalPlan {
             | Self::Argument
             | Self::AllNodesScan { .. }
             | Self::LabelScan { .. }
+            | Self::MultiLabelScan { .. }
             | Self::PropertyIndexSeek { .. }
+            | Self::MultiPropertyIndexSeek { .. }
             | Self::PropertyRangeSeek { .. }
             | Self::CreateIndexOp { .. }
             | Self::DropIndexOp { .. }
+            | Self::DropNamedIndexOp { .. }
             | Self::CreateConstraintOp { .. }
             | Self::DropConstraintOp { .. }
             | Self::ShowOp(_)
+            | Self::ShowTransactionsOp { .. }
+            | Self::TerminateTransactionsOp { .. }
             | Self::BeginTransactionOp
             | Self::CommitTransactionOp
             | Self::RollbackTransactionOp => {}
@@ -2482,7 +2627,23 @@ impl Planner {
         logical: &LogicalPlan,
         params: &QueryParams,
     ) -> Result<PhysicalPlan> {
-        let mut ctx = PlanBuildContext::default();
+        self.plan_with_registry(
+            store,
+            logical,
+            params,
+            ProcedureRegistry::default_builtins(),
+        )
+    }
+
+    /// Compiles a `LogicalPlan` into an optimized `PhysicalPlan` using a custom [`ProcedureRegistry`].
+    pub fn plan_with_registry<S: GraphStore>(
+        &self,
+        store: &S,
+        logical: &LogicalPlan,
+        params: &QueryParams,
+        registry: &ProcedureRegistry,
+    ) -> Result<PhysicalPlan> {
+        let mut ctx = PlanBuildContext::new(registry);
         let (plan, _bound_vars) = self.plan_node(store, logical, None, params, &mut ctx)?;
         Ok(optimize_physical_plan_with_params(plan, params))
     }
@@ -2496,10 +2657,20 @@ impl Planner {
         store: &S,
         logical: &LogicalPlan,
     ) -> Result<Option<PhysicalPlan>> {
+        self.plan_template_with_registry(store, logical, ProcedureRegistry::default_builtins())
+    }
+
+    /// Compiles a parameter-independent [`PhysicalPlan`] template using a custom [`ProcedureRegistry`].
+    pub fn plan_template_with_registry<S: GraphStore>(
+        &self,
+        store: &S,
+        logical: &LogicalPlan,
+        registry: &ProcedureRegistry,
+    ) -> Result<Option<PhysicalPlan>> {
         let empty = QueryParams::new();
         let mut ctx = PlanBuildContext {
             template_mode: true,
-            ..PlanBuildContext::default()
+            ..PlanBuildContext::new(registry)
         };
         let (plan, _bound_vars) = self.plan_node(store, logical, None, &empty, &mut ctx)?;
         if ctx.template_blocked {
@@ -2517,7 +2688,7 @@ impl Planner {
         bound_vars: &BTreeSet<String>,
         params: &QueryParams,
     ) -> Result<PhysicalPlan> {
-        let mut ctx = PlanBuildContext::default();
+        let mut ctx = PlanBuildContext::new(ProcedureRegistry::default_builtins());
         let (plan, _) = self.plan_match_over(
             store,
             PhysicalPlan::Argument,
@@ -2534,17 +2705,18 @@ impl Planner {
     }
 
     /// Compiles a correlated or uncorrelated subquery expression (`EXISTS { ... }`,
-    /// `COUNT { ... }`, `COLLECT { ... }`) using the enclosing row's bound variables.
-    pub(crate) fn plan_subquery_expr<S: GraphStore>(
+    /// `COUNT { ... }`, `COLLECT { ... }`) using the enclosing row's bound variables and `registry`.
+    pub(crate) fn plan_subquery_expr_with_registry<S: GraphStore>(
         &self,
         store: &S,
         subquery: &LogicalPlan,
         bound_vars: &BTreeSet<String>,
         params: &QueryParams,
         limit_one: bool,
+        registry: &ProcedureRegistry,
     ) -> Result<PhysicalPlan> {
         let rewritten = replace_all_single_row_with_argument(subquery);
-        let mut ctx = PlanBuildContext::default();
+        let mut ctx = PlanBuildContext::new(registry);
         let (plan, _) = self.plan_node(store, &rewritten, Some(bound_vars), params, &mut ctx)?;
         let mut opt = optimize_physical_plan_with_params(plan, params);
         if limit_one {
@@ -2559,7 +2731,7 @@ impl Planner {
         logical: &LogicalPlan,
         arg_bound: Option<&BTreeSet<String>>,
         params: &QueryParams,
-        ctx: &mut PlanBuildContext,
+        ctx: &mut PlanBuildContext<'_>,
     ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
         match logical {
             LogicalPlan::SingleRow => Ok((PhysicalPlan::SingleRow, BTreeSet::new())),
@@ -2754,12 +2926,14 @@ impl Planner {
 
             LogicalPlan::CreateIndex {
                 kind,
+                name,
                 label,
                 property,
                 if_not_exists,
             } => Ok((
                 PhysicalPlan::CreateIndexOp {
                     kind: *kind,
+                    name: name.clone(),
                     label: label.clone(),
                     property: property.clone(),
                     if_not_exists: *if_not_exists,
@@ -2777,6 +2951,14 @@ impl Planner {
                     kind: *kind,
                     label: label.clone(),
                     property: property.clone(),
+                    if_exists: *if_exists,
+                },
+                BTreeSet::new(),
+            )),
+
+            LogicalPlan::DropNamedIndex { name, if_exists } => Ok((
+                PhysicalPlan::DropNamedIndexOp {
+                    name: name.clone(),
                     if_exists: *if_exists,
                 },
                 BTreeSet::new(),
@@ -2862,7 +3044,17 @@ impl Planner {
             } => {
                 let (input_plan, mut out_bound) =
                     self.plan_node(store, input, arg_bound, params, ctx)?;
-                let yield_columns = resolve_procedure_yields(name, yield_items, *yield_all)?;
+                let proc = ctx
+                    .registry
+                    .get_procedure(name)
+                    .ok_or_else(|| GraphError::Planning(format!("unknown procedure `{name}`")))?;
+                let output = proc.output();
+                let yield_columns = resolve_columns_yield(
+                    output.columns(),
+                    &format!("procedure `{name}`"),
+                    yield_items,
+                    *yield_all,
+                )?;
                 for (_, local) in &yield_columns {
                     out_bound.insert(local.clone());
                 }
@@ -2874,12 +3066,62 @@ impl Planner {
                         yield_columns,
                         where_clause: where_clause.clone(),
                         project_output: *project_output,
+                        mode: proc.mode(),
+                        is_void: output.is_void(),
+                        manages_own_tx: proc.manages_own_transactions(),
                     },
                     out_bound,
                 ))
             }
 
             LogicalPlan::Show(kind) => Ok((PhysicalPlan::ShowOp(*kind), BTreeSet::new())),
+            LogicalPlan::ShowTransactions {
+                ids,
+                yield_items,
+                yield_all,
+                where_clause,
+            } => {
+                const SCHEMA: &[&str] = &[
+                    "database",
+                    "transactionId",
+                    "currentQueryId",
+                    "status",
+                    "startTime",
+                    "currentQuery",
+                ];
+                let yield_columns =
+                    resolve_columns_yield(SCHEMA, "SHOW TRANSACTIONS", yield_items, *yield_all)?;
+                Ok((
+                    PhysicalPlan::ShowTransactionsOp {
+                        ids: ids.clone(),
+                        yield_columns,
+                        where_clause: where_clause.clone(),
+                    },
+                    BTreeSet::new(),
+                ))
+            }
+            LogicalPlan::TerminateTransactions {
+                ids,
+                yield_items,
+                yield_all,
+                where_clause,
+            } => {
+                const SCHEMA: &[&str] = &["transactionId", "username", "message"];
+                let yield_columns = resolve_columns_yield(
+                    SCHEMA,
+                    "TERMINATE TRANSACTIONS",
+                    yield_items,
+                    *yield_all,
+                )?;
+                Ok((
+                    PhysicalPlan::TerminateTransactionsOp {
+                        ids: ids.clone(),
+                        yield_columns,
+                        where_clause: where_clause.clone(),
+                    },
+                    BTreeSet::new(),
+                ))
+            }
             LogicalPlan::BeginTransaction => {
                 Ok((PhysicalPlan::BeginTransactionOp, BTreeSet::new()))
             }
@@ -2945,7 +3187,7 @@ impl Planner {
         subquery: &LogicalPlan,
         outer_bound: &BTreeSet<String>,
         params: &QueryParams,
-        ctx: &mut PlanBuildContext,
+        ctx: &mut PlanBuildContext<'_>,
     ) -> Result<(PhysicalPlan, Vec<String>, bool)> {
         if let LogicalPlan::Union { left, right, all } = subquery {
             let (left_plan, left_cols, left_corr) =
@@ -2994,7 +3236,7 @@ impl Planner {
         patterns: &[PatternSpec],
         where_predicate: Option<&PlanExpr>,
         params: &QueryParams,
-        ctx: &mut PlanBuildContext,
+        ctx: &mut PlanBuildContext<'_>,
     ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
         let mut current_plan = base_plan;
 
@@ -3243,6 +3485,7 @@ impl Planner {
                         &node_infos,
                         &anchor_var,
                         Some(&label),
+                        None,
                         &mut remaining_predicates,
                     );
                     let prev = std::mem::replace(&mut current_plan, PhysicalPlan::SingleRow);
@@ -3325,7 +3568,8 @@ impl Planner {
 
             // Iteratively expand all edges belonging to this connected component.
             loop {
-                let next_edge_idx = pick_next_edge(&edges, &comp_set, &sub_bound, &node_infos, store);
+                let next_edge_idx =
+                    pick_next_edge(&edges, &comp_set, &sub_bound, &node_infos, store);
                 let Some((edge_idx, expand_from_left)) = next_edge_idx else {
                     break;
                 };
@@ -3348,6 +3592,12 @@ impl Planner {
                 for l in &to_labels {
                     remove_redundant_has_label(&mut remaining_predicates, &to_var, l);
                 }
+                add_extra_label_disjunction_filters(
+                    &node_infos,
+                    &to_var,
+                    None,
+                    &mut remaining_predicates,
+                );
 
                 let rel_types = edges[edge_idx].rel_types.clone();
                 let edge_var = edges[edge_idx].edge_var.clone();
@@ -3363,7 +3613,8 @@ impl Planner {
                 }
 
                 // Fuse predicates that are newly evaluable right into Expand / VarLengthExpand!
-                let post_filter = extract_applicable_predicate(&sub_bound, &mut remaining_predicates);
+                let post_filter =
+                    extract_applicable_predicate(&sub_bound, &mut remaining_predicates);
 
                 subplan = match length {
                     None => PhysicalPlan::Expand {
@@ -3425,7 +3676,8 @@ impl Planner {
                 }
 
                 // Push down any predicates that newly reference path_var.
-                subplan = pushdown_applicable_filters(subplan, &sub_bound, &mut remaining_predicates);
+                subplan =
+                    pushdown_applicable_filters(subplan, &sub_bound, &mut remaining_predicates);
             }
 
             // Handle single-node path definitions `p = (a)` if any.
@@ -3456,8 +3708,11 @@ impl Planner {
                     right: Box::new(subplan),
                 };
                 bound_vars.extend(sub_bound);
-                current_plan =
-                    pushdown_applicable_filters(current_plan, &bound_vars, &mut remaining_predicates);
+                current_plan = pushdown_applicable_filters(
+                    current_plan,
+                    &bound_vars,
+                    &mut remaining_predicates,
+                );
             }
         }
 
@@ -3512,7 +3767,7 @@ impl Planner {
         where_clause: Option<&PlanExpr>,
         arg_bound: Option<&BTreeSet<String>>,
         params: &QueryParams,
-        ctx: &mut PlanBuildContext,
+        ctx: &mut PlanBuildContext<'_>,
     ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
         let (mut plan, bound_vars) = self.plan_node(store, input, arg_bound, params, ctx)?;
         let expanded_items = expand_wildcards(items, &bound_vars, "WITH")?;
@@ -3593,7 +3848,7 @@ impl Planner {
         limit: Option<&PlanExpr>,
         arg_bound: Option<&BTreeSet<String>>,
         params: &QueryParams,
-        ctx: &mut PlanBuildContext,
+        ctx: &mut PlanBuildContext<'_>,
     ) -> Result<(PhysicalPlan, BTreeSet<String>)> {
         let (mut plan, bound_vars) = self.plan_node(store, input, arg_bound, params, ctx)?;
         let expanded_items = expand_wildcards(items, &bound_vars, "RETURN")?;
@@ -3651,10 +3906,8 @@ fn expand_wildcards(
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         if matches!(item.expr, PlanExpr::Wildcard) {
-            let visible: Vec<&String> = bound_vars
-                .iter()
-                .filter(|v| !v.starts_with("__"))
-                .collect();
+            let visible: Vec<&String> =
+                bound_vars.iter().filter(|v| !v.starts_with("__")).collect();
             if visible.is_empty() {
                 return Err(GraphError::Planning(format!(
                     "{clause_name} * cannot be used when no variables are in scope"
@@ -3678,7 +3931,7 @@ fn build_aggregate_stage(
     plan: &mut PhysicalPlan,
     items: &[ReturnSpec],
     order_by: &[SortSpec],
-    ctx: &mut PlanBuildContext,
+    ctx: &mut PlanBuildContext<'_>,
 ) -> Result<(Vec<ReturnSpec>, Vec<SortSpec>)> {
     let mut group_by: Vec<(String, PlanExpr)> = Vec::new();
     let mut aggregates: Vec<(String, AggregateExpr)> = Vec::new();
@@ -3703,20 +3956,12 @@ fn build_aggregate_stage(
         }
     }
 
-    let aliases: BTreeSet<String> = items
-        .iter()
-        .filter_map(|i| i.alias.clone())
-        .collect();
+    let aliases: BTreeSet<String> = items.iter().filter_map(|i| i.alias.clone()).collect();
 
     let mut rewritten_sort = Vec::with_capacity(order_by.len());
     for s in order_by {
-        let expr = rewrite_sort_after_aggregate(
-            &s.expr,
-            &aliases,
-            &mut group_by,
-            &mut aggregates,
-            ctx,
-        )?;
+        let expr =
+            rewrite_sort_after_aggregate(&s.expr, &aliases, &mut group_by, &mut aggregates, ctx)?;
         rewritten_sort.push(SortSpec {
             expr,
             ascending: s.ascending,
@@ -3753,11 +3998,9 @@ fn starts_with_importing_with(plan: &LogicalPlan, outer_bound: &BTreeSet<String>
                         .referenced_vars()
                         .iter()
                         .any(|v| outer_bound.contains(v))
-            }) || where_clause.as_ref().is_some_and(|w| {
-                w.referenced_vars()
-                    .iter()
-                    .any(|v| outer_bound.contains(v))
-            })
+            }) || where_clause
+                .as_ref()
+                .is_some_and(|w| w.referenced_vars().iter().any(|v| outer_bound.contains(v)))
         }
         LogicalPlan::Match { input, .. }
         | LogicalPlan::OptionalMatch { input, .. }
@@ -3776,9 +4019,12 @@ fn starts_with_importing_with(plan: &LogicalPlan, outer_bound: &BTreeSet<String>
         | LogicalPlan::Argument
         | LogicalPlan::CreateIndex { .. }
         | LogicalPlan::DropIndex { .. }
+        | LogicalPlan::DropNamedIndex { .. }
         | LogicalPlan::CreateConstraint { .. }
         | LogicalPlan::DropConstraint { .. }
         | LogicalPlan::Show(_)
+        | LogicalPlan::ShowTransactions { .. }
+        | LogicalPlan::TerminateTransactions { .. }
         | LogicalPlan::BeginTransaction
         | LogicalPlan::CommitTransaction
         | LogicalPlan::RollbackTransaction
@@ -4275,6 +4521,9 @@ fn optimize_physical_plan_with_params(plan: PhysicalPlan, params: &QueryParams) 
             yield_columns,
             where_clause,
             project_output,
+            mode,
+            is_void,
+            manages_own_tx,
         } => PhysicalPlan::CallProcedure {
             input: Box::new(optimize_physical_plan_with_params(*input, params)),
             name,
@@ -4282,6 +4531,9 @@ fn optimize_physical_plan_with_params(plan: PhysicalPlan, params: &QueryParams) 
             yield_columns,
             where_clause,
             project_output,
+            mode,
+            is_void,
+            manages_own_tx,
         },
 
         PhysicalPlan::Project { input, items } => PhysicalPlan::Project {
@@ -4378,7 +4630,9 @@ fn try_push_early_limit(plan: &mut PhysicalPlan, needed: usize) {
         }
         PhysicalPlan::AllNodesScan { early_limit, .. }
         | PhysicalPlan::LabelScan { early_limit, .. }
+        | PhysicalPlan::MultiLabelScan { early_limit, .. }
         | PhysicalPlan::PropertyIndexSeek { early_limit, .. }
+        | PhysicalPlan::MultiPropertyIndexSeek { early_limit, .. }
         | PhysicalPlan::PropertyRangeSeek { early_limit, .. }
         | PhysicalPlan::PropertyIndexJoin { early_limit, .. }
         | PhysicalPlan::Filter { early_limit, .. }
@@ -4400,12 +4654,15 @@ fn try_push_early_limit(plan: &mut PhysicalPlan, needed: usize) {
         | PhysicalPlan::DeleteOp { .. }
         | PhysicalPlan::CreateIndexOp { .. }
         | PhysicalPlan::DropIndexOp { .. }
+        | PhysicalPlan::DropNamedIndexOp { .. }
         | PhysicalPlan::CreateConstraintOp { .. }
         | PhysicalPlan::DropConstraintOp { .. }
         | PhysicalPlan::ForeachOp { .. }
         | PhysicalPlan::CallSubquery { .. }
         | PhysicalPlan::CallProcedure { .. }
         | PhysicalPlan::ShowOp(_)
+        | PhysicalPlan::ShowTransactionsOp { .. }
+        | PhysicalPlan::TerminateTransactionsOp { .. }
         | PhysicalPlan::BeginTransactionOp
         | PhysicalPlan::CommitTransactionOp
         | PhysicalPlan::RollbackTransactionOp
@@ -4419,20 +4676,26 @@ fn try_push_early_limit(plan: &mut PhysicalPlan, needed: usize) {
 
 pub(crate) fn physical_output_columns(plan: &PhysicalPlan) -> Vec<String> {
     match plan {
-        PhysicalPlan::Project { items, .. } => items.iter().map(|i| i.output_name.clone()).collect(),
+        PhysicalPlan::Project { items, .. } => {
+            items.iter().map(|i| i.output_name.clone()).collect()
+        }
         PhysicalPlan::ShowOp(ShowKind::Indexes) => vec!["label".to_owned(), "property".to_owned()],
-        PhysicalPlan::ShowOp(ShowKind::Constraints) => vec![
-            "label".to_owned(),
-            "property".to_owned(),
-            "type".to_owned(),
-        ],
+        PhysicalPlan::ShowOp(ShowKind::Constraints) => {
+            vec!["label".to_owned(), "property".to_owned(), "type".to_owned()]
+        }
         PhysicalPlan::ShowOp(ShowKind::Labels) => vec!["label".to_owned(), "count".to_owned()],
         PhysicalPlan::ShowOp(ShowKind::RelationshipTypes) => {
             vec!["relationshipType".to_owned(), "count".to_owned()]
         }
+        PhysicalPlan::ShowTransactionsOp { yield_columns, .. }
+        | PhysicalPlan::TerminateTransactionsOp { yield_columns, .. } => yield_columns
+            .iter()
+            .map(|(_, local)| local.clone())
+            .collect(),
         PhysicalPlan::CallProcedure {
             yield_columns,
             project_output: true,
+            is_void: false,
             ..
         } => yield_columns
             .iter()
@@ -4464,17 +4727,30 @@ fn collect_pattern_defined_vars(pat: &PatternSpec, out: &mut BTreeSet<String>) {
     }
 }
 
-#[derive(Debug, Default)]
-struct PlanBuildContext {
+#[derive(Debug)]
+struct PlanBuildContext<'a> {
     anon_node_seq: usize,
     anon_edge_seq: usize,
     agg_seq: usize,
     grp_seq: usize,
     template_mode: bool,
     template_blocked: bool,
+    registry: &'a ProcedureRegistry,
 }
 
-impl PlanBuildContext {
+impl<'a> PlanBuildContext<'a> {
+    fn new(registry: &'a ProcedureRegistry) -> Self {
+        Self {
+            anon_node_seq: 0,
+            anon_edge_seq: 0,
+            agg_seq: 0,
+            grp_seq: 0,
+            template_mode: false,
+            template_blocked: false,
+            registry,
+        }
+    }
+
     fn next_anon_node(&mut self) -> String {
         let id = self.anon_node_seq;
         self.anon_node_seq += 1;
@@ -4503,6 +4779,7 @@ impl PlanBuildContext {
 #[derive(Debug, Default)]
 struct PlannedNodeInfo {
     labels: Vec<String>,
+    label_disjunctions: Vec<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -4549,6 +4826,13 @@ enum AnchorScan {
         value_param: Option<String>,
         consumed_pred_idx: Option<usize>,
     },
+    MultiPropertyIndexSeek {
+        labels: Vec<String>,
+        property: String,
+        value: PropertyValue,
+        value_param: Option<String>,
+        consumed_pred_idx: Option<usize>,
+    },
     PropertyRangeSeek {
         label: String,
         property: String,
@@ -4558,6 +4842,9 @@ enum AnchorScan {
     },
     LabelScan {
         label: String,
+    },
+    MultiLabelScan {
+        labels: Vec<String>,
     },
     AllNodesScan,
 }
@@ -4600,6 +4887,11 @@ fn register_node_info(
     for label in &spec.labels {
         if !info.labels.iter().any(|l| l == label) {
             info.labels.push(label.clone());
+        }
+    }
+    for group in &spec.label_disjunctions {
+        if !group.is_empty() && !info.label_disjunctions.iter().any(|g| g == group) {
+            info.label_disjunctions.push(group.clone());
         }
     }
     for (prop_key, prop_expr) in &spec.properties {
@@ -4714,10 +5006,44 @@ fn materialize_anchor_scan(
                 }
             }
             remove_redundant_has_label(remaining_predicates, anchor_var, &label);
-            add_extra_label_filters(node_infos, anchor_var, Some(&label), remaining_predicates);
+            add_extra_label_filters(
+                node_infos,
+                anchor_var,
+                Some(&label),
+                None,
+                remaining_predicates,
+            );
             PhysicalPlan::PropertyIndexSeek {
                 var: anchor_var.to_owned(),
                 label,
+                property,
+                value,
+                value_param,
+                early_limit: None,
+            }
+        }
+        AnchorScan::MultiPropertyIndexSeek {
+            labels,
+            property,
+            value,
+            value_param,
+            consumed_pred_idx,
+        } => {
+            if let Some(idx) = consumed_pred_idx {
+                if idx < remaining_predicates.len() {
+                    remaining_predicates.remove(idx);
+                }
+            }
+            add_extra_label_filters(
+                node_infos,
+                anchor_var,
+                None,
+                Some(&labels),
+                remaining_predicates,
+            );
+            PhysicalPlan::MultiPropertyIndexSeek {
+                var: anchor_var.to_owned(),
+                labels,
                 property,
                 value,
                 value_param,
@@ -4740,7 +5066,13 @@ fn materialize_anchor_scan(
                 });
             }
             remove_redundant_has_label(remaining_predicates, anchor_var, &label);
-            add_extra_label_filters(node_infos, anchor_var, Some(&label), remaining_predicates);
+            add_extra_label_filters(
+                node_infos,
+                anchor_var,
+                Some(&label),
+                None,
+                remaining_predicates,
+            );
             PhysicalPlan::PropertyRangeSeek {
                 var: anchor_var.to_owned(),
                 label,
@@ -4752,17 +5084,40 @@ fn materialize_anchor_scan(
         }
         AnchorScan::LabelScan { label } => {
             remove_redundant_has_label(remaining_predicates, anchor_var, &label);
-            add_extra_label_filters(node_infos, anchor_var, Some(&label), remaining_predicates);
+            add_extra_label_filters(
+                node_infos,
+                anchor_var,
+                Some(&label),
+                None,
+                remaining_predicates,
+            );
             PhysicalPlan::LabelScan {
                 var: anchor_var.to_owned(),
                 label,
                 early_limit: None,
             }
         }
-        AnchorScan::AllNodesScan => PhysicalPlan::AllNodesScan {
-            var: anchor_var.to_owned(),
-            early_limit: None,
-        },
+        AnchorScan::MultiLabelScan { labels } => {
+            add_extra_label_filters(
+                node_infos,
+                anchor_var,
+                None,
+                Some(&labels),
+                remaining_predicates,
+            );
+            PhysicalPlan::MultiLabelScan {
+                var: anchor_var.to_owned(),
+                labels,
+                early_limit: None,
+            }
+        }
+        AnchorScan::AllNodesScan => {
+            add_extra_label_filters(node_infos, anchor_var, None, None, remaining_predicates);
+            PhysicalPlan::AllNodesScan {
+                var: anchor_var.to_owned(),
+                early_limit: None,
+            }
+        }
     }
 }
 
@@ -4780,23 +5135,24 @@ fn extract_var_prop_dynamic_eq<'a>(
         return None;
     };
 
-    let check = |prop_side: &'a PlanExpr, val_side: &'a PlanExpr| -> Option<(&'a str, &'a PlanExpr)> {
-        let PlanExpr::Property { expr: target, key } = prop_side else {
-            return None;
+    let check =
+        |prop_side: &'a PlanExpr, val_side: &'a PlanExpr| -> Option<(&'a str, &'a PlanExpr)> {
+            let PlanExpr::Property { expr: target, key } = prop_side else {
+                return None;
+            };
+            let PlanExpr::Variable(var) = target.as_ref() else {
+                return None;
+            };
+            if var != target_var {
+                return None;
+            }
+            let refs = val_side.referenced_vars();
+            if !refs.is_empty() && refs.iter().all(|rv| bound_vars.contains(rv)) {
+                Some((key.as_str(), val_side))
+            } else {
+                None
+            }
         };
-        let PlanExpr::Variable(var) = target.as_ref() else {
-            return None;
-        };
-        if var != target_var {
-            return None;
-        }
-        let refs = val_side.referenced_vars();
-        if !refs.is_empty() && refs.iter().all(|rv| bound_vars.contains(rv)) {
-            Some((key.as_str(), val_side))
-        } else {
-            None
-        }
-    };
 
     check(left.as_ref(), right.as_ref()).or_else(|| check(right.as_ref(), left.as_ref()))
 }
@@ -4901,7 +5257,8 @@ fn extract_var_prop_range<'a>(
     if matches!(op, PlanBinaryOp::StartsWith) {
         if let PlanExpr::Property { expr: target, key } = left.as_ref() {
             if let PlanExpr::Variable(var) = target.as_ref() {
-                if let Some(PropertyValue::String(prefix)) = right.try_eval_const_with_params(params)
+                if let Some(PropertyValue::String(prefix)) =
+                    right.try_eval_const_with_params(params)
                 {
                     let upper = match next_string_prefix(&prefix) {
                         Some(next) => RangeBound::Excluded(PropertyValue::String(next)),
@@ -5068,14 +5425,24 @@ fn extract_var_prop_eq_or_param<'a>(
         (left.as_ref(), right.as_ref())
     {
         if let PlanExpr::Variable(var) = target.as_ref() {
-            return Some((var.as_str(), key.as_str(), PropertyValue::Null, Some(pname.clone())));
+            return Some((
+                var.as_str(),
+                key.as_str(),
+                PropertyValue::Null,
+                Some(pname.clone()),
+            ));
         }
     }
     if let (PlanExpr::Parameter(pname), PlanExpr::Property { expr: target, key }) =
         (left.as_ref(), right.as_ref())
     {
         if let PlanExpr::Variable(var) = target.as_ref() {
-            return Some((var.as_str(), key.as_str(), PropertyValue::Null, Some(pname.clone())));
+            return Some((
+                var.as_str(),
+                key.as_str(),
+                PropertyValue::Null,
+                Some(pname.clone()),
+            ));
         }
     }
     None
@@ -5192,6 +5559,63 @@ fn estimate_anchor<S: GraphStore>(
         };
     }
 
+    // Tier 0 (disjunctive): Multi-label property index seek when every label in a disjunction
+    // group carries a matching equality index (`(n:A|B {prop: val})`).
+    if labels.is_empty() {
+        struct BestMultiSeek {
+            total_count: usize,
+            labels: Vec<String>,
+            property: String,
+            value: PropertyValue,
+            value_param: Option<String>,
+            pred_idx: usize,
+        }
+        let disjunctions = node_infos
+            .get(var)
+            .map(|i| i.label_disjunctions.as_slice())
+            .unwrap_or(&[]);
+        let mut best_multi_seek: Option<BestMultiSeek> = None;
+        for group in disjunctions {
+            if group.is_empty() {
+                continue;
+            }
+            let total_count: usize = group.iter().map(|l| store.label_count(l)).sum();
+            for (pred_idx, key, val, pname) in &eq_preds {
+                if group.iter().all(|l| store.has_property_index(l, key)) {
+                    let replace = match &best_multi_seek {
+                        None => true,
+                        Some(best) => total_count < best.total_count,
+                    };
+                    if replace {
+                        best_multi_seek = Some(BestMultiSeek {
+                            total_count,
+                            labels: group.clone(),
+                            property: (*key).to_owned(),
+                            value: val.clone(),
+                            value_param: pname.clone(),
+                            pred_idx: *pred_idx,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(best) = best_multi_seek {
+            return AnchorCandidate {
+                var: var.to_owned(),
+                scan: AnchorScan::MultiPropertyIndexSeek {
+                    labels: best.labels,
+                    property: best.property,
+                    value: best.value,
+                    value_param: best.value_param,
+                    consumed_pred_idx: Some(best.pred_idx),
+                },
+                tier: 0,
+                cardinality: best.total_count.min(1),
+                has_eq_filter: true,
+            };
+        }
+    }
+
     // Tier 1: Ordered range index seek (`PropertyRangeSeek`) combining `>`, `>=`, `<`, `<=`,
     // `STARTS WITH`, and `=` (when no exact index exists) per `(property, domain)`.
     if !labels.is_empty() {
@@ -5294,6 +5718,26 @@ fn estimate_anchor<S: GraphStore>(
         };
     }
 
+    // Tier 2b: Smallest disjunctive label scan (`MultiLabelScan` for `:A|B`).
+    if let Some(disjunctions) = node_infos.get(var).map(|i| i.label_disjunctions.as_slice()) {
+        if let Some((best_group, best_count)) = disjunctions
+            .iter()
+            .filter(|g| !g.is_empty())
+            .map(|g| (g, g.iter().map(|l| store.label_count(l)).sum::<usize>()))
+            .min_by_key(|(_, count)| *count)
+        {
+            return AnchorCandidate {
+                var: var.to_owned(),
+                scan: AnchorScan::MultiLabelScan {
+                    labels: best_group.clone(),
+                },
+                tier: 2,
+                cardinality: best_count,
+                has_eq_filter,
+            };
+        }
+    }
+
     // Tier 3: Full store scan (`AllNodesScan`).
     AnchorCandidate {
         var: var.to_owned(),
@@ -5314,14 +5758,8 @@ fn select_best_anchor<S: GraphStore>(
 ) -> AnchorCandidate {
     let mut best: Option<AnchorCandidate> = None;
     for var in comp_nodes {
-        let candidate = estimate_anchor(
-            store,
-            var,
-            node_infos,
-            predicates,
-            params,
-            allow_param_seek,
-        );
+        let candidate =
+            estimate_anchor(store, var, node_infos, predicates, params, allow_param_seek);
         let is_better = match &best {
             None => true,
             Some(current) => candidate.rank_key() < current.rank_key(),
@@ -5356,6 +5794,7 @@ fn add_extra_label_filters(
     node_infos: &BTreeMap<String, PlannedNodeInfo>,
     var: &str,
     already_enforced: Option<&str>,
+    already_enforced_disjunction: Option<&[String]>,
     predicates: &mut Vec<PlanExpr>,
 ) {
     if let Some(info) = node_infos.get(var) {
@@ -5369,6 +5808,37 @@ fn add_extra_label_filters(
             };
             if !predicates.iter().any(|p| p == &has_label_expr) {
                 predicates.push(has_label_expr);
+            }
+        }
+    }
+    add_extra_label_disjunction_filters(node_infos, var, already_enforced_disjunction, predicates);
+}
+
+fn add_extra_label_disjunction_filters(
+    node_infos: &BTreeMap<String, PlannedNodeInfo>,
+    var: &str,
+    already_enforced_disjunction: Option<&[String]>,
+    predicates: &mut Vec<PlanExpr>,
+) {
+    let Some(info) = node_infos.get(var) else {
+        return;
+    };
+    for group in &info.label_disjunctions {
+        if group.is_empty() || already_enforced_disjunction == Some(group.as_slice()) {
+            continue;
+        }
+        let mut iter = group.iter().map(|label| PlanExpr::HasLabel {
+            expr: Box::new(PlanExpr::Variable(var.to_owned())),
+            label: label.clone(),
+        });
+        if let Some(first) = iter.next() {
+            let or_expr = iter.fold(first, |acc, next| PlanExpr::Binary {
+                left: Box::new(acc),
+                op: PlanBinaryOp::Or,
+                right: Box::new(next),
+            });
+            if !predicates.iter().any(|p| p == &or_expr) {
+                predicates.push(or_expr);
             }
         }
     }
@@ -5440,12 +5910,7 @@ fn pick_next_edge<S: GraphStore>(
         let not_cycle_close = u8::from(!both_bound);
         let target_card = node_infos
             .get(target_var)
-            .and_then(|info| {
-                info.labels
-                    .iter()
-                    .map(|l| store.label_count(l))
-                    .min()
-            })
+            .and_then(|info| info.labels.iter().map(|l| store.label_count(l)).min())
             .unwrap_or_else(|| store.node_count());
 
         let score = (is_var_len, not_cycle_close, target_card);
@@ -5503,7 +5968,7 @@ fn validate_merge_pattern(pat: &PatternSpec) -> Result<()> {
 fn find_or_insert_group_key(
     group_by: &mut Vec<(String, PlanExpr)>,
     expr: &PlanExpr,
-    ctx: &mut PlanBuildContext,
+    ctx: &mut PlanBuildContext<'_>,
 ) -> String {
     if let Some((existing_name, _)) = group_by.iter().find(|(_, e)| e == expr) {
         return existing_name.clone();
@@ -5516,7 +5981,7 @@ fn find_or_insert_group_key(
 fn find_or_insert_aggregate(
     aggregates: &mut Vec<(String, AggregateExpr)>,
     agg: AggregateExpr,
-    ctx: &mut PlanBuildContext,
+    ctx: &mut PlanBuildContext<'_>,
 ) -> String {
     if let Some((existing_name, _)) = aggregates.iter().find(|(_, a)| a == &agg) {
         return existing_name.clone();
@@ -5530,7 +5995,7 @@ fn rewrite_aggregate_expr(
     expr: &PlanExpr,
     group_by: &mut Vec<(String, PlanExpr)>,
     aggregates: &mut Vec<(String, AggregateExpr)>,
-    ctx: &mut PlanBuildContext,
+    ctx: &mut PlanBuildContext<'_>,
 ) -> Result<PlanExpr> {
     match expr {
         PlanExpr::CountStar => {
@@ -5740,7 +6205,9 @@ fn rewrite_aggregate_expr(
             kind: *kind,
             variable: variable.clone(),
             list: Box::new(rewrite_aggregate_expr(list, group_by, aggregates, ctx)?),
-            predicate: Box::new(rewrite_aggregate_expr(predicate, group_by, aggregates, ctx)?),
+            predicate: Box::new(rewrite_aggregate_expr(
+                predicate, group_by, aggregates, ctx,
+            )?),
         }),
         PlanExpr::Reduce(red) => Ok(PlanExpr::Reduce(Box::new(PlanReduceExpr {
             accumulator: red.accumulator.clone(),
@@ -5772,9 +6239,9 @@ fn rewrite_aggregate_expr(
                 items: rewritten,
             })
         }
-        PlanExpr::ExistsExpr(inner) => Ok(PlanExpr::ExistsExpr(Box::new(
-            rewrite_aggregate_expr(inner, group_by, aggregates, ctx)?,
-        ))),
+        PlanExpr::ExistsExpr(inner) => Ok(PlanExpr::ExistsExpr(Box::new(rewrite_aggregate_expr(
+            inner, group_by, aggregates, ctx,
+        )?))),
         PlanExpr::FunctionCall {
             name,
             distinct,
@@ -5814,7 +6281,7 @@ fn rewrite_sort_after_aggregate(
     aliases: &BTreeSet<String>,
     group_by: &mut Vec<(String, PlanExpr)>,
     aggregates: &mut Vec<(String, AggregateExpr)>,
-    ctx: &mut PlanBuildContext,
+    ctx: &mut PlanBuildContext<'_>,
 ) -> Result<PlanExpr> {
     if let PlanExpr::Variable(name) = expr {
         if aliases.contains(name) {

@@ -72,18 +72,9 @@ fn cypher_transaction_rollback_reverts_dml_and_ddl_with_zero_wal_bytes() {
         &mut store,
         "MATCH (a:User {name: 'Alice'}) SET a.age = 99, a:VIP",
     ));
-    ok(engine.execute(
-        &mut store,
-        "MATCH (b:User {name: 'Bob'}) DETACH DELETE b",
-    ));
-    ok(engine.execute(
-        &mut store,
-        "CREATE INDEX FOR (u:User) ON (u.name)",
-    ));
-    ok(engine.execute(
-        &mut store,
-        "CREATE RANGE INDEX FOR (u:User) ON (u.age)",
-    ));
+    ok(engine.execute(&mut store, "MATCH (b:User {name: 'Bob'}) DETACH DELETE b"));
+    ok(engine.execute(&mut store, "CREATE INDEX FOR (u:User) ON (u.name)"));
+    ok(engine.execute(&mut store, "CREATE RANGE INDEX FOR (u:User) ON (u.age)"));
     ok(engine.execute(
         &mut store,
         "DROP CONSTRAINT FOR (u:User) REQUIRE u.email IS UNIQUE",
@@ -134,10 +125,7 @@ fn cypher_transaction_rollback_reverts_dml_and_ddl_with_zero_wal_bytes() {
     ));
     assert_eq!(
         res.rows,
-        vec![
-            vec![EvalValue::from("Alice")],
-            vec![EvalValue::from("Bob")],
-        ]
+        vec![vec![EvalValue::from("Alice")], vec![EvalValue::from("Bob")],]
     );
     assert!(!reopened.has_property_index("User", "name"));
     assert!(!reopened.has_range_index("User", "age"));
@@ -162,14 +150,8 @@ fn cypher_transaction_commit_persists_dml_and_ddl_across_wal_reopen() {
         &mut store,
         "MATCH (d:Doc {id: 1}) SET d.title = 'Rust Graph DB'",
     ));
-    ok(engine.execute(
-        &mut store,
-        "CREATE INDEX FOR (d:Doc) ON (d.title)",
-    ));
-    ok(engine.execute(
-        &mut store,
-        "CREATE RANGE INDEX FOR (d:Doc) ON (d.id)",
-    ));
+    ok(engine.execute(&mut store, "CREATE INDEX FOR (d:Doc) ON (d.title)"));
+    ok(engine.execute(&mut store, "CREATE RANGE INDEX FOR (d:Doc) ON (d.id)"));
     ok(engine.execute(
         &mut store,
         "CREATE CONSTRAINT FOR (d:Doc) REQUIRE d.id IS UNIQUE",
@@ -324,7 +306,12 @@ fn vector_similarity_functions_exact_null_zero_and_errors() {
         "RETURN cosineSimilarity($q, [1, 1]) AS sim, dotProduct($q, [5, 9]) AS dp",
         &params,
     ));
-    assert_approx(&param_res.rows[0][0], std::f64::consts::FRAC_1_SQRT_2, 1e-12, "param sim");
+    assert_approx(
+        &param_res.rows[0][0],
+        std::f64::consts::FRAC_1_SQRT_2,
+        1e-12,
+        "param sim",
+    );
     assert_approx(&param_res.rows[0][1], 5.0, 1e-12, "param dp");
 
     // Error cases: dimension mismatch, empty list, non-numeric elements, non-list.
@@ -398,7 +385,12 @@ fn algo_knn_cosine_euclidean_params_null_label_where_and_graph_chaining() {
     assert_eq!(euc_res.rows[0][0], EvalValue::from("Alpha"));
     assert_approx(&euc_res.rows[0][1], 0.0, 1e-12, "Alpha euc");
     assert_eq!(euc_res.rows[1][0], EvalValue::from("Beta"));
-    assert_approx(&euc_res.rows[1][1], (0.01_f64 + 0.01_f64).sqrt(), 1e-12, "Beta euc");
+    assert_approx(
+        &euc_res.rows[1][1],
+        (0.01_f64 + 0.01_f64).sqrt(),
+        1e-12,
+        "Beta euc",
+    );
 
     // 3. $query parameter + label = null (scans all labels, so External [0.99, 0.01, 0] ranks #2!).
     let mut params = QueryParams::new();
@@ -437,11 +429,11 @@ fn algo_knn_cosine_euclidean_params_null_label_where_and_graph_chaining() {
     assert_eq!(hybrid_res.rows[1][1], EvalValue::from("AuthorB"));
 
     // 5. Standalone CALL without RETURN works directly.
-    let standalone = ok(engine.execute(
-        &mut store,
-        "CALL algo.knn('Doc', 'emb', [1, 0, 0], 1)",
-    ));
-    assert_eq!(standalone.columns, vec!["node".to_owned(), "score".to_owned()]);
+    let standalone = ok(engine.execute(&mut store, "CALL algo.knn('Doc', 'emb', [1, 0, 0], 1)"));
+    assert_eq!(
+        standalone.columns,
+        vec!["node".to_owned(), "score".to_owned()]
+    );
     assert_eq!(standalone.rows.len(), 1);
 
     // 6. Error handling: unknown metric, non-positive k, invalid queryVector.
@@ -539,7 +531,8 @@ fn property_index_join_plans_and_executes_unwind_edge_batch_and_delete() {
             ]),
         );
 
-        let explain_text = ok(engine.explain_with_params(&store, edge_cypher, &edge_params)).explain();
+        let explain_text =
+            ok(engine.explain_with_params(&store, edge_cypher, &edge_params)).explain();
         assert!(
             explain_text.contains("PropertyIndexJoin"),
             "expected PropertyIndexJoin in plan:\n{explain_text}"
@@ -728,9 +721,15 @@ fn phase9_unwind_param_elem_and_null_semantics() {
     params.insert(
         "rows".to_owned(),
         PropertyValue::List(vec![
-            PropertyValue::List(vec![PropertyValue::Int(10), PropertyValue::String("a".into())]),
+            PropertyValue::List(vec![
+                PropertyValue::Int(10),
+                PropertyValue::String("a".into()),
+            ]),
             PropertyValue::Null,
-            PropertyValue::List(vec![PropertyValue::Int(10), PropertyValue::String("a".into())]),
+            PropertyValue::List(vec![
+                PropertyValue::Int(10),
+                PropertyValue::String("a".into()),
+            ]),
         ]),
     );
 
@@ -768,7 +767,10 @@ fn phase9_unwind_param_elem_and_null_semantics() {
         "UNWIND $rows AS r WITH r WHERE r IS NULL RETURN r.x AS prop, r:Person AS lbl",
         &params,
     ));
-    assert_eq!(prop_null.rows, vec![vec![EvalValue::null(), EvalValue::null()]]);
+    assert_eq!(
+        prop_null.rows,
+        vec![vec![EvalValue::null(), EvalValue::null()]]
+    );
 
     let prop_err = engine.execute_with_params(&mut store, "UNWIND $rows AS r RETURN r.x", &params);
     assert!(matches!(prop_err, Err(GraphError::TypeError(_))));
@@ -781,7 +783,10 @@ fn phase9_unwind_param_elem_and_null_semantics() {
         "UNWIND $rows AS r RETURN count(r) AS c, count(DISTINCT r) AS dc",
         &params,
     ));
-    assert_eq!(agg.rows, vec![vec![EvalValue::from(2_i64), EvalValue::from(1_i64)]]);
+    assert_eq!(
+        agg.rows,
+        vec![vec![EvalValue::from(2_i64), EvalValue::from(1_i64)]]
+    );
 }
 
 #[test]
@@ -801,8 +806,14 @@ fn phase9_streaming_create_op_batches_and_constraint_rollback() {
     node_params.insert(
         "rows".to_owned(),
         PropertyValue::List(vec![
-            PropertyValue::List(vec![PropertyValue::Int(1), PropertyValue::String("Ada".into())]),
-            PropertyValue::List(vec![PropertyValue::Int(2), PropertyValue::String("Lin".into())]),
+            PropertyValue::List(vec![
+                PropertyValue::Int(1),
+                PropertyValue::String("Ada".into()),
+            ]),
+            PropertyValue::List(vec![
+                PropertyValue::Int(2),
+                PropertyValue::String("Lin".into()),
+            ]),
         ]),
     );
     let node_res = ok(engine.execute_with_params(
@@ -834,8 +845,14 @@ fn phase9_streaming_create_op_batches_and_constraint_rollback() {
     bad_params.insert(
         "rows".to_owned(),
         PropertyValue::List(vec![
-            PropertyValue::List(vec![PropertyValue::Int(3), PropertyValue::String("New".into())]),
-            PropertyValue::List(vec![PropertyValue::Int(1), PropertyValue::String("Dup".into())]),
+            PropertyValue::List(vec![
+                PropertyValue::Int(3),
+                PropertyValue::String("New".into()),
+            ]),
+            PropertyValue::List(vec![
+                PropertyValue::Int(1),
+                PropertyValue::String("Dup".into()),
+            ]),
         ]),
     );
     let err = engine.execute_with_params(
@@ -886,11 +903,14 @@ fn phase9_plan_template_reuse_and_schema_version_invalidation() {
     let r_null = ok(engine.execute_prepared_plan(&mut store, &prepared, &plan, &p_null));
     assert!(r_null.rows.is_empty());
 
-    let missing_err = engine.execute_prepared_plan(&mut store, &prepared, &plan, &QueryParams::new());
+    let missing_err =
+        engine.execute_prepared_plan(&mut store, &prepared, &plan, &QueryParams::new());
     assert!(matches!(missing_err, Err(GraphError::Execution(_))));
 
     // MERGE template reuse across different $uid values.
-    let merge_prep = ok(engine.prepare("MERGE (p:Person {uid: $id}) ON CREATE SET p.name = 'New' RETURN p.name"));
+    let merge_prep =
+        ok(engine
+            .prepare("MERGE (p:Person {uid: $id}) ON CREATE SET p.name = 'New' RETURN p.name"));
     let merge_plan = match ok(engine.plan_template(&store, &merge_prep)) {
         Some(p) => p,
         None => panic!("expected templateable MERGE plan"),

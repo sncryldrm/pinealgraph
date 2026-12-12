@@ -125,8 +125,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         (Neo4jStatus::NotRequested, BTreeMap::new())
     };
 
-    let mut records =
-        run_all_scenarios(&workload_cfg, &small_graph, &large_graph, &neo4j_metrics)?;
+    let mut records = run_all_scenarios(&workload_cfg, &small_graph, &large_graph, &neo4j_metrics)?;
     if cli.compare_docker_http {
         attach_rust_http_metrics(&mut records, &rust_http_metrics);
     }

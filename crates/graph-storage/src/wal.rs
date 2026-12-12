@@ -54,6 +54,9 @@ const TAG_CREATE_RANGE_INDEX: u8 = 19;
 const TAG_DROP_RANGE_INDEX: u8 = 20;
 const TAG_CREATE_UNIQUE_CONSTRAINT: u8 = 21;
 const TAG_DROP_UNIQUE_CONSTRAINT: u8 = 22;
+const TAG_CREATE_NAMED_PROPERTY_INDEX: u8 = 23;
+const TAG_CREATE_NAMED_RANGE_INDEX: u8 = 24;
+const TAG_DROP_NAMED_INDEX: u8 = 25;
 
 // PropertyValue binary type tags.
 const VAL_NULL: u8 = 0;
@@ -222,6 +225,29 @@ pub enum WalRecord {
         label: String,
         /// Constrained property key.
         key: String,
+    },
+    /// Registers a named secondary equality property index for `(label, key)`.
+    CreateNamedPropertyIndex {
+        /// Index name.
+        name: String,
+        /// Indexed node label.
+        label: String,
+        /// Indexed property key.
+        key: String,
+    },
+    /// Registers a named ordered range index for `(label, key)`.
+    CreateNamedRangeIndex {
+        /// Index name.
+        name: String,
+        /// Indexed node label.
+        label: String,
+        /// Indexed property key.
+        key: String,
+    },
+    /// Drops a named property or range index by `name`.
+    DropNamedIndex {
+        /// Index name.
+        name: String,
     },
 }
 
@@ -657,6 +683,41 @@ impl WalWriter {
         self.write_encoded_frame()
     }
 
+    pub(crate) fn append_create_named_property_index(
+        &mut self,
+        name: &str,
+        label: &str,
+        key: &str,
+    ) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_CREATE_NAMED_PROPERTY_INDEX);
+        encode_str(&mut self.encode_buf, name)?;
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
+    pub(crate) fn append_create_named_range_index(
+        &mut self,
+        name: &str,
+        label: &str,
+        key: &str,
+    ) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_CREATE_NAMED_RANGE_INDEX);
+        encode_str(&mut self.encode_buf, name)?;
+        encode_str(&mut self.encode_buf, label)?;
+        encode_str(&mut self.encode_buf, key)?;
+        self.write_encoded_frame()
+    }
+
+    pub(crate) fn append_drop_named_index(&mut self, name: &str) -> Result<()> {
+        self.encode_buf.clear();
+        encode_u8(&mut self.encode_buf, TAG_DROP_NAMED_INDEX);
+        encode_str(&mut self.encode_buf, name)?;
+        self.write_encoded_frame()
+    }
+
     /// Writes a contiguous run of live node references into one or more WAL frames during
     /// compaction without cloning `Node` payloads, automatically chunking large runs.
     pub(crate) fn append_compacted_nodes(&mut self, nodes: &[&Node]) -> Result<()> {
@@ -966,6 +1027,22 @@ pub fn encode_record(record: &WalRecord, buf: &mut Vec<u8>) -> Result<()> {
             encode_str(buf, label)?;
             encode_str(buf, key)?;
         }
+        WalRecord::CreateNamedPropertyIndex { name, label, key } => {
+            encode_u8(buf, TAG_CREATE_NAMED_PROPERTY_INDEX);
+            encode_str(buf, name)?;
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
+        WalRecord::CreateNamedRangeIndex { name, label, key } => {
+            encode_u8(buf, TAG_CREATE_NAMED_RANGE_INDEX);
+            encode_str(buf, name)?;
+            encode_str(buf, label)?;
+            encode_str(buf, key)?;
+        }
+        WalRecord::DropNamedIndex { name } => {
+            encode_u8(buf, TAG_DROP_NAMED_INDEX);
+            encode_str(buf, name)?;
+        }
     }
     Ok(())
 }
@@ -1126,6 +1203,22 @@ pub fn decode_record(payload: &[u8], frame_offset: u64) -> Result<WalRecord> {
             let label = dec.read_string()?;
             let key = dec.read_string()?;
             WalRecord::DropUniqueConstraint { label, key }
+        }
+        TAG_CREATE_NAMED_PROPERTY_INDEX => {
+            let name = dec.read_string()?;
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::CreateNamedPropertyIndex { name, label, key }
+        }
+        TAG_CREATE_NAMED_RANGE_INDEX => {
+            let name = dec.read_string()?;
+            let label = dec.read_string()?;
+            let key = dec.read_string()?;
+            WalRecord::CreateNamedRangeIndex { name, label, key }
+        }
+        TAG_DROP_NAMED_INDEX => {
+            let name = dec.read_string()?;
+            WalRecord::DropNamedIndex { name }
         }
         other => {
             return Err(GraphError::WalCorruption {
@@ -1318,9 +1411,9 @@ impl<'a> Decoder<'a> {
 
     fn read_property_value(&mut self, depth: usize) -> Result<PropertyValue> {
         if depth > MAX_LIST_DEPTH {
-            return Err(self.corruption(format!(
-                "nested list depth exceeds limit {MAX_LIST_DEPTH}"
-            )));
+            return Err(
+                self.corruption(format!("nested list depth exceeds limit {MAX_LIST_DEPTH}"))
+            );
         }
         let tag = self.read_u8()?;
         match tag {
@@ -1381,7 +1474,10 @@ mod tests {
             "list_v".to_owned(),
             PropertyValue::List(vec![
                 PropertyValue::Int(1),
-                PropertyValue::List(vec![PropertyValue::from("nested"), PropertyValue::Bool(false)]),
+                PropertyValue::List(vec![
+                    PropertyValue::from("nested"),
+                    PropertyValue::Bool(false),
+                ]),
             ]),
         );
 
@@ -1393,7 +1489,11 @@ mod tests {
             },
             WalRecord::CreateNodesBatch {
                 nodes: vec![
-                    (NodeId::new(1), vec!["Person".to_owned()], PropertyMap::new()),
+                    (
+                        NodeId::new(1),
+                        vec!["Person".to_owned()],
+                        PropertyMap::new(),
+                    ),
                     (NodeId::new(2), vec!["Company".to_owned()], props.clone()),
                 ],
             },
@@ -1453,15 +1553,9 @@ mod tests {
                 id: EdgeId::new(0),
                 key: "since".to_owned(),
             },
-            WalRecord::DeleteEdge {
-                id: EdgeId::new(1),
-            },
-            WalRecord::DeleteNode {
-                id: NodeId::new(2),
-            },
-            WalRecord::DetachDeleteNode {
-                id: NodeId::new(0),
-            },
+            WalRecord::DeleteEdge { id: EdgeId::new(1) },
+            WalRecord::DeleteNode { id: NodeId::new(2) },
+            WalRecord::DetachDeleteNode { id: NodeId::new(0) },
             WalRecord::CreatePropertyIndex {
                 label: "Person".to_owned(),
                 key: "email".to_owned(),
@@ -1489,6 +1583,19 @@ mod tests {
             WalRecord::DropUniqueConstraint {
                 label: "Person".to_owned(),
                 key: "email".to_owned(),
+            },
+            WalRecord::CreateNamedPropertyIndex {
+                name: "idx_switch_mrid".to_owned(),
+                label: "Switch".to_owned(),
+                key: "mrid".to_owned(),
+            },
+            WalRecord::CreateNamedRangeIndex {
+                name: "idx_switch_voltage".to_owned(),
+                label: "Switch".to_owned(),
+                key: "voltage".to_owned(),
+            },
+            WalRecord::DropNamedIndex {
+                name: "idx_switch_mrid".to_owned(),
             },
         ];
 
@@ -1554,13 +1661,14 @@ mod tests {
     #[test]
     fn decode_rejects_unknown_tag_and_trailing_bytes() {
         let err = decode_record(&[255], 12);
-        assert!(matches!(err, Err(GraphError::WalCorruption { offset: 12, .. })));
+        assert!(matches!(
+            err,
+            Err(GraphError::WalCorruption { offset: 12, .. })
+        ));
 
         let mut buf = Vec::new();
         ok_or_fail(encode_record(
-            &WalRecord::DeleteNode {
-                id: NodeId::new(5),
-            },
+            &WalRecord::DeleteNode { id: NodeId::new(5) },
             &mut buf,
         ));
         buf.push(0xAA);

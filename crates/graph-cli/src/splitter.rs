@@ -570,7 +570,9 @@ mod tests {
         assert!(!is_incomplete_match_prefix(
             "PROFILE MATCH (n:Person) RETURN n"
         ));
-        assert!(!is_incomplete_match_prefix("MATCH (n:Person) REMOVE n.temp"));
+        assert!(!is_incomplete_match_prefix(
+            "MATCH (n:Person) REMOVE n.temp"
+        ));
         assert!(!is_incomplete_match_prefix("INVALID CYPHER"));
     }
 
@@ -613,7 +615,8 @@ mod tests {
 
     #[test]
     fn tracks_brace_depth_and_incomplete_phase6_prefixes() {
-        let open_sub = analyze_buffer("MATCH (p:Person) WHERE EXISTS {\n  MATCH (p)-[:KNOWS]->(f);");
+        let open_sub =
+            analyze_buffer("MATCH (p:Person) WHERE EXISTS {\n  MATCH (p)-[:KNOWS]->(f);");
         assert_eq!(open_sub.brace_depth, 1);
         assert!(open_sub.needs_continuation());
         assert!(!open_sub.ends_with_semicolon);
@@ -660,9 +663,7 @@ mod tests {
         assert!(!is_incomplete_statement_prefix(
             "CALL { MATCH (p:Person) RETURN p } RETURN p.name"
         ));
-        assert!(!is_incomplete_statement_prefix(
-            "CALL { CREATE (x:Audit) }"
-        ));
+        assert!(!is_incomplete_statement_prefix("CALL { CREATE (x:Audit) }"));
 
         // CREATE / DROP [RANGE] INDEX
         assert!(is_incomplete_statement_prefix("CREATE RANGE"));
@@ -676,7 +677,9 @@ mod tests {
         assert!(!is_incomplete_statement_prefix(
             "CREATE RANGE INDEX FOR (p:Person) ON (p.age)"
         ));
-        assert!(is_incomplete_statement_prefix("CREATE INDEX FOR (p:Person)"));
+        assert!(is_incomplete_statement_prefix(
+            "CREATE INDEX FOR (p:Person)"
+        ));
         assert!(!is_incomplete_statement_prefix(
             "CREATE INDEX FOR (p:Person) ON (p.uid)"
         ));

@@ -10,6 +10,7 @@ graph-core = { workspace = true }
 graph-cypher = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 graph-storage = { workspace = true }

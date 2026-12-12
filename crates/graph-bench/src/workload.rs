@@ -206,7 +206,11 @@ impl SyntheticGraph {
         for idx in 0..node_count {
             let age = rng.gen_range(18_i64..=77_i64);
             let city_idx = rng.gen_range(0..CITIES.len());
-            let city = CITIES.get(city_idx).copied().unwrap_or("Istanbul").to_owned();
+            let city = CITIES
+                .get(city_idx)
+                .copied()
+                .unwrap_or("Istanbul")
+                .to_owned();
             let score = (rng.gen_range(0_u32..=10_000_u32) as f64) / 100.0;
             nodes.push(PersonSpec {
                 uid: idx as i64,
@@ -314,7 +318,8 @@ impl SyntheticGraph {
 
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for edge in &self.edges {
-            if let (Ok(src), Ok(dst)) = (usize::try_from(edge.src_uid), usize::try_from(edge.dst_uid))
+            if let (Ok(src), Ok(dst)) =
+                (usize::try_from(edge.src_uid), usize::try_from(edge.dst_uid))
             {
                 if let Some(neighbors) = adj.get_mut(src) {
                     if dst < n {
@@ -368,7 +373,9 @@ impl SyntheticGraph {
                         continue;
                     }
                     seen_stamp[nxt] = stamp;
-                    if nxt != src && is_anchor[nxt] && anchor_by_depth[next_depth as usize].is_none()
+                    if nxt != src
+                        && is_anchor[nxt]
+                        && anchor_by_depth[next_depth as usize].is_none()
                     {
                         anchor_by_depth[next_depth as usize] = Some(nxt);
                     }
@@ -405,7 +412,8 @@ impl SyntheticGraph {
 
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for edge in &self.edges {
-            if let (Ok(src), Ok(dst)) = (usize::try_from(edge.src_uid), usize::try_from(edge.dst_uid))
+            if let (Ok(src), Ok(dst)) =
+                (usize::try_from(edge.src_uid), usize::try_from(edge.dst_uid))
             {
                 if let Some(neighbors) = adj.get_mut(src) {
                     if dst < n {

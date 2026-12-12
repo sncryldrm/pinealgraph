@@ -205,7 +205,9 @@ impl RustHttpClient {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
                 let text = r.into_string().unwrap_or_default();
-                return Err(format!("HTTP {code} from rust-graph-db /api/health: {text}"));
+                return Err(format!(
+                    "HTTP {code} from rust-graph-db /api/health: {text}"
+                ));
             }
             Err(ureq::Error::Transport(err)) => {
                 return Err(format!(
@@ -334,10 +336,7 @@ impl RustHttpClient {
 
     /// Creates supporting exact and range indexes matching Neo4j 5 CE's benchmark setup.
     pub fn ensure_indexes(&self) -> Result<(), String> {
-        self.execute(
-            "CREATE INDEX IF NOT EXISTS FOR (p:Person) ON (p.uid)",
-            None,
-        )?;
+        self.execute("CREATE INDEX IF NOT EXISTS FOR (p:Person) ON (p.uid)", None)?;
         self.execute(
             "CREATE INDEX IF NOT EXISTS FOR (p:Person) ON (p.city)",
             None,
@@ -636,10 +635,7 @@ impl RustHttpClient {
         // 15. REDUCE + Map Projection
         if let Some(&anchor) = small_graph.anchor_uids.first() {
             for _ in 0..query_warm {
-                self.execute(
-                    REDUCE_MAP_PROJECTION_QUERY,
-                    Some(json!({ "uid": anchor })),
-                )?;
+                self.execute(REDUCE_MAP_PROJECTION_QUERY, Some(json!({ "uid": anchor })))?;
             }
         }
         let mut rmp_col = LatencyCollector::with_capacity(config.query_samples);

@@ -587,7 +587,12 @@ impl PropertyIndex {
     ///
     /// Returns `None` if no index exists for `(label, key)`.
     /// Returns `Some((slice, needs_exact_verify))` if an index exists.
-    pub(crate) fn lookup(&self, label: &str, key: &str, value: &PropertyValue) -> Option<(&[NodeId], bool)> {
+    pub(crate) fn lookup(
+        &self,
+        label: &str,
+        key: &str,
+        value: &PropertyValue,
+    ) -> Option<(&[NodeId], bool)> {
         let buckets = self.by_label.get(label)?.get(key)?;
         let Some(idx_key) = IndexKey::from_property_value(value) else {
             return Some((&[], false));
@@ -770,7 +775,9 @@ fn is_empty_bound_range<T: Ord + ?Sized>(lower: Bound<&T>, upper: Bound<&T>) -> 
 /// Converts a numeric `PropertyValue` bound into a safe `BTreeMap<OrderedF64, _>` bound plus an
 /// optional boundary key that requires exact `PropertyValue::partial_cmp_cypher` re-verification
 /// (only needed for `Int(i)` with `|i| >= 2^53` where distinct `i64` values share an `f64` bucket).
-fn numeric_btree_bound(bound: Bound<&PropertyValue>) -> Option<(Bound<OrderedF64>, Option<OrderedF64>)> {
+fn numeric_btree_bound(
+    bound: Bound<&PropertyValue>,
+) -> Option<(Bound<OrderedF64>, Option<OrderedF64>)> {
     match bound {
         Bound::Unbounded => Some((Bound::Unbounded, None)),
         Bound::Included(PropertyValue::Float(f)) => {
@@ -1296,10 +1303,7 @@ mod tests {
             IndexKey::from_property_value(&PropertyValue::Float(0.0)),
             IndexKey::from_property_value(&PropertyValue::Float(-0.0))
         );
-        assert_eq!(
-            IndexKey::from_property_value(&PropertyValue::Null),
-            None
-        );
+        assert_eq!(IndexKey::from_property_value(&PropertyValue::Null), None);
         assert_eq!(
             IndexKey::from_property_value(&PropertyValue::Float(f64::NAN)),
             None
@@ -1420,8 +1424,10 @@ mod tests {
         assert!(empty_hits.is_empty());
 
         // Unbounded..Unbounded signals fallback.
-        assert!(!domain.for_each_in_range(Bound::Unbounded, Bound::Unbounded, |_, _| {
-            ControlFlow::Continue(())
-        }));
+        assert!(
+            !domain.for_each_in_range(Bound::Unbounded, Bound::Unbounded, |_, _| {
+                ControlFlow::Continue(())
+            })
+        );
     }
 }

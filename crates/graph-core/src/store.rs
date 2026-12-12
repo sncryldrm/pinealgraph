@@ -141,6 +141,31 @@ pub trait GraphStore {
         Vec::new()
     }
 
+    /// Registers a named secondary equality index for `(label, key)`.
+    fn create_named_property_index(&mut self, _name: &str, label: &str, key: &str) -> Result<()> {
+        self.create_property_index(label, key)
+    }
+
+    /// Registers a named ordered range index for `(label, key)`.
+    fn create_named_range_index(&mut self, _name: &str, label: &str, key: &str) -> Result<()> {
+        self.create_range_index(label, key)
+    }
+
+    /// Drops an equality or range index by its registered `name`, returning `true` if it existed.
+    fn drop_index_by_name(&mut self, _name: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Returns `true` if a named index with `name` is currently registered.
+    fn has_named_index(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Lists all named indexes as `(name, kind, label, property_key)` tuples sorted by name.
+    fn list_named_indexes(&self) -> Vec<(String, String, String, String)> {
+        Vec::new()
+    }
+
     /// Returns `true` if an ordered range index exists for `(label, key)`.
     fn has_range_index(&self, _label: &str, _key: &str) -> bool {
         false
@@ -191,7 +216,10 @@ pub trait GraphStore {
                     Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
                 ),
                 Bound::Excluded(v) => {
-                    matches!(prop.partial_cmp_cypher(v), Some(std::cmp::Ordering::Greater))
+                    matches!(
+                        prop.partial_cmp_cypher(v),
+                        Some(std::cmp::Ordering::Greater)
+                    )
                 }
             };
             if !lower_ok {
@@ -413,5 +441,336 @@ pub trait GraphStore {
         Err(GraphError::TransactionError(
             "no active transaction".to_owned(),
         ))
+    }
+}
+
+impl<T: GraphStore + ?Sized> GraphStore for &mut T {
+    #[inline]
+    fn get_node(&self, id: NodeId) -> Option<&Node> {
+        (**self).get_node(id)
+    }
+
+    #[inline]
+    fn get_edge(&self, id: EdgeId) -> Option<&Edge> {
+        (**self).get_edge(id)
+    }
+
+    #[inline]
+    fn node_count(&self) -> usize {
+        (**self).node_count()
+    }
+
+    #[inline]
+    fn edge_count(&self) -> usize {
+        (**self).edge_count()
+    }
+
+    #[inline]
+    fn label_count(&self, label: &str) -> usize {
+        (**self).label_count(label)
+    }
+
+    #[inline]
+    fn degree(&self, node: NodeId, direction: Direction) -> usize {
+        (**self).degree(node, direction)
+    }
+
+    #[inline]
+    fn all_node_ids(&self) -> Vec<NodeId> {
+        (**self).all_node_ids()
+    }
+
+    #[inline]
+    fn all_edge_ids(&self) -> Vec<EdgeId> {
+        (**self).all_edge_ids()
+    }
+
+    #[inline]
+    fn nodes_by_label(&self, label: &str) -> Vec<NodeId> {
+        (**self).nodes_by_label(label)
+    }
+
+    #[inline]
+    fn neighbors(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        rel_type: Option<&str>,
+    ) -> Vec<AdjEntry> {
+        (**self).neighbors(node, direction, rel_type)
+    }
+
+    #[inline]
+    fn for_each_node_id(&self, f: &mut dyn FnMut(NodeId) -> ControlFlow<()>) {
+        (**self).for_each_node_id(f)
+    }
+
+    #[inline]
+    fn for_each_node_with_label(&self, label: &str, f: &mut dyn FnMut(NodeId) -> ControlFlow<()>) {
+        (**self).for_each_node_with_label(label, f)
+    }
+
+    #[inline]
+    fn for_each_neighbor(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        rel_type: Option<&str>,
+        f: &mut dyn FnMut(AdjEntry) -> ControlFlow<()>,
+    ) {
+        (**self).for_each_neighbor(node, direction, rel_type, f)
+    }
+
+    #[inline]
+    fn has_property_index(&self, label: &str, key: &str) -> bool {
+        (**self).has_property_index(label, key)
+    }
+
+    #[inline]
+    fn create_property_index(&mut self, label: &str, key: &str) -> Result<()> {
+        (**self).create_property_index(label, key)
+    }
+
+    #[inline]
+    fn drop_property_index(&mut self, label: &str, key: &str) -> Result<bool> {
+        (**self).drop_property_index(label, key)
+    }
+
+    #[inline]
+    fn list_labels(&self) -> Vec<(String, usize)> {
+        (**self).list_labels()
+    }
+
+    #[inline]
+    fn list_rel_types(&self) -> Vec<(String, usize)> {
+        (**self).list_rel_types()
+    }
+
+    #[inline]
+    fn list_property_indexes(&self) -> Vec<(String, String)> {
+        (**self).list_property_indexes()
+    }
+
+    #[inline]
+    fn create_named_property_index(&mut self, name: &str, label: &str, key: &str) -> Result<()> {
+        (**self).create_named_property_index(name, label, key)
+    }
+
+    #[inline]
+    fn create_named_range_index(&mut self, name: &str, label: &str, key: &str) -> Result<()> {
+        (**self).create_named_range_index(name, label, key)
+    }
+
+    #[inline]
+    fn drop_index_by_name(&mut self, name: &str) -> Result<bool> {
+        (**self).drop_index_by_name(name)
+    }
+
+    #[inline]
+    fn has_named_index(&self, name: &str) -> bool {
+        (**self).has_named_index(name)
+    }
+
+    #[inline]
+    fn list_named_indexes(&self) -> Vec<(String, String, String, String)> {
+        (**self).list_named_indexes()
+    }
+
+    #[inline]
+    fn has_range_index(&self, label: &str, key: &str) -> bool {
+        (**self).has_range_index(label, key)
+    }
+
+    #[inline]
+    fn create_range_index(&mut self, label: &str, key: &str) -> Result<()> {
+        (**self).create_range_index(label, key)
+    }
+
+    #[inline]
+    fn drop_range_index(&mut self, label: &str, key: &str) -> Result<bool> {
+        (**self).drop_range_index(label, key)
+    }
+
+    #[inline]
+    fn list_range_indexes(&self) -> Vec<(String, String)> {
+        (**self).list_range_indexes()
+    }
+
+    #[inline]
+    fn for_each_node_by_property_range(
+        &self,
+        label: &str,
+        key: &str,
+        lower: Bound<&PropertyValue>,
+        upper: Bound<&PropertyValue>,
+        f: &mut dyn FnMut(NodeId) -> ControlFlow<()>,
+    ) {
+        (**self).for_each_node_by_property_range(label, key, lower, upper, f)
+    }
+
+    #[inline]
+    fn has_unique_constraint(&self, label: &str, key: &str) -> bool {
+        (**self).has_unique_constraint(label, key)
+    }
+
+    #[inline]
+    fn create_unique_constraint(&mut self, label: &str, key: &str) -> Result<()> {
+        (**self).create_unique_constraint(label, key)
+    }
+
+    #[inline]
+    fn drop_unique_constraint(&mut self, label: &str, key: &str) -> Result<bool> {
+        (**self).drop_unique_constraint(label, key)
+    }
+
+    #[inline]
+    fn list_unique_constraints(&self) -> Vec<(String, String)> {
+        (**self).list_unique_constraints()
+    }
+
+    #[inline]
+    fn for_each_node_by_property(
+        &self,
+        label: &str,
+        key: &str,
+        value: &PropertyValue,
+        f: &mut dyn FnMut(NodeId) -> ControlFlow<()>,
+    ) {
+        (**self).for_each_node_by_property(label, key, value, f)
+    }
+
+    #[inline]
+    fn create_node(&mut self, labels: Vec<String>, properties: PropertyMap) -> Result<NodeId> {
+        (**self).create_node(labels, properties)
+    }
+
+    #[inline]
+    fn create_nodes_batch(
+        &mut self,
+        nodes: Vec<(Vec<String>, PropertyMap)>,
+    ) -> Result<Vec<NodeId>> {
+        (**self).create_nodes_batch(nodes)
+    }
+
+    #[inline]
+    fn create_edge(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        rel_type: String,
+        properties: PropertyMap,
+    ) -> Result<EdgeId> {
+        (**self).create_edge(src, dst, rel_type, properties)
+    }
+
+    #[inline]
+    fn create_edges_batch(
+        &mut self,
+        edges: Vec<(NodeId, NodeId, String, PropertyMap)>,
+    ) -> Result<Vec<EdgeId>> {
+        (**self).create_edges_batch(edges)
+    }
+
+    #[inline]
+    fn set_node_property(&mut self, id: NodeId, key: String, value: PropertyValue) -> Result<()> {
+        (**self).set_node_property(id, key, value)
+    }
+
+    #[inline]
+    fn set_node_properties(
+        &mut self,
+        id: NodeId,
+        updates: Vec<(String, PropertyValue)>,
+    ) -> Result<()> {
+        (**self).set_node_properties(id, updates)
+    }
+
+    #[inline]
+    fn remove_node_property(&mut self, id: NodeId, key: &str) -> Result<()> {
+        (**self).remove_node_property(id, key)
+    }
+
+    #[inline]
+    fn add_node_label(&mut self, id: NodeId, label: String) -> Result<()> {
+        (**self).add_node_label(id, label)
+    }
+
+    #[inline]
+    fn remove_node_label(&mut self, id: NodeId, label: &str) -> Result<()> {
+        (**self).remove_node_label(id, label)
+    }
+
+    #[inline]
+    fn set_edge_property(&mut self, id: EdgeId, key: String, value: PropertyValue) -> Result<()> {
+        (**self).set_edge_property(id, key, value)
+    }
+
+    #[inline]
+    fn set_edge_properties(
+        &mut self,
+        id: EdgeId,
+        updates: Vec<(String, PropertyValue)>,
+    ) -> Result<()> {
+        (**self).set_edge_properties(id, updates)
+    }
+
+    #[inline]
+    fn remove_edge_property(&mut self, id: EdgeId, key: &str) -> Result<()> {
+        (**self).remove_edge_property(id, key)
+    }
+
+    #[inline]
+    fn delete_edge(&mut self, id: EdgeId) -> Result<()> {
+        (**self).delete_edge(id)
+    }
+
+    #[inline]
+    fn delete_node(&mut self, id: NodeId) -> Result<()> {
+        (**self).delete_node(id)
+    }
+
+    #[inline]
+    fn detach_delete_node(&mut self, id: NodeId) -> Result<()> {
+        (**self).detach_delete_node(id)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<()> {
+        (**self).flush()
+    }
+
+    #[inline]
+    fn compact_wal(&mut self) -> Result<CompactionStats> {
+        (**self).compact_wal()
+    }
+
+    #[inline]
+    fn schema_version(&self) -> u64 {
+        (**self).schema_version()
+    }
+
+    #[inline]
+    fn is_wal_enabled(&self) -> bool {
+        (**self).is_wal_enabled()
+    }
+
+    #[inline]
+    fn in_transaction(&self) -> bool {
+        (**self).in_transaction()
+    }
+
+    #[inline]
+    fn begin_transaction(&mut self) -> Result<()> {
+        (**self).begin_transaction()
+    }
+
+    #[inline]
+    fn commit_transaction(&mut self) -> Result<()> {
+        (**self).commit_transaction()
+    }
+
+    #[inline]
+    fn rollback_transaction(&mut self) -> Result<()> {
+        (**self).rollback_transaction()
     }
 }

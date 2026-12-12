@@ -187,6 +187,10 @@ pub enum TokenKind {
     Rollback,
     /// `TRANSACTION`
     Transaction,
+    /// `TRANSACTIONS`
+    Transactions,
+    /// `TERMINATE`
+    Terminate,
 
     // --- Identifiers, parameters & literals ---
     /// Unquoted or backtick-escaped identifier.
@@ -340,6 +344,8 @@ impl TokenKind {
                 | Self::Commit
                 | Self::Rollback
                 | Self::Transaction
+                | Self::Transactions
+                | Self::Terminate
         )
     }
 }
@@ -419,6 +425,8 @@ impl fmt::Display for TokenKind {
             Self::Commit => write!(f, "COMMIT"),
             Self::Rollback => write!(f, "ROLLBACK"),
             Self::Transaction => write!(f, "TRANSACTION"),
+            Self::Transactions => write!(f, "TRANSACTIONS"),
+            Self::Terminate => write!(f, "TERMINATE"),
             Self::Ident(name) => write!(f, "identifier '{name}'"),
             Self::Param(name) => write!(f, "parameter '${name}'"),
             Self::Int(v) => write!(f, "integer '{v}'"),
@@ -1116,6 +1124,10 @@ fn match_keyword(text: &str) -> Option<TokenKind> {
         Some(TokenKind::Rollback)
     } else if text.eq_ignore_ascii_case("TRANSACTION") {
         Some(TokenKind::Transaction)
+    } else if text.eq_ignore_ascii_case("TRANSACTIONS") {
+        Some(TokenKind::Transactions)
+    } else if text.eq_ignore_ascii_case("TERMINATE") {
+        Some(TokenKind::Terminate)
     } else {
         None
     }

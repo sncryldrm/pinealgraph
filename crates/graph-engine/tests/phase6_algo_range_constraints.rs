@@ -116,7 +116,12 @@ impl GraphStore for CountingStore {
         self.inner.nodes_by_label(label)
     }
 
-    fn neighbors(&self, node: NodeId, direction: Direction, rel_type: Option<&str>) -> Vec<AdjEntry> {
+    fn neighbors(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        rel_type: Option<&str>,
+    ) -> Vec<AdjEntry> {
         self.inner.neighbors(node, direction, rel_type)
     }
 
@@ -294,7 +299,8 @@ fn property_range_seek_optimization_params_starts_with_and_visit_counts() {
         ok(store.create_node(vec!["Person".to_owned()], props));
     }
 
-    let range_query = "MATCH (p:Person) WHERE p.age >= 55 AND p.age <= 58 RETURN p.age ORDER BY p.age";
+    let range_query =
+        "MATCH (p:Person) WHERE p.age >= 55 AND p.age <= 58 RETURN p.age ORDER BY p.age";
 
     // 1. Before range index: LabelScan visits all 400 nodes.
     let plan_before = ok(engine.explain(&store, range_query)).explain();
@@ -384,7 +390,8 @@ fn property_range_seek_optimization_params_starts_with_and_visit_counts() {
     let mut params = QueryParams::new();
     params.insert("lo".to_owned(), PropertyValue::Int(100));
     params.insert("hi".to_owned(), PropertyValue::Int(102));
-    let param_q = "MATCH (p:Person) WHERE p.age >= $lo AND p.age <= $hi RETURN p.age ORDER BY p.age";
+    let param_q =
+        "MATCH (p:Person) WHERE p.age >= $lo AND p.age <= $hi RETURN p.age ORDER BY p.age";
     let param_plan = ok(engine.explain_with_params(&store, param_q, &params)).explain();
     assert!(
         param_plan.contains("PropertyRangeSeek (p:Person {age in [100..=102]})"),

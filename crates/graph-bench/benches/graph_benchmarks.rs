@@ -51,7 +51,12 @@ fn bench_writes(c: &mut Criterion) {
     group.throughput(Throughput::Elements(graph_10k.nodes.len() as u64));
     group.bench_function("batch_nodes_10k", |b| {
         b.iter_batched(
-            || (InMemoryGraphStore::new_in_memory(), graph_10k.to_node_batch()),
+            || {
+                (
+                    InMemoryGraphStore::new_in_memory(),
+                    graph_10k.to_node_batch(),
+                )
+            },
             |(mut store, batch)| {
                 let ids = match store.create_nodes_batch(batch) {
                     Ok(ids) => ids,
@@ -524,13 +529,11 @@ fn bench_wal_durability(c: &mut Criterion) {
             Err(err) => panic!("tempdir failed: {err}"),
         };
         let path = dir.path().join("single_buffered.wal");
-        let mut store = match InMemoryGraphStore::open(StorageConfig::persistent(
-            &path,
-            SyncMode::Buffered,
-        )) {
-            Ok(s) => s,
-            Err(err) => panic!("open buffered WAL failed: {err}"),
-        };
+        let mut store =
+            match InMemoryGraphStore::open(StorageConfig::persistent(&path, SyncMode::Buffered)) {
+                Ok(s) => s,
+                Err(err) => panic!("open buffered WAL failed: {err}"),
+            };
         let mut idx = 0_usize;
         b.iter(|| {
             let (labels, props) =

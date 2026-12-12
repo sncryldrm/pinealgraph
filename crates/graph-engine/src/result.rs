@@ -350,6 +350,20 @@ fn cmp_eval_prop_lists(a: &[EvalValue], b: &[PropertyValue]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
+impl From<Vec<EvalValue>> for EvalValue {
+    #[inline]
+    fn from(items: Vec<EvalValue>) -> Self {
+        Self::from_list(items)
+    }
+}
+
+impl From<Vec<PropertyValue>> for EvalValue {
+    #[inline]
+    fn from(items: Vec<PropertyValue>) -> Self {
+        Self::Scalar(PropertyValue::List(items))
+    }
+}
+
 impl From<BTreeMap<String, EvalValue>> for EvalValue {
     #[inline]
     fn from(map: BTreeMap<String, EvalValue>) -> Self {
@@ -413,10 +427,7 @@ impl From<&str> for EvalValue {
     }
 }
 
-fn format_property_map(
-    f: &mut fmt::Formatter<'_>,
-    props: &graph_core::PropertyMap,
-) -> fmt::Result {
+fn format_property_map(f: &mut fmt::Formatter<'_>, props: &graph_core::PropertyMap) -> fmt::Result {
     write!(f, "{{")?;
     for (idx, (k, v)) in props.iter().enumerate() {
         if idx > 0 {
@@ -560,7 +571,149 @@ impl ExecutionStats {
 }
 
 /// Named query parameter bindings passed into parameterized Cypher queries (`$name`).
-pub type QueryParams = BTreeMap<String, PropertyValue>;
+///
+/// Supports scalars, lists, nested maps (`$batch: [{...}]`), nodes, and relationships.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct QueryParams(BTreeMap<String, EvalValue>);
+
+impl QueryParams {
+    /// Creates an empty parameter map.
+    #[inline]
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// Inserts or replaces a parameter value, accepting any type convertible to [`EvalValue`]
+    /// (including [`PropertyValue`], primitives, `Vec<EvalValue>`, or `BTreeMap<String, EvalValue>`).
+    #[inline]
+    pub fn insert(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<EvalValue>,
+    ) -> Option<EvalValue> {
+        self.0.insert(key.into(), value.into())
+    }
+
+    /// Returns a reference to the bound parameter value for `key`, if present.
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&EvalValue> {
+        self.0.get(key)
+    }
+
+    /// Removes and returns the bound parameter value for `key`, if present.
+    #[inline]
+    pub fn remove(&mut self, key: &str) -> Option<EvalValue> {
+        self.0.remove(key)
+    }
+
+    /// Returns `true` if `key` is bound in this parameter map.
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    /// Returns `true` if no parameters are bound.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the number of bound parameters.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Iterates over `(&String, &EvalValue)` parameter bindings in key order.
+    #[inline]
+    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, String, EvalValue> {
+        self.0.iter()
+    }
+
+    /// Iterates over parameter names in key order.
+    #[inline]
+    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, String, EvalValue> {
+        self.0.keys()
+    }
+
+    /// Iterates over parameter values in key order.
+    #[inline]
+    pub fn values(&self) -> std::collections::btree_map::Values<'_, String, EvalValue> {
+        self.0.values()
+    }
+
+    /// Clears all parameter bindings.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Merges all entries from `other` into `self`, overwriting colliding keys.
+    #[inline]
+    pub fn extend_from(&mut self, other: &Self) {
+        for (k, v) in &other.0 {
+            self.0.insert(k.clone(), v.clone());
+        }
+    }
+
+    /// Returns a reference to the underlying map.
+    #[inline]
+    pub const fn as_map(&self) -> &BTreeMap<String, EvalValue> {
+        &self.0
+    }
+
+    /// Unwraps the underlying parameter map.
+    #[inline]
+    pub fn into_inner(self) -> BTreeMap<String, EvalValue> {
+        self.0
+    }
+}
+
+impl From<BTreeMap<String, EvalValue>> for QueryParams {
+    #[inline]
+    fn from(map: BTreeMap<String, EvalValue>) -> Self {
+        Self(map)
+    }
+}
+
+impl From<BTreeMap<String, PropertyValue>> for QueryParams {
+    #[inline]
+    fn from(map: BTreeMap<String, PropertyValue>) -> Self {
+        Self(
+            map.into_iter()
+                .map(|(k, v)| (k, EvalValue::Scalar(v)))
+                .collect(),
+        )
+    }
+}
+
+impl FromIterator<(String, EvalValue)> for QueryParams {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = (String, EvalValue)>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl IntoIterator for QueryParams {
+    type Item = (String, EvalValue);
+    type IntoIter = std::collections::btree_map::IntoIter<String, EvalValue>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a QueryParams {
+    type Item = (&'a String, &'a EvalValue);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, EvalValue>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
 
 /// Complete result of executing a Cypher query.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

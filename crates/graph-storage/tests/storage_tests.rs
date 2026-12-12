@@ -1,6 +1,4 @@
-use graph_core::{
-    Direction, EdgeId, GraphError, GraphStore, NodeId, PropertyMap, PropertyValue,
-};
+use graph_core::{Direction, EdgeId, GraphError, GraphStore, NodeId, PropertyMap, PropertyValue};
 use graph_storage::wal::{encode_record, WalRecord, WAL_HEADER_LEN, WAL_MAGIC, WAL_VERSION};
 use graph_storage::{InMemoryGraphStore, StorageConfig, SyncMode};
 use std::collections::BTreeSet;
@@ -141,10 +139,7 @@ fn crud_monotonic_ids_and_null_property_removal() {
             ("tag".to_owned(), PropertyValue::from("friend")),
         ],
     ));
-    ok(store.set_edge_properties(
-        e0,
-        vec![("tag".to_owned(), PropertyValue::Null)],
-    ));
+    ok(store.set_edge_properties(e0, vec![("tag".to_owned(), PropertyValue::Null)]));
     let edge0 = some(store.get_edge(e0), "edge 0");
     assert_eq!(edge0.property("weight"), Some(&PropertyValue::Float(0.8)));
     assert_eq!(edge0.property("tag"), None);
@@ -230,10 +225,7 @@ fn directed_undirected_and_self_loop_adjacency() {
     let both_a = store.neighbors(a, Direction::Both, None);
     assert_eq!(both_a.len(), 4);
     let both_edge_ids: BTreeSet<EdgeId> = both_a.iter().map(|e| e.edge_id).collect();
-    assert_eq!(
-        both_edge_ids,
-        BTreeSet::from([e_ab, e_ca, e_aa, e_ab2])
-    );
+    assert_eq!(both_edge_ids, BTreeSet::from([e_ab, e_ca, e_aa, e_ab2]));
 
     // Filtered by rel_type
     let likes_both = store.neighbors(a, Direction::Both, Some("LIKES"));
@@ -247,7 +239,9 @@ fn directed_undirected_and_self_loop_adjacency() {
     assert_eq!(self_both[0].neighbor_id, a);
 
     // Unknown rel_type returns empty immediately.
-    assert!(store.neighbors(a, Direction::Both, Some("NO_SUCH_TYPE")).is_empty());
+    assert!(store
+        .neighbors(a, Direction::Both, Some("NO_SUCH_TYPE"))
+        .is_empty());
 
     // Early break in for_each_neighbor.
     let mut seen = 0usize;
@@ -307,7 +301,9 @@ fn delete_vs_detach_delete_with_self_loops_and_parallel_edges() {
     // Label and property indexes must have removed A.
     assert_eq!(store.label_count("Person"), 1);
     assert_eq!(store.nodes_by_label("Person"), vec![b]);
-    assert!(collect_by_property(&store, "Person", "name", &PropertyValue::from("Alice")).is_empty());
+    assert!(
+        collect_by_property(&store, "Person", "name", &PropertyValue::from("Alice")).is_empty()
+    );
     assert_eq!(
         collect_by_property(&store, "Person", "name", &PropertyValue::from("Bob")),
         BTreeSet::from([b])
@@ -415,7 +411,9 @@ fn label_and_secondary_property_indexes_with_cypher_numeric_equality() {
         collect_by_property(&store, "Metric", "val", &PropertyValue::Float(-0.0)),
         expected_0
     );
-    assert!(collect_by_property(&store, "Metric", "val", &PropertyValue::Float(f64::NAN)).is_empty());
+    assert!(
+        collect_by_property(&store, "Metric", "val", &PropertyValue::Float(f64::NAN)).is_empty()
+    );
     assert!(collect_by_property(&store, "Metric", "val", &PropertyValue::Null).is_empty());
     assert_eq!(
         collect_by_property(&store, "Metric", "val", &PropertyValue::Int(big_even)),
@@ -457,10 +455,7 @@ fn label_and_secondary_property_indexes_with_cypher_numeric_equality() {
     );
 
     // Label add/remove updates secondary index.
-    let n_unlabeled = ok(store.create_node(
-        Vec::new(),
-        props(&[("val", PropertyValue::Int(99))]),
-    ));
+    let n_unlabeled = ok(store.create_node(Vec::new(), props(&[("val", PropertyValue::Int(99))])));
     assert_eq!(
         collect_by_property(&store, "Metric", "val", &PropertyValue::Int(99)),
         BTreeSet::from([n_int])
@@ -543,7 +538,10 @@ fn batch_10k_nodes_and_edges_with_wal_persistence_and_reopen() {
 
         let sample_node = some(reopened.get_node(NodeId::new(9_998)), "node 9998");
         assert!(sample_node.has_label("Person"));
-        assert_eq!(sample_node.property("uid"), Some(&PropertyValue::Int(9_998)));
+        assert_eq!(
+            sample_node.property("uid"),
+            Some(&PropertyValue::Int(9_998))
+        );
         assert_eq!(reopened.degree(NodeId::new(0), Direction::Outgoing), 1);
         assert_eq!(reopened.degree(NodeId::new(0), Direction::Incoming), 1);
         assert_eq!(reopened.degree(NodeId::new(0), Direction::Both), 2);
@@ -797,10 +795,7 @@ fn wal_detects_bad_header_mid_file_crc_and_semantic_corruption() {
         ));
     }
     {
-        let mut f = ok(OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&mid_corrupt));
+        let mut f = ok(OpenOptions::new().read(true).write(true).open(&mid_corrupt));
         // Frame 1 payload starts at WAL_HEADER_LEN (12) + 8 = 20.
         ok(f.seek(SeekFrom::Start((WAL_HEADER_LEN + 8) as u64)));
         let mut byte = [0_u8; 1];
@@ -992,11 +987,17 @@ fn persisted_property_indexes_survive_restart_and_drops_stay_dropped() {
             ));
 
             // Create two indexes via GraphStore trait; second call on same pair must write 0 bytes.
-            ok(GraphStore::create_property_index(&mut store, "Person", "email"));
-            ok(GraphStore::create_property_index(&mut store, "Person", "age"));
+            ok(GraphStore::create_property_index(
+                &mut store, "Person", "email",
+            ));
+            ok(GraphStore::create_property_index(
+                &mut store, "Person", "age",
+            ));
             ok(store.flush());
             let len_after_create = ok(std::fs::metadata(&wal_path)).len();
-            ok(GraphStore::create_property_index(&mut store, "Person", "email"));
+            ok(GraphStore::create_property_index(
+                &mut store, "Person", "email",
+            ));
             ok(store.flush());
             assert_eq!(ok(std::fs::metadata(&wal_path)).len(), len_after_create);
 
@@ -1005,16 +1006,12 @@ fn persisted_property_indexes_survive_restart_and_drops_stay_dropped() {
 
             // Drop one index via GraphStore trait; dropping absent index must write 0 bytes.
             assert!(ok(GraphStore::drop_property_index(
-                &mut store,
-                "Person",
-                "city"
+                &mut store, "Person", "city"
             )));
             ok(store.flush());
             let len_after_drop = ok(std::fs::metadata(&wal_path)).len();
             assert!(!ok(GraphStore::drop_property_index(
-                &mut store,
-                "Person",
-                "city"
+                &mut store, "Person", "city"
             )));
             assert!(!ok(GraphStore::drop_property_index(
                 &mut store,
@@ -1182,13 +1179,17 @@ fn compact_wal_heavy_churn_preserves_ids_tombstones_indexes_and_shrinks_wal() {
         }
 
         // Register 2 secondary property indexes (and create+drop a 3rd to verify it stays absent).
-        ok(GraphStore::create_property_index(&mut store, "Person", "uid"));
-        ok(GraphStore::create_property_index(&mut store, "Person", "group"));
-        ok(GraphStore::create_property_index(&mut store, "Account", "uid"));
+        ok(GraphStore::create_property_index(
+            &mut store, "Person", "uid",
+        ));
+        ok(GraphStore::create_property_index(
+            &mut store, "Person", "group",
+        ));
+        ok(GraphStore::create_property_index(
+            &mut store, "Account", "uid",
+        ));
         assert!(ok(GraphStore::drop_property_index(
-            &mut store,
-            "Account",
-            "uid"
+            &mut store, "Account", "uid"
         )));
 
         // Snapshot exact live state before compaction.
@@ -1274,9 +1275,7 @@ fn compact_wal_heavy_churn_preserves_ids_tombstones_indexes_and_shrinks_wal() {
             BTreeSet::from([NodeId::new(40)])
         );
         // Deleted node 0 must NOT appear in index.
-        assert!(
-            collect_by_property(&reopened, "Person", "uid", &PropertyValue::Int(0)).is_empty()
-        );
+        assert!(collect_by_property(&reopened, "Person", "uid", &PropertyValue::Int(0)).is_empty());
 
         // Verify monotonic ID high-water marks: new node/edge MUST NEVER reuse tombstone slots!
         let new_node = ok(reopened.create_node(
@@ -1301,7 +1300,9 @@ fn compact_wal_ephemeral_returns_zero_bytes_and_live_counts() {
     let n0 = ok(store.create_node(vec!["Person".to_owned()], PropertyMap::new()));
     let n1 = ok(store.create_node(vec!["Person".to_owned()], PropertyMap::new()));
     let _e0 = ok(store.create_edge(n0, n1, "KNOWS".to_owned(), PropertyMap::new()));
-    ok(GraphStore::create_property_index(&mut store, "Person", "name"));
+    ok(GraphStore::create_property_index(
+        &mut store, "Person", "name",
+    ));
 
     let stats = ok(store.compact_wal());
     assert_eq!(stats.bytes_before, 0);
@@ -1336,7 +1337,9 @@ fn compact_wal_followed_by_live_mutations_and_reopen_recovers_both() {
         ok(store.delete_edge(e0));
         ok(store.delete_node(n0));
         ok(store.delete_node(n2));
-        ok(GraphStore::create_property_index(&mut store, "User", "name"));
+        ok(GraphStore::create_property_index(
+            &mut store, "User", "name",
+        ));
 
         let stats = ok(store.compact_wal());
         assert_eq!(stats.live_nodes, 1);
@@ -1358,7 +1361,9 @@ fn compact_wal_followed_by_live_mutations_and_reopen_recovers_both() {
             props(&[("since", PropertyValue::Int(2026))]),
         ));
         assert_eq!(e2, EdgeId::new(2));
-        ok(GraphStore::create_property_index(&mut store, "User", "role"));
+        ok(GraphStore::create_property_index(
+            &mut store, "User", "role",
+        ));
         ok(store.flush());
         (n1, n3, e1, e2)
     };
@@ -1663,17 +1668,35 @@ fn range_index_numeric_string_bool_intervals_precision_and_early_break() {
     // Spot-check key expected sets explicitly.
     // ["Ad", "Ae") -> {Adam, Adela}
     assert_eq!(
-        collect_by_range(&store, "Metric", "v", Bound::Included(&v_ad), Bound::Excluded(&v_ae)),
+        collect_by_range(
+            &store,
+            "Metric",
+            "v",
+            Bound::Included(&v_ad),
+            Bound::Excluded(&v_ae)
+        ),
         BTreeSet::from([n_str_adam, n_str_adela])
     );
     // [Int(0), Int(20)) -> {n_neg_zero, n_zero_int, n_ten}
     assert_eq!(
-        collect_by_range(&store, "Metric", "v", Bound::Included(&v_zero), Bound::Excluded(&v_20)),
+        collect_by_range(
+            &store,
+            "Metric",
+            "v",
+            Bound::Included(&v_zero),
+            Bound::Excluded(&v_20)
+        ),
         BTreeSet::from([n_neg_zero, n_zero_int, n_ten])
     );
     // > Int(2^53) -> {big_1, big_2, big_3, big_4} (MUST exclude big_0 AND big_f!)
     assert_eq!(
-        collect_by_range(&store, "Metric", "v", Bound::Excluded(&v_big_0), Bound::Unbounded),
+        collect_by_range(
+            &store,
+            "Metric",
+            "v",
+            Bound::Excluded(&v_big_0),
+            Bound::Unbounded
+        ),
         BTreeSet::from([n_big_1, n_big_2, n_big_3, n_big_4])
     );
     // [Int(2^53), Int(2^53 + 4)) -> {big_0, big_1, big_2, big_3, big_f} (MUST include big_3!)
@@ -1711,16 +1734,31 @@ fn range_index_numeric_string_bool_intervals_precision_and_early_break() {
 
     for (idx, &(lo, hi)) in test_queries.iter().enumerate() {
         let indexed = collect_by_range(&store, "Metric", "v", lo, hi);
-        assert_eq!(indexed, expected_results[idx], "range parity mismatch at query #{idx}");
+        assert_eq!(
+            indexed, expected_results[idx],
+            "range parity mismatch at query #{idx}"
+        );
     }
 
     // Verify sorted order emitted by RangeIndex on strings & numbers.
     assert_eq!(
-        collect_by_range_ordered(&store, "Metric", "v", Bound::Included(&v_ad), Bound::Excluded(&v_ae)),
+        collect_by_range_ordered(
+            &store,
+            "Metric",
+            "v",
+            Bound::Included(&v_ad),
+            Bound::Excluded(&v_ae)
+        ),
         vec![n_str_adam, n_str_adela]
     );
     assert_eq!(
-        collect_by_range_ordered(&store, "Metric", "v", Bound::Included(&v_10), Bound::Included(&v_30)),
+        collect_by_range_ordered(
+            &store,
+            "Metric",
+            "v",
+            Bound::Included(&v_10),
+            Bound::Included(&v_30)
+        ),
         vec![n_ten, n_twenty_f, n_thirty]
     );
 
@@ -1752,7 +1790,9 @@ fn range_index_numeric_string_bool_intervals_precision_and_early_break() {
     assert_eq!(visited_big, 1);
 
     // Suppress unused bindings while ensuring all created nodes remain alive and accounted for.
-    let _ = (n_neg, n_nan, n_big_m1, n_str_ac, n_str_aeon, n_bool_f, n_list, n_null);
+    let _ = (
+        n_neg, n_nan, n_big_m1, n_str_ac, n_str_aeon, n_bool_f, n_list, n_null,
+    );
 }
 
 #[test]
@@ -1787,7 +1827,13 @@ fn range_index_stays_synchronized_across_all_node_mutations() {
     let v20 = PropertyValue::Int(20);
     let v30 = PropertyValue::Int(30);
     assert_eq!(
-        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        collect_by_range(
+            &store,
+            "Person",
+            "age",
+            Bound::Included(&v20),
+            Bound::Included(&v30)
+        ),
         BTreeSet::from([n0, n1])
     );
 
@@ -1795,58 +1841,102 @@ fn range_index_stays_synchronized_across_all_node_mutations() {
     ok(store.set_node_property(n0, "age".to_owned(), PropertyValue::Int(45)));
     ok(store.set_node_property(n2, "age".to_owned(), PropertyValue::Float(29.5)));
     assert_eq!(
-        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        collect_by_range(
+            &store,
+            "Person",
+            "age",
+            Bound::Included(&v20),
+            Bound::Included(&v30)
+        ),
         BTreeSet::from([n1, n2])
     );
 
     // add_node_label brings n3 (age=28) into Person range index
     ok(store.add_node_label(n3, "Person".to_owned()));
     assert_eq!(
-        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        collect_by_range(
+            &store,
+            "Person",
+            "age",
+            Bound::Included(&v20),
+            Bound::Included(&v30)
+        ),
         BTreeSet::from([n1, n2, n3])
     );
 
     // remove_node_label removes n3 from Person range index
     ok(store.remove_node_label(n3, "Person"));
     assert_eq!(
-        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        collect_by_range(
+            &store,
+            "Person",
+            "age",
+            Bound::Included(&v20),
+            Bound::Included(&v30)
+        ),
         BTreeSet::from([n1, n2])
     );
 
     // set_node_properties (Null removal + value update)
-    ok(store.set_node_properties(
-        n0,
-        vec![("age".to_owned(), PropertyValue::Int(22))],
-    ));
-    ok(store.set_node_properties(
-        n2,
-        vec![("age".to_owned(), PropertyValue::Null)],
-    ));
+    ok(store.set_node_properties(n0, vec![("age".to_owned(), PropertyValue::Int(22))]));
+    ok(store.set_node_properties(n2, vec![("age".to_owned(), PropertyValue::Null)]));
     assert_eq!(
-        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        collect_by_range(
+            &store,
+            "Person",
+            "age",
+            Bound::Included(&v20),
+            Bound::Included(&v30)
+        ),
         BTreeSet::from([n0, n1])
     );
 
     // remove_node_property
     ok(store.remove_node_property(n0, "age"));
     assert_eq!(
-        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        collect_by_range(
+            &store,
+            "Person",
+            "age",
+            Bound::Included(&v20),
+            Bound::Included(&v30)
+        ),
         BTreeSet::from([n1])
     );
 
     // detach_delete_node removes n1 and its edge e0 cleanly from range index
     ok(store.detach_delete_node(n1));
     assert!(store.get_edge(e0).is_none());
-    assert!(collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)).is_empty());
+    assert!(collect_by_range(
+        &store,
+        "Person",
+        "age",
+        Bound::Included(&v20),
+        Bound::Included(&v30)
+    )
+    .is_empty());
 
     // delete_node removes n0 cleanly after setting age back
     ok(store.set_node_property(n0, "age".to_owned(), PropertyValue::Int(24)));
     assert_eq!(
-        collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)),
+        collect_by_range(
+            &store,
+            "Person",
+            "age",
+            Bound::Included(&v20),
+            Bound::Included(&v30)
+        ),
         BTreeSet::from([n0])
     );
     ok(store.delete_node(n0));
-    assert!(collect_by_range(&store, "Person", "age", Bound::Included(&v20), Bound::Included(&v30)).is_empty());
+    assert!(collect_by_range(
+        &store,
+        "Person",
+        "age",
+        Bound::Included(&v20),
+        Bound::Included(&v30)
+    )
+    .is_empty());
 
     // Dropping range index returns true then false, and fallback still works
     assert!(ok(store.drop_range_index("Person", "age")));
@@ -1996,7 +2086,12 @@ fn unique_constraints_enforce_all_writes_atomicity_and_index_independence() {
     // O(1) lookup via constraint_index even without a separate property index!
     assert!(!store.has_property_index("Person", "email"));
     assert_eq!(
-        collect_by_property(&store, "Person", "email", &PropertyValue::from("bob@example.com")),
+        collect_by_property(
+            &store,
+            "Person",
+            "email",
+            &PropertyValue::from("bob@example.com")
+        ),
         BTreeSet::from([bob])
     );
 
@@ -2058,14 +2153,18 @@ fn unique_constraints_enforce_all_writes_atomicity_and_index_independence() {
     assert!(some(store.get_node(outsider), "outsider").has_label("Person"));
 
     // Independence between property index, range index, and unique constraint!
-    ok(GraphStore::create_property_index(&mut store, "Person", "email"));
+    ok(GraphStore::create_property_index(
+        &mut store, "Person", "email",
+    ));
     ok(store.create_range_index("Person", "email"));
     assert!(store.has_property_index("Person", "email"));
     assert!(store.has_range_index("Person", "email"));
     assert!(store.has_unique_constraint("Person", "email"));
 
     // Dropping the property index MUST NOT break the unique constraint!
-    assert!(ok(GraphStore::drop_property_index(&mut store, "Person", "email")));
+    assert!(ok(GraphStore::drop_property_index(
+        &mut store, "Person", "email"
+    )));
     assert!(!store.has_property_index("Person", "email"));
     assert!(store.has_unique_constraint("Person", "email"));
     assert!(matches!(
@@ -2114,7 +2213,9 @@ fn range_indexes_and_unique_constraints_survive_restart_and_wal_compaction() {
             ));
 
             // Create exact index, range index, and unique constraint (plus drop a temp pair).
-            ok(GraphStore::create_property_index(&mut store, "Person", "email"));
+            ok(GraphStore::create_property_index(
+                &mut store, "Person", "email",
+            ));
             ok(store.create_range_index("Person", "age"));
             ok(store.create_range_index("Person", "temp_range"));
             assert!(ok(store.drop_range_index("Person", "temp_range")));
@@ -2155,7 +2256,13 @@ fn range_indexes_and_unique_constraints_survive_restart_and_wal_compaction() {
         let v25 = PropertyValue::Int(25);
         let v40 = PropertyValue::Int(40);
         assert_eq!(
-            collect_by_range(&reopened, "Person", "age", Bound::Included(&v25), Bound::Included(&v40)),
+            collect_by_range(
+                &reopened,
+                "Person",
+                "age",
+                Bound::Included(&v25),
+                Bound::Included(&v40)
+            ),
             BTreeSet::from([n0, n2])
         );
         // Deleted n1's email must be reusable, while n0's email must still be rejected!
@@ -2357,7 +2464,12 @@ fn tx_rollback_restores_exact_state_and_writes_zero_wal_bytes() {
         props(&[("since", PropertyValue::Int(2025))]),
     ));
     let batch_edges = ok(store.create_edges_batch(vec![
-        (tx_n3, batch_nodes[0], "FOLLOWS".to_owned(), PropertyMap::new()),
+        (
+            tx_n3,
+            batch_nodes[0],
+            "FOLLOWS".to_owned(),
+            PropertyMap::new(),
+        ),
         (batch_nodes[0], n0, "FOLLOWS".to_owned(), PropertyMap::new()),
     ]));
     assert_eq!(batch_edges.len(), 2);
@@ -2392,7 +2504,9 @@ fn tx_rollback_restores_exact_state_and_writes_zero_wal_bytes() {
     ok(store.detach_delete_node(n0));
 
     // 6. DDL inside transaction: create/drop exact index, range index, unique constraint
-    assert!(ok(GraphStore::drop_property_index(&mut store, "User", "bio")));
+    assert!(ok(GraphStore::drop_property_index(
+        &mut store, "User", "bio"
+    )));
     ok(GraphStore::create_property_index(&mut store, "Temp", "tag"));
     assert!(ok(GraphStore::drop_range_index(&mut store, "User", "age")));
     ok(GraphStore::create_range_index(&mut store, "User", "extra"));
@@ -2646,4 +2760,58 @@ fn tx_lifecycle_errors_and_compact_wal_guard() {
     ok(store.rollback_transaction());
     assert!(!store.in_transaction());
     let _ = ok(store.compact_wal());
+}
+
+#[test]
+fn named_indexes_persist_across_reopen_compaction_and_tx_rollback() {
+    let dir = ok(TempDir::new());
+    let wal_path = dir.path().join("named_indexes.wal");
+    {
+        let mut store = ok(InMemoryGraphStore::open(StorageConfig::persistent(
+            &wal_path,
+            SyncMode::Fsync,
+        )));
+
+        ok(store.create_named_property_index("idx_sw_mrid", "Switch", "mRID"));
+        ok(store.create_named_range_index("idx_ev_ts", "Event", "ts"));
+        assert!(store.has_named_index("idx_sw_mrid"));
+        assert!(store.has_named_index("idx_ev_ts"));
+        assert!(store.has_property_index("Switch", "mRID"));
+        assert!(store.has_range_index("Event", "ts"));
+
+        // Transaction rollback undoes named index create & drop cleanly.
+        ok(store.begin_transaction());
+        ok(store.create_named_property_index("idx_tmp", "Tmp", "k"));
+        assert!(store.has_named_index("idx_tmp"));
+        assert!(ok(store.drop_index_by_name("idx_sw_mrid")));
+        assert!(!store.has_named_index("idx_sw_mrid"));
+        ok(store.rollback_transaction());
+
+        assert!(!store.has_named_index("idx_tmp"));
+        assert!(store.has_named_index("idx_sw_mrid"));
+
+        // Drop one named index persistently, compact WAL.
+        assert!(ok(store.drop_index_by_name("idx_ev_ts")));
+        assert!(!ok(store.drop_index_by_name("idx_missing")));
+        let _ = ok(store.compact_wal());
+    }
+
+    // Reopen and verify surviving named index & dropped index state.
+    let reopened = ok(InMemoryGraphStore::open(StorageConfig::persistent(
+        &wal_path,
+        SyncMode::Fsync,
+    )));
+    assert!(reopened.has_named_index("idx_sw_mrid"));
+    assert!(reopened.has_property_index("Switch", "mRID"));
+    assert!(!reopened.has_named_index("idx_ev_ts"));
+    assert!(!reopened.has_range_index("Event", "ts"));
+    assert_eq!(
+        reopened.list_named_indexes(),
+        vec![(
+            "idx_sw_mrid".to_owned(),
+            "EXACT".to_owned(),
+            "Switch".to_owned(),
+            "mRID".to_owned(),
+        )]
+    );
 }

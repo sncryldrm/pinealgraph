@@ -75,6 +75,9 @@ pub enum Clause {
     CreateIndex {
         /// Whether this is an exact-match or ordered range index.
         kind: IndexKind,
+        /// Optional explicit index name.
+        #[serde(default)]
+        name: Option<String>,
         /// Node label being indexed.
         label: String,
         /// Property key being indexed.
@@ -90,6 +93,13 @@ pub enum Clause {
         label: String,
         /// Property key whose index is being dropped.
         property: String,
+        /// Whether `IF EXISTS` was supplied.
+        if_exists: bool,
+    },
+    /// `DROP INDEX <name> [IF EXISTS]`
+    DropNamedIndex {
+        /// Registered index name to drop.
+        name: String,
         /// Whether `IF EXISTS` was supplied.
         if_exists: bool,
     },
@@ -137,6 +147,28 @@ pub enum Clause {
     },
     /// `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW LABELS`, or `SHOW RELATIONSHIP TYPES`
     Show(ShowKind),
+    /// `SHOW TRANSACTIONS [ids...] [YIELD (* | item [AS alias], ...) [WHERE <expr>]]`
+    ShowTransactions {
+        /// Optional transaction ID filter expressions.
+        ids: Vec<Expr>,
+        /// Explicitly yielded columns (empty when `YIELD` is omitted or `yield_all` is `true`).
+        yield_items: Vec<YieldItem>,
+        /// `true` when `YIELD *` was supplied.
+        yield_all: bool,
+        /// Optional `WHERE` filter predicate on yielded rows.
+        where_clause: Option<Expr>,
+    },
+    /// `TERMINATE TRANSACTIONS <ids...> [YIELD (* | item [AS alias], ...) [WHERE <expr>]]`
+    TerminateTransactions {
+        /// One or more transaction ID expressions to terminate.
+        ids: Vec<Expr>,
+        /// Explicitly yielded columns (empty when `YIELD` is omitted or `yield_all` is `true`).
+        yield_items: Vec<YieldItem>,
+        /// `true` when `YIELD *` was supplied.
+        yield_all: bool,
+        /// Optional `WHERE` filter predicate on yielded rows.
+        where_clause: Option<Expr>,
+    },
     /// `BEGIN [TRANSACTION]`
     BeginTransaction,
     /// `COMMIT [TRANSACTION]`
@@ -199,13 +231,16 @@ pub struct Pattern {
     pub segments: Vec<(RelPattern, NodePattern)>,
 }
 
-/// A node pattern `(variable:Label1:Label2 { key: expr, ... })`.
+/// A node pattern `(variable:Label1:Label2|Label3 { key: expr, ... })`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodePattern {
     /// Optional variable name bound to the matched or created node.
     pub variable: Option<String>,
-    /// Zero or more labels required on (or attached to) the node.
+    /// Zero or more conjunctive labels required on (or attached to) the node (`:A:B`).
     pub labels: Vec<String>,
+    /// Zero or more disjunctive label groups (`:A|B`), each satisfied when the node has any label in the group.
+    #[serde(default)]
+    pub label_disjunctions: Vec<Vec<String>>,
     /// Inline property predicates (for `MATCH`/`MERGE`) or initial properties (for `CREATE`).
     pub properties: Vec<(String, Expr)>,
 }

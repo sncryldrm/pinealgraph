@@ -3,6 +3,10 @@
 //! and deterministic outputs.
 
 use crate::eval::BindingValue;
+use crate::registry::{
+    ArgRef, CypherProcedure, GraphPlugin, ProcedureContext, ProcedureMode, ProcedureOutput,
+    ProcedureRegistry, ProcedureValue,
+};
 use crate::result::EvalValue;
 use graph_core::{Direction, EdgeId, GraphError, GraphStore, NodeId, PropertyValue, Result};
 use graph_cypher::ast::YieldItem;
@@ -29,6 +33,8 @@ const DB_LABELS_COLS: &[&str] = &["label", "count"];
 const DB_REL_TYPES_COLS: &[&str] = &["relationshipType", "count"];
 const DB_INDEXES_COLS: &[&str] = &["label", "property", "type"];
 const DB_CONSTRAINTS_COLS: &[&str] = &["label", "property", "type"];
+const DBMS_COMPONENTS_COLS: &[&str] = &["name", "versions", "edition"];
+const EMPTY_COLS: &[&str] = &[];
 
 /// Built-in procedure kind resolved case-insensitively from its Cypher `CALL` name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +50,46 @@ pub(crate) enum BuiltinProcedure {
     DbRelationshipTypes,
     DbIndexes,
     DbConstraints,
+    DbAwaitIndexes,
+    DbmsComponents,
 }
 
 impl BuiltinProcedure {
+    const ALL: [Self; 13] = [
+        Self::AlgoPageRank,
+        Self::AlgoConnectedComponents,
+        Self::AlgoDijkstra,
+        Self::AlgoTriangleCount,
+        Self::AlgoDegree,
+        Self::AlgoKnn,
+        Self::DbStats,
+        Self::DbLabels,
+        Self::DbRelationshipTypes,
+        Self::DbIndexes,
+        Self::DbConstraints,
+        Self::DbAwaitIndexes,
+        Self::DbmsComponents,
+    ];
+
+    /// Returns the canonical Cypher procedure name.
+    pub(crate) const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::AlgoPageRank => "algo.pageRank",
+            Self::AlgoConnectedComponents => "algo.connectedComponents",
+            Self::AlgoDijkstra => "algo.dijkstra",
+            Self::AlgoTriangleCount => "algo.triangleCount",
+            Self::AlgoDegree => "algo.degree",
+            Self::AlgoKnn => "algo.knn",
+            Self::DbStats => "db.stats",
+            Self::DbLabels => "db.labels",
+            Self::DbRelationshipTypes => "db.relationshipTypes",
+            Self::DbIndexes => "db.indexes",
+            Self::DbConstraints => "db.constraints",
+            Self::DbAwaitIndexes => "db.awaitIndexes",
+            Self::DbmsComponents => "dbms.components",
+        }
+    }
+
     /// Resolves a dot-separated procedure name case-insensitively.
     pub(crate) fn resolve(name: &str) -> Result<Self> {
         match name.to_ascii_lowercase().as_str() {
@@ -61,6 +104,8 @@ impl BuiltinProcedure {
             "db.relationshiptypes" => Ok(Self::DbRelationshipTypes),
             "db.indexes" => Ok(Self::DbIndexes),
             "db.constraints" => Ok(Self::DbConstraints),
+            "db.awaitindexes" => Ok(Self::DbAwaitIndexes),
+            "dbms.components" => Ok(Self::DbmsComponents),
             _ => Err(GraphError::Planning(format!("unknown procedure `{name}`"))),
         }
     }
@@ -79,19 +124,28 @@ impl BuiltinProcedure {
             Self::DbRelationshipTypes => DB_REL_TYPES_COLS,
             Self::DbIndexes => DB_INDEXES_COLS,
             Self::DbConstraints => DB_CONSTRAINTS_COLS,
+            Self::DbAwaitIndexes => EMPTY_COLS,
+            Self::DbmsComponents => DBMS_COMPONENTS_COLS,
         }
     }
 }
 
-/// Validates a procedure name and its `YIELD` projection list at plan time, returning
-/// `(canonical_procedure_column, local_output_name)` pairs in projection order.
-pub(crate) fn resolve_procedure_yields(
-    proc_name: &str,
+/// Validates `yield_items` / `yield_all` against a fixed column `schema`, returning
+/// `(canonical_column, local_output_name)` pairs in projection order.
+pub(crate) fn resolve_columns_yield(
+    schema: &[&str],
+    context: &str,
     yield_items: &[YieldItem],
     yield_all: bool,
 ) -> Result<Vec<(String, String)>> {
-    let proc = BuiltinProcedure::resolve(proc_name)?;
-    let schema = proc.output_columns();
+    if schema.is_empty() {
+        if !yield_items.is_empty() || yield_all {
+            return Err(GraphError::Planning(format!(
+                "{context} is a void operation and does not support YIELD"
+            )));
+        }
+        return Ok(Vec::new());
+    }
 
     if yield_all || yield_items.is_empty() {
         return Ok(schema
@@ -114,7 +168,7 @@ pub(crate) fn resolve_procedure_yields(
             })
             .ok_or_else(|| {
                 GraphError::Planning(format!(
-                    "procedure `{proc_name}` does not yield column `{}` (available: {})",
+                    "{context} does not yield column `{}` (available: {})",
                     item.name,
                     schema.join(", ")
                 ))
@@ -125,8 +179,127 @@ pub(crate) fn resolve_procedure_yields(
     Ok(out)
 }
 
+/// Executes a built-in procedure kind over a `&S` store reference.
+fn execute_builtin_kind<S: GraphStore>(
+    store: &S,
+    proc: BuiltinProcedure,
+    args: &[BindingValue],
+) -> Result<Vec<Vec<BindingValue>>> {
+    match proc {
+        BuiltinProcedure::AlgoPageRank => exec_page_rank(store, args),
+        BuiltinProcedure::AlgoConnectedComponents => exec_connected_components(store, args),
+        BuiltinProcedure::AlgoDijkstra => exec_dijkstra(store, args),
+        BuiltinProcedure::AlgoTriangleCount => exec_triangle_count(store, args),
+        BuiltinProcedure::AlgoDegree => exec_degree(store, args),
+        BuiltinProcedure::AlgoKnn => exec_knn(store, args),
+        BuiltinProcedure::DbStats => exec_db_stats(store, args),
+        BuiltinProcedure::DbLabels => exec_db_labels(store, args),
+        BuiltinProcedure::DbRelationshipTypes => exec_db_rel_types(store, args),
+        BuiltinProcedure::DbIndexes => exec_db_indexes(store, args),
+        BuiltinProcedure::DbConstraints => exec_db_constraints(store, args),
+        BuiltinProcedure::DbAwaitIndexes => {
+            check_arity("db.awaitIndexes", args, 0, 1)?;
+            let _ = arg_opt_f64(args, 0, 300.0, "db.awaitIndexes", "timeOutSeconds")?;
+            Ok(Vec::new())
+        }
+        BuiltinProcedure::DbmsComponents => {
+            check_arity("dbms.components", args, 0, 0)?;
+            Ok(vec![vec![
+                BindingValue::Eval(EvalValue::from("Neo4j Kernel")),
+                BindingValue::Eval(EvalValue::Scalar(PropertyValue::List(vec![
+                    PropertyValue::String("5.26.0".to_owned()),
+                ]))),
+                BindingValue::Eval(EvalValue::from("community")),
+            ]])
+        }
+    }
+}
+
+fn binding_to_proc_value(b: BindingValue) -> ProcedureValue {
+    match b {
+        BindingValue::Node(id) => ProcedureValue::Node(id),
+        BindingValue::Edge(id) => ProcedureValue::Edge(id),
+        BindingValue::EdgeList(ids) => ProcedureValue::EdgeList(ids),
+        BindingValue::Path { nodes, edges } => ProcedureValue::Path { nodes, edges },
+        BindingValue::Eval(v) => ProcedureValue::Eval(v),
+        BindingValue::ParamElem(..) => ProcedureValue::Eval(EvalValue::null()),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BuiltinAlgoDbProc(BuiltinProcedure);
+
+impl CypherProcedure for BuiltinAlgoDbProc {
+    fn name(&self) -> &str {
+        self.0.canonical_name()
+    }
+
+    fn mode(&self) -> ProcedureMode {
+        ProcedureMode::Read
+    }
+
+    fn output(&self) -> ProcedureOutput {
+        let cols = self.0.output_columns();
+        if cols.is_empty() {
+            ProcedureOutput::Void
+        } else {
+            ProcedureOutput::Columns(cols)
+        }
+    }
+
+    fn call(
+        &self,
+        ctx: &mut ProcedureContext<'_>,
+        args: &[ArgRef<'_>],
+    ) -> Result<Vec<Vec<ProcedureValue>>> {
+        let bindings: Vec<BindingValue> = args.iter().copied().map(ArgRef::to_binding).collect();
+        let store_ref = ctx.store_mut();
+        let rows = execute_builtin_kind(&store_ref, self.0, &bindings)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.into_iter().map(binding_to_proc_value).collect())
+            .collect())
+    }
+}
+
+/// Built-in plugin registering the standard `algo.*` graph analytics and `db.*` introspection procedures.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AlgoAndDbPlugin;
+
+impl GraphPlugin for AlgoAndDbPlugin {
+    fn name(&self) -> &str {
+        "algo-and-db"
+    }
+
+    fn register(&self, registry: &mut ProcedureRegistry) -> Result<()> {
+        for proc in BuiltinProcedure::ALL {
+            registry.register_procedure(BuiltinAlgoDbProc(proc))?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates a procedure name and its `YIELD` projection list at plan time, returning
+/// `(canonical_procedure_column, local_output_name)` pairs in projection order.
+#[allow(dead_code)]
+pub(crate) fn resolve_procedure_yields(
+    proc_name: &str,
+    yield_items: &[YieldItem],
+    yield_all: bool,
+) -> Result<Vec<(String, String)>> {
+    let proc = BuiltinProcedure::resolve(proc_name)?;
+    let schema = proc.output_columns();
+    resolve_columns_yield(
+        schema,
+        &format!("procedure `{proc_name}`"),
+        yield_items,
+        yield_all,
+    )
+}
+
 /// Executes a built-in procedure over `store` with already-evaluated positional `args`,
 /// returning rows aligned with `BuiltinProcedure::output_columns()`.
+#[allow(dead_code)]
 pub(crate) fn execute_procedure<S: GraphStore>(
     store: &S,
     proc_name: &str,
@@ -134,19 +307,7 @@ pub(crate) fn execute_procedure<S: GraphStore>(
 ) -> Result<(&'static [&'static str], Vec<Vec<BindingValue>>)> {
     let proc = BuiltinProcedure::resolve(proc_name)?;
     let schema = proc.output_columns();
-    let rows = match proc {
-        BuiltinProcedure::AlgoPageRank => exec_page_rank(store, args)?,
-        BuiltinProcedure::AlgoConnectedComponents => exec_connected_components(store, args)?,
-        BuiltinProcedure::AlgoDijkstra => exec_dijkstra(store, args)?,
-        BuiltinProcedure::AlgoTriangleCount => exec_triangle_count(store, args)?,
-        BuiltinProcedure::AlgoDegree => exec_degree(store, args)?,
-        BuiltinProcedure::AlgoKnn => exec_knn(store, args)?,
-        BuiltinProcedure::DbStats => exec_db_stats(store, args)?,
-        BuiltinProcedure::DbLabels => exec_db_labels(store, args)?,
-        BuiltinProcedure::DbRelationshipTypes => exec_db_rel_types(store, args)?,
-        BuiltinProcedure::DbIndexes => exec_db_indexes(store, args)?,
-        BuiltinProcedure::DbConstraints => exec_db_constraints(store, args)?,
-    };
+    let rows = execute_builtin_kind(store, proc, args)?;
     Ok((schema, rows))
 }
 
@@ -287,7 +448,10 @@ fn collect_sorted_nodes<S: GraphStore>(store: &S, label: Option<&str>) -> Vec<No
 }
 
 /// 1. `algo.pageRank([label, relType, iterations, damping]) -> (node, score)`
-fn exec_page_rank<S: GraphStore>(store: &S, args: &[BindingValue]) -> Result<Vec<Vec<BindingValue>>> {
+fn exec_page_rank<S: GraphStore>(
+    store: &S,
+    args: &[BindingValue],
+) -> Result<Vec<Vec<BindingValue>>> {
     check_arity("algo.pageRank", args, 0, 4)?;
     let label = arg_opt_str(args, 0, "algo.pageRank", "label")?;
     let rel_type = arg_opt_str(args, 1, "algo.pageRank", "relType")?;
@@ -400,7 +564,7 @@ fn exec_connected_components<S: GraphStore>(
     };
 
     for (u_idx, &nid) in nodes.iter().enumerate() {
-        store.for_each_neighbor(nid, Direction::Both, rel_type, &mut |entry| {
+        store.for_each_neighbor(nid, Direction::Outgoing, rel_type, &mut |entry| {
             if let Some(&v_idx) = id_to_idx.get(&entry.neighbor_id) {
                 let ru = find(&mut parent, u_idx);
                 let rv = find(&mut parent, v_idx);
@@ -470,7 +634,10 @@ impl Ord for DijkstraState {
 }
 
 /// 3. `algo.dijkstra(startNode, endNode [, weightProp, relType, direction]) -> (path, totalCost)`
-fn exec_dijkstra<S: GraphStore>(store: &S, args: &[BindingValue]) -> Result<Vec<Vec<BindingValue>>> {
+fn exec_dijkstra<S: GraphStore>(
+    store: &S,
+    args: &[BindingValue],
+) -> Result<Vec<Vec<BindingValue>>> {
     check_arity("algo.dijkstra", args, 2, 5)?;
     let Some(start_id) = arg_node_id(args, 0, "algo.dijkstra", "startNode")? else {
         return Ok(Vec::new());
@@ -928,7 +1095,10 @@ fn exec_knn<S: GraphStore>(store: &S, args: &[BindingValue]) -> Result<Vec<Vec<B
 }
 
 /// 7. `db.stats() -> (nodes, edges, labels, relationshipTypes, indexes, rangeIndexes, constraints)`
-fn exec_db_stats<S: GraphStore>(store: &S, args: &[BindingValue]) -> Result<Vec<Vec<BindingValue>>> {
+fn exec_db_stats<S: GraphStore>(
+    store: &S,
+    args: &[BindingValue],
+) -> Result<Vec<Vec<BindingValue>>> {
     check_arity("db.stats", args, 0, 0)?;
     let row = vec![
         BindingValue::Eval(EvalValue::from(store.node_count() as i64)),
