@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Arena-backed in-memory property graph store, indexes, ACID transactions, and CRC32 WAL for PinealGraph"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 crc32fast = { workspace = true }

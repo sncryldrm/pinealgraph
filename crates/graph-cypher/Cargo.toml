@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Cypher lexer, recursive-descent parser, and AST for PinealGraph"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["database-implementations", "parsing"]
 
 [dependencies]
 graph-core = { workspace = true }

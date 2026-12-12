@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Cypher query planner, streaming executor, graph/vector algorithms, Plugin SDK, and APOC extensions for PinealGraph"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 graph-core = { workspace = true }

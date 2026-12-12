@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Interactive Cypher REPL and non-interactive CLI runner for PinealGraph"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["database-implementations", "command-line-utilities"]
 
 [dependencies]
 clap = { workspace = true }

@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Criterion micro/macro benchmarks and 3-way Neo4j comparison runner for PinealGraph"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["database-implementations", "development-tools::profiling"]
 
 [dependencies]
 chrono = { workspace = true }

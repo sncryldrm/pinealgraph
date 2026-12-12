@@ -15,6 +15,12 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.78"
+description = "PinealGraph: Pure-Rust embedded property graph database with Cypher, ACID WAL, Bolt protocol, Plugin SDK/APOC, and embedded Graph Studio Web UI"
+repository = "https://github.com/sncryldrm/pinealgraph"
+homepage = "https://github.com/sncryldrm/pinealgraph"
+readme = "README.md"
+keywords = ["graph-database", "cypher", "embedded-database", "property-graph", "bolt"]
+categories = ["database-implementations", "data-structures"]
 
 [workspace.dependencies]
 graph-core = { path = "crates/graph-core" }

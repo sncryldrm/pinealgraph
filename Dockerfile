@@ -7,7 +7,7 @@ FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /usr/src/rust-graph-db
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock README.md ./
 COPY crates ./crates
 
 # Prefer reproducible --locked build; gracefully fall back if host Cargo.lock format is newer.

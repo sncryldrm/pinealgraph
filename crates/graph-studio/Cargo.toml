@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Zero-lock HTTP/1.1 Keep-Alive server, Neo4j Bolt v4.4/v5.x wire server, and embedded Graph Studio Web UI for PinealGraph"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["database-implementations", "web-programming::http-server"]
 
 [dependencies]
 clap = { workspace = true }
