@@ -96,8 +96,14 @@ fn exercises_full_seed_overview_query_index_explain_clear_lifecycle() {
     assert_eq!(seed_json["ok"], true);
     let node_count = seed_json["node_count"].as_u64().unwrap_or(0);
     let edge_count = seed_json["edge_count"].as_u64().unwrap_or(0);
-    assert!(node_count >= 30, "expected >= 30 demo nodes, got {node_count}");
-    assert!(edge_count >= 45, "expected >= 45 demo edges, got {edge_count}");
+    assert!(
+        node_count >= 30,
+        "expected >= 30 demo nodes, got {node_count}"
+    );
+    assert!(
+        edge_count >= 45,
+        "expected >= 45 demo edges, got {edge_count}"
+    );
 
     // 2. GET /api/overview
     let overview_resp = ok(
@@ -143,12 +149,7 @@ fn exercises_full_seed_overview_query_index_explain_clear_lifecycle() {
         })
         .unwrap_or_default();
     for expected in [
-        "ACTED_IN",
-        "BASED_IN",
-        "BUILT",
-        "DIRECTED",
-        "KNOWS",
-        "WORKS_AT",
+        "ACTED_IN", "BASED_IN", "BUILT", "DIRECTED", "KNOWS", "WORKS_AT",
     ] {
         assert!(
             rel_names.contains(&expected),
@@ -271,12 +272,10 @@ fn exercises_full_seed_overview_query_index_explain_clear_lifecycle() {
         ),
         "parse explain after drop",
     );
-    assert!(
-        explain_reverted["plan"]
-            .as_str()
-            .unwrap_or("")
-            .contains("LabelScan")
-    );
+    assert!(explain_reverted["plan"]
+        .as_str()
+        .unwrap_or("")
+        .contains("LabelScan"));
 
     // 9. POST /api/flush
     let flush_resp = ok(
@@ -317,7 +316,10 @@ fn benchmarks_endpoint_loads_existing_baseline_and_handles_missing_gracefully() 
     let body = read_json_response(resp, "parse /api/benchmarks");
     assert_eq!(body["available"], true);
     assert!(body["baseline"]["scenarios"]["write_batch_nodes_10k"]["ops_per_sec"].is_f64());
-    assert!(body["fairness_note"].as_str().unwrap_or("").contains("Neo4j"));
+    assert!(body["fairness_note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Neo4j"));
     assert_eq!(body["neo4j_comparison"]["available"], true);
     assert!(body["neo4j_comparison"]["scenarios"]["write_batch_nodes_10k"]["ops_per_sec"].is_f64());
     server.shutdown();
@@ -352,8 +354,7 @@ fn returns_clean_400_and_404_errors_and_persists_wal_on_flush() {
         "open WAL-backed StudioApp",
     );
     let server = ok(
-        StudioServer::bind("127.0.0.1:0", app)
-            .and_then(StudioServer::spawn_in_background),
+        StudioServer::bind("127.0.0.1:0", app).and_then(StudioServer::spawn_in_background),
         "spawn WAL StudioServer",
     );
     let base = server.base_url();
@@ -367,7 +368,10 @@ fn returns_clean_400_and_404_errors_and_persists_wal_on_flush() {
         "parse WAL overview",
     );
     assert_eq!(overview["sync_mode"], "buffered");
-    assert!(overview["wal_path"].as_str().unwrap_or("").contains("studio_test.wal"));
+    assert!(overview["wal_path"]
+        .as_str()
+        .unwrap_or("")
+        .contains("studio_test.wal"));
 
     // Invalid Cypher -> 400 Bad Request with { ok: false, error: "..." }
     let err_res = ureq::post(&format!("{base}/api/query")).send_json(json!({
@@ -616,7 +620,12 @@ fn parameterized_query_and_explain_support_and_validation() {
 
     // 4. Non-object params -> 400 Bad Request on /api/query, /api/explain, and /api/profile
     for endpoint in ["/api/query", "/api/explain", "/api/profile"] {
-        for bad_params in [json!([1, 2, 3]), json!("not-an-object"), json!(42), json!(null)] {
+        for bad_params in [
+            json!([1, 2, 3]),
+            json!("not-an-object"),
+            json!(42),
+            json!(null),
+        ] {
             let res = ureq::post(&format!("{base}{endpoint}")).send_json(json!({
                 "cypher": "MATCH (p:Person) RETURN p LIMIT 1",
                 "params": bad_params
@@ -633,9 +642,7 @@ fn parameterized_query_and_explain_support_and_validation() {
                         "expected JSON object error on {endpoint}, got: {err_json}"
                     );
                 }
-                other => panic!(
-                    "expected 400 for non-object params on {endpoint}, got: {other:?}"
-                ),
+                other => panic!("expected 400 for non-object params on {endpoint}, got: {other:?}"),
             }
         }
     }
@@ -719,8 +726,7 @@ fn compact_wal_endpoint_shrinks_file_and_reports_overview_wal_bytes() {
         "open persistent StudioApp",
     );
     let server = ok(
-        StudioServer::bind("127.0.0.1:0", app)
-            .and_then(StudioServer::spawn_in_background),
+        StudioServer::bind("127.0.0.1:0", app).and_then(StudioServer::spawn_in_background),
         "spawn persistent StudioServer",
     );
     let base = server.base_url();
@@ -837,7 +843,10 @@ fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
         "modal-create",
         "modal-ref",
     ] {
-        assert!(html.contains(id), "missing expected v2 UI element id `{id}`");
+        assert!(
+            html.contains(id),
+            "missing expected v2 UI element id `{id}`"
+        );
     }
 
     let js = ok(
@@ -853,7 +862,10 @@ fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
         "exportPngDataUrl",
         "exportTableCsv",
     ] {
-        assert!(js.contains(token), "missing expected v2 JS symbol `{token}`");
+        assert!(
+            js.contains(token),
+            "missing expected v2 JS symbol `{token}`"
+        );
     }
 
     // Seed demo graph
@@ -916,10 +928,7 @@ fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
         );
         if name == "PROFILE Aggregation" {
             assert!(
-                body["profile"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("[rows="),
+                body["profile"].as_str().unwrap_or("").contains("[rows="),
                 "PROFILE Aggregation preset should return profile tree"
             );
         }
@@ -940,7 +949,13 @@ fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
         "parse expand",
     );
     assert_eq!(expand["ok"], true);
-    assert!(expand["graph"]["edges"].as_array().map(Vec::len).unwrap_or(0) >= 1);
+    assert!(
+        expand["graph"]["edges"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0)
+            >= 1
+    );
 
     // Visual + Node -> + Edge -> Inspector Set/AddLabel/Remove -> Delete Edge -> Delete Node
     let created_node = read_json_response(
@@ -954,7 +969,9 @@ fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
         "parse created node",
     );
     assert_eq!(created_node["ok"], true);
-    let new_nid = created_node["graph"]["nodes"][0]["id"].as_u64().unwrap_or(999_999);
+    let new_nid = created_node["graph"]["nodes"][0]["id"]
+        .as_u64()
+        .unwrap_or(999_999);
 
     let add_lbl = read_json_response(
         ok(
@@ -984,7 +1001,9 @@ fn executes_all_phase5_presets_visual_edits_and_v2_ui_assets() {
     );
     assert_eq!(created_edge["ok"], true);
     assert_eq!(created_edge["stats"]["edges_created"], 1);
-    let new_eid = created_edge["graph"]["edges"][0]["id"].as_u64().unwrap_or(999_999);
+    let new_eid = created_edge["graph"]["edges"][0]["id"]
+        .as_u64()
+        .unwrap_or(999_999);
 
     let set_edge_prop = read_json_response(
         ok(
@@ -1143,12 +1162,10 @@ fn range_index_lifecycle_via_api_and_cypher_ddl() {
         ),
         "parse explain reverted",
     );
-    assert!(
-        explain_reverted["plan"]
-            .as_str()
-            .unwrap_or("")
-            .contains("LabelScan")
-    );
+    assert!(explain_reverted["plan"]
+        .as_str()
+        .unwrap_or("")
+        .contains("LabelScan"));
 
     // 7. Cypher DDL CREATE/DROP RANGE INDEX via POST /api/query sets schema_changed=true
     let ddl_create = read_json_response(
@@ -1290,7 +1307,10 @@ fn unique_constraint_lifecycle_and_conflict_handling() {
         "create duplicate after constraint drop",
     );
     assert_eq!(allowed.status(), 200);
-    assert_eq!(read_json_response(allowed, "parse allowed create")["ok"], true);
+    assert_eq!(
+        read_json_response(allowed, "parse allowed create")["ok"],
+        true
+    );
 
     // 7. Cypher CREATE/DROP CONSTRAINT via POST /api/query sets schema_changed=true
     let cypher_create = read_json_response(
@@ -1358,10 +1378,7 @@ fn executes_all_phase6_analytics_procedures_and_subquery_presets() {
     let pr_rows = ok(pr["rows"].as_array().ok_or("missing rows"), "pr rows");
     assert_eq!(pr_rows.len(), 32);
     assert_eq!(pr_rows[0][0]["kind"], "node");
-    let score_sum: f64 = pr_rows
-        .iter()
-        .filter_map(|r| r[1]["value"].as_f64())
-        .sum();
+    let score_sum: f64 = pr_rows.iter().filter_map(|r| r[1]["value"].as_f64()).sum();
     assert!(
         (score_sum - 1.0).abs() < 1e-4,
         "expected PageRank scores to sum to ~1.0, got {score_sum}"
@@ -1407,7 +1424,11 @@ fn executes_all_phase6_analytics_procedures_and_subquery_presets() {
         "expected positive Dijkstra totalCost"
     );
     assert!(
-        dijkstra["graph"]["nodes"].as_array().map(Vec::len).unwrap_or(0) >= 3,
+        dijkstra["graph"]["nodes"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0)
+            >= 3,
         "expected Dijkstra path nodes in graph payload"
     );
 
@@ -1424,7 +1445,10 @@ fn executes_all_phase6_analytics_procedures_and_subquery_presets() {
     assert_eq!(tri["ok"], true);
     assert_eq!(tri["columns"], json!(["node", "triangles"]));
     let tri_rows = ok(tri["rows"].as_array().ok_or("missing tri rows"), "tri rows");
-    assert!(!tri_rows.is_empty(), "expected demo graph to have triangles");
+    assert!(
+        !tri_rows.is_empty(),
+        "expected demo graph to have triangles"
+    );
     assert!(
         tri_rows
             .iter()
@@ -1558,7 +1582,11 @@ fn verifies_v3_ui_assets_151_cypher_reference_counts_and_zero_cdn() {
         "read v3 index.html",
     );
     let css = ok(
-        ok(ureq::get(&format!("{base}/styles.css")).call(), "GET /styles.css").into_string(),
+        ok(
+            ureq::get(&format!("{base}/styles.css")).call(),
+            "GET /styles.css",
+        )
+        .into_string(),
         "read v3 styles.css",
     );
     let js = ok(
@@ -1651,7 +1679,10 @@ fn verifies_v3_ui_assets_151_cypher_reference_counts_and_zero_cdn() {
     let total = kw_count + agg_count + fn_count + proc_count;
 
     assert_eq!(kw_count, 72, "expected 72 keywords in CYPHER_REFERENCE");
-    assert_eq!(agg_count, 11, "expected 11 aggregations in CYPHER_REFERENCE");
+    assert_eq!(
+        agg_count, 11,
+        "expected 11 aggregations in CYPHER_REFERENCE"
+    );
     assert_eq!(fn_count, 57, "expected 57 functions in CYPHER_REFERENCE");
     assert_eq!(proc_count, 11, "expected 11 procedures in CYPHER_REFERENCE");
     assert_eq!(total, 151, "expected 151 total entries in CYPHER_REFERENCE");
@@ -1665,7 +1696,10 @@ fn compact_mode_prepared_cache_and_http11_keep_alive_chunked_and_413() {
     let base = server.base_url();
     let addr = server.local_addr();
 
-    let seed_resp = ok(ureq::post(&format!("{base}/api/seed")).call(), "POST /api/seed");
+    let seed_resp = ok(
+        ureq::post(&format!("{base}/api/seed")).call(),
+        "POST /api/seed",
+    );
     assert_eq!(seed_resp.status(), 200);
 
     // 1. Compact query mode omits table/plan/graph and serializes scalars, lists, maps, nodes, edges, paths directly
@@ -1748,7 +1782,10 @@ fn compact_mode_prepared_cache_and_http11_keep_alive_chunked_and_413() {
         chunk_json.len(),
         std::str::from_utf8(chunk_json).unwrap_or("")
     );
-    ok(stream.write_all(chunk_req.as_bytes()), "write chunked req 2");
+    ok(
+        stream.write_all(chunk_req.as_bytes()),
+        "write chunked req 2",
+    );
     ok(stream.flush(), "flush req 2");
     let (status2, body2) = read_raw_http_response(&mut reader);
     assert_eq!(status2, 200);
@@ -1860,7 +1897,10 @@ fn studio_template_cache_reuses_param_plan_and_invalidates_on_ddl() {
         "parse explain indexed",
     );
     assert!(
-        exp1["plan"].as_str().unwrap_or("").contains("PropertyIndexSeek"),
+        exp1["plan"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PropertyIndexSeek"),
         "expected PropertyIndexSeek in plan, got: {}",
         exp1["plan"]
     );
@@ -1903,6 +1943,59 @@ fn studio_template_cache_reuses_param_plan_and_invalidates_on_ddl() {
         "parse after drop index",
     );
     assert_eq!(p_drop["rows"], json!([["Ada"]]));
+
+    server.shutdown();
+}
+
+#[test]
+fn studio_with_engine_supports_custom_plugins_and_nested_json_params() {
+    use graph_engine::{ArgRef, EvalValue, FnFunction, FunctionContext, QueryEngine};
+
+    let mut engine = QueryEngine::new();
+    ok(
+        engine.register_function(FnFunction::new(
+            "elc.studio.tag",
+            |_ctx: &mut FunctionContext<'_>, args: &[ArgRef<'_>]| {
+                let prefix = args.first().and_then(ArgRef::as_str).unwrap_or("");
+                let code = args.get(1).and_then(ArgRef::as_i64).unwrap_or(0);
+                Ok(EvalValue::from(format!("{prefix}-{code}")))
+            },
+        )),
+        "register custom studio UDF",
+    );
+
+    let app = StudioApp::with_engine(
+        InMemoryGraphStore::new_in_memory(),
+        engine,
+        workspace_baseline_path(),
+    );
+    let server = ok(StudioServer::bind("127.0.0.1:0", app), "bind StudioServer");
+    let server = ok(server.spawn_in_background(), "spawn StudioServer");
+    let base = server.base_url();
+
+    let resp = read_json_response(
+        ok(
+            ureq::post(&format!("{base}/api/query")).send_json(json!({
+                "cypher": "UNWIND $items AS item \
+                           RETURN elc.studio.tag(item.kind, item.code) AS tag, \
+                                  apoc.coll.sort(item.flags) AS flags",
+                "params": {
+                    "items": [
+                        {"kind": "SW", "code": 10, "flags": [3, 1, 2]},
+                        {"kind": "BRK", "code": 20, "flags": [5, 4]}
+                    ]
+                },
+                "compact": true
+            })),
+            "query custom plugin over studio API",
+        ),
+        "parse studio plugin response",
+    );
+    assert_eq!(resp["ok"], true);
+    assert_eq!(
+        resp["rows"],
+        json!([["SW-10", [1, 2, 3]], ["BRK-20", [4, 5]]])
+    );
 
     server.shutdown();
 }

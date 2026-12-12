@@ -174,3 +174,35 @@ Faz 1 dalları birleştirilip `cargo test --workspace` geçtikten sonra yürüt�
   - Sıfır-klonlu `UNWIND $param` (`BindingValue::ParamElem` + `try_borrow_index_key`), akışlı üst-düzey `CreateOp`, şema-sürümlü `QueryEngine::plan_template` (`PropertyIndexSeek { value_param }`) + `StudioApp` şablon plan önbelleği, `;`-siz tekil sorgu fast path'i ve Keep-Alive bağlantı başı `mpsc`/tampon yeniden kullanımı
 - [x] **Canlı Doğrulama, Skill/Dokümantasyon Güncellemesi & Son Denetim**:
   - Canlı 3 yönlü benchmark (`1 PASS`, `27 IMPROVED`, `0 REGRESSION`; `Batch Node 10k` `35.79M ops/s`, `WAL Batch 10k fsync=off` `10.38M ops/s`, Docker HTTP okumaları `132–170 µs` p50, `WITH + Aggregation` `10.3x` / `OPTIONAL MATCH` `7.5x` öz-hızlanma), 4 `.agent/skills/*/SKILL.md` + `docs/ARCHITECTURE.md` + `PLAN.md` güncellemesi, `cargo test --workspace` (201 passed, 0 failed, 0 ignored) ve `cargo clippy --workspace --all-targets -- -D warnings` (0 uyarı)
+
+---
+
+## Faz 10: Tam Cypher Sözdizimi Uyumluluğu, `$param` Map/`List<Map>` & `:A|B` Label Birleşimleri
+- [x] **Zengin Parametre & İfade Desteği (`crates/graph-{cypher,engine,studio}`)**:
+  - `QueryParams(BTreeMap<String, EvalValue>)` ile iç içe `Map` / `List<Map>` desteği, `ExecCtx::param_lists` `ParamListRef::{Prop, Eval}` genellemesi, `EvalValueSeed` Studio JSON girişi, noktalı isim-uzaylı fonksiyonlar (`a.b.c(...)`), `acos`/`asin`/`atan`/`atan2`/`radians`/`degrees` + 3 argümanlı yuvarlama modlu `round` ve `:A|B` düğüm label birleşimleri (`MultiLabelScan`, `MultiPropertyIndexSeek`)
+
+## Faz 11: Adlandırılmış İndeks DDL, Transaction Yönetimi & `db.awaitIndexes()`
+- [x] **KALICI Adlandırılmış İndeks & Transaction Kontrolü (`crates/graph-{core,storage,cypher,engine}`)**:
+  - WAL etiketleri `23..=25` + `compact_wal()` + `UndoOp` destekli `CREATE [RANGE] INDEX <name> IF NOT EXISTS FOR ... ON ...`, `DROP INDEX <name> IF EXISTS`, `SHOW TRANSACTIONS` / `TERMINATE TRANSACTIONS` (`YIELD`/`WHERE` ve açık tx rollback) ile void `CALL db.awaitIndexes()` prosedürü
+
+## Faz 12: Sıfır-Kilitli / Sıfır-Klonlu Eklenti SDK (`crates/graph-engine/src/registry.rs`, `graph-studio`)
+- [x] **Genişletilebilir `ProcedureRegistry` & `GraphPlugin` Altyapısı**:
+  - `ArgRef<'a>`, `FunctionContext`, `ProcedureContext` (`&mut dyn GraphStore` + iç içe Cypher), `CypherFunction`, `CypherProcedure` (`Read`/`Write`, `Void`, `manages_own_transactions`), `FnFunction`/`FnProcedure`, `AlgoAndDbPlugin`, `QueryEngine` eklenti API'leri ve `StudioApp::with_engine`
+
+## Faz 13: Yerleşik `ApocPlugin` Fonksiyonları & Yazma Prosedürleri (`crates/graph-engine/src/apoc.rs`)
+- [x] **11 APOC Fonksiyon ve Yazma Prosedürü**:
+  - `apoc.convert.{fromJsonList,toJson}`, `apoc.coll.{toSet,sort}`, `apoc.text.{join,split}`, `apoc.bitwise.op`, `apoc.create.{addLabels,removeLabels,setLabels,relationship}`
+
+## Faz 14: Toplu Transaction Yönetimli `apoc.periodic.iterate`, `apoc.cypher.run` & GraphML Export
+- [x] **3 Gelişmiş APOC Prosedürü**:
+  - `apoc.periodic.iterate` (`batchSize`, `parallel`, `retries`, `params`, `iterateList`, 13 APOC sütunu, parça başına bağımsız commit/rollback), `apoc.cypher.run` (salt-okunur) ve `apoc.export.graphml.all` (`stream: true` & dosya çıktısı)
+
+## Faz 15: Uçtan Uca E2E Simülasyon, Benchmark (%5 Kapısı), Skill & Dokümantasyon
+- [x] **Doğrulama, Performans & Sürekli Öğrenme**:
+  - `phase10_plugins_and_apoc` (Ingest -> Base Model -> Island Bridge + özel `GraphPlugin`) ve `StudioApp::with_engine` HTTP testi, `scenarios.rs` Family 7 (**32 senaryo**), `benchmarks/baseline.json` & `benchmarks/BENCHMARK_LOG.md`, yeni `.agent/skills/plugin-and-apoc/SKILL.md` + mevcut skill/doküman güncellemeleri ve sıfır hatalı `cargo test` + `clippy` denetimi
+
+## Faz 16: Neo4j Bolt v4.4 & v5.x İkili Protokolü ve PackStream v1 Uyumluluğu
+- [x] **Bolt Protokolü, `dbms.components()` & Docker/CLI Entegrasyonu**:
+  - `graph-engine::algo`: Yerleşik `dbms.components()` prosedürü (`"Neo4j Kernel"`, `["5.26.0"]`, `"community"`) ve `StudioApp::{engine, execute_cypher_cached}`
+  - `graph-studio::bolt::{mod, packstream}`: PackStream v1 (`Node`, `Edge`, `Path`, temporal yapılar, `List<Map>` parametreleri), Bolt v4.4 & v5.0–5.4 durum makinesi (`HELLO`, `LOGON`/`LOGOFF`, `ROUTE`, `TELEMETRY`, `BEGIN`/`RUN`/`PULL`/`DISCARD`/`COMMIT`/`ROLLBACK`/`RESET`/`GOODBYE`, `NEO4J_AUTH`, `BoltTxDropGuard`)
+  - `server.rs` / `cli.rs` / `Dockerfile` / `tests/bolt_protocol.rs`: Tek aktörlü `ServerDispatch::{Http, Bolt}` FIFO tx izolasyonu, `--bolt-port 7687`, `--bolt-auth`, `EXPOSE 7475 7687` ve uçtan uca Bolt TCP testleri

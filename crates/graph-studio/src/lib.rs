@@ -2,11 +2,13 @@
 //! REST JSON API, Tech & Movies demo dataset seeder, and embedded offline Graph Studio Web UI.
 
 pub mod api;
+pub mod bolt;
 pub mod cli;
 pub mod demo;
 pub mod server;
 
 pub use api::{split_statements, HttpResponse, StudioApp};
+pub use bolt::BoltAuth;
 pub use cli::{CliArgs, FsyncArg};
 pub use demo::{seed_demo_graph, SeedSummary};
 pub use graph_core;
@@ -31,13 +33,22 @@ pub fn run_studio(args: CliArgs) -> Result<()> {
     };
 
     let bind_addr = args.bind_addr();
-    let server = StudioServer::bind(&bind_addr, app)?;
+    let bolt_auth = args.resolve_bolt_auth()?;
+    let server = if args.bolt_port > 0 {
+        StudioServer::bind_with_bolt(&bind_addr, &args.bolt_bind_addr(), bolt_auth, app)?
+    } else {
+        StudioServer::bind(&bind_addr, app)?
+    };
     let url = server
         .base_url()
         .unwrap_or_else(|| format!("http://{bind_addr}"));
+    let bolt_url = server.bolt_addr().map(|a| format!("bolt://{a}"));
 
     println!("Rust Graph Studio v{}", env!("CARGO_PKG_VERSION"));
     println!("  URL:      {url}");
+    if let Some(b_url) = bolt_url {
+        println!("  Bolt:     {b_url}");
+    }
     println!("  Storage:  {storage_desc}");
     println!("  Graph:    {node_count} nodes, {edge_count} edges");
     println!("  Baseline: {}", args.baseline_path.display());

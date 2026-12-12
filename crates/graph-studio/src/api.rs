@@ -107,11 +107,54 @@ pub struct StudioApp {
 impl StudioApp {
     /// Creates a new `StudioApp` wrapping an already-opened store and benchmark baseline path.
     pub fn new(store: InMemoryGraphStore, baseline_path: PathBuf) -> Self {
+        Self::with_engine(store, QueryEngine::new(), baseline_path)
+    }
+
+    /// Creates a new `StudioApp` using a preconfigured [`QueryEngine`] (e.g. with custom plugins).
+    pub fn with_engine(
+        store: InMemoryGraphStore,
+        engine: QueryEngine,
+        baseline_path: PathBuf,
+    ) -> Self {
         Self {
             store,
-            engine: QueryEngine::new(),
+            engine,
             prepared_cache: HashMap::new(),
             baseline_path,
+        }
+    }
+
+    /// Returns a shared reference to the embedded [`QueryEngine`].
+    #[inline]
+    pub const fn engine(&self) -> &QueryEngine {
+        &self.engine
+    }
+
+    /// Returns a mutable reference to the embedded [`QueryEngine`] for plugin registration.
+    #[inline]
+    pub fn engine_mut(&mut self) -> &mut QueryEngine {
+        &mut self.engine
+    }
+
+    /// Executes a single Cypher query using the schema-versioned prepared & template cache.
+    pub fn execute_cypher_cached(
+        &mut self,
+        cypher: &str,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        let schema_ver = self.store.schema_version();
+        self.ensure_template_cached(cypher, schema_ver)?;
+        let entry = self.prepared_cache.get(cypher).ok_or_else(|| {
+            graph_core::GraphError::Execution("prepared query cache missing entry".to_owned())
+        })?;
+        match &entry.template_plan {
+            Some((ver, Some(plan))) if *ver == schema_ver => {
+                self.engine
+                    .execute_prepared_plan(&mut self.store, &entry.prepared, plan, params)
+            }
+            _ => self
+                .engine
+                .execute_prepared(&mut self.store, &entry.prepared, params),
         }
     }
 
@@ -232,8 +275,8 @@ impl StudioApp {
                 _,
                 "/" | "/index.html" | "/styles.css" | "/app.js" | "/api/health" | "/api/overview"
                 | "/api/query" | "/api/explain" | "/api/profile" | "/api/indexes"
-                | "/api/constraints" | "/api/seed" | "/api/clear" | "/api/flush"
-                | "/api/compact" | "/api/benchmarks",
+                | "/api/constraints" | "/api/seed" | "/api/clear" | "/api/flush" | "/api/compact"
+                | "/api/benchmarks",
             ) => HttpResponse::error(405, format!("method {method} not allowed for {path}")),
             _ => HttpResponse::error(404, format!("route not found: {path}")),
         }
@@ -369,32 +412,17 @@ impl StudioApp {
         schema_changed: &mut bool,
     ) -> std::result::Result<QueryResult, HttpResponse> {
         if compact {
-            let schema_ver = self.store.schema_version();
-            if let Err(err) = self.ensure_template_cached(stmt, schema_ver) {
-                return Err(graph_error_to_response(&err));
-            }
-            let Some(entry) = self.prepared_cache.get(stmt) else {
-                return Err(HttpResponse::error(500, "prepared query cache missing entry"));
-            };
-            let res = match &entry.template_plan {
-                Some((ver, Some(plan))) if *ver == schema_ver => {
-                    self.engine
-                        .execute_prepared_plan(&mut self.store, &entry.prepared, plan, params)
-                }
-                _ => match self.engine.explain_prepared(&self.store, &entry.prepared, params) {
-                    Ok(plan) => self
-                        .engine
-                        .execute_prepared_plan(&mut self.store, &entry.prepared, &plan, params),
-                    Err(err) => Err(err),
-                },
-            };
-            res.map_err(|err| graph_error_to_response(&err))
+            self.execute_cypher_cached(stmt, params)
+                .map_err(|err| graph_error_to_response(&err))
         } else {
             if let Err(err) = self.ensure_prepared_cached(stmt) {
                 return Err(graph_error_to_response(&err));
             }
             let Some(entry) = self.prepared_cache.get(stmt) else {
-                return Err(HttpResponse::error(500, "prepared query cache missing entry"));
+                return Err(HttpResponse::error(
+                    500,
+                    "prepared query cache missing entry",
+                ));
             };
             let plan = match self
                 .engine
@@ -794,9 +822,7 @@ impl StudioApp {
             ApiIndexKind::Exact => {
                 GraphStore::create_property_index(&mut self.store, label, property)
             }
-            ApiIndexKind::Range => {
-                GraphStore::create_range_index(&mut self.store, label, property)
-            }
+            ApiIndexKind::Range => GraphStore::create_range_index(&mut self.store, label, property),
         };
         if let Err(err) = res {
             return graph_error_to_response(&err);
@@ -941,13 +967,18 @@ impl StudioApp {
                 .engine
                 .execute(&mut self.store, "MATCH (n) DETACH DELETE n")
             {
-                return HttpResponse::error(500, format!("failed to reset store before seed: {err}"));
+                return HttpResponse::error(
+                    500,
+                    format!("failed to reset store before seed: {err}"),
+                );
             }
         }
 
         let summary = match seed_demo_graph(&mut self.store) {
             Ok(s) => s,
-            Err(err) => return HttpResponse::error(500, format!("failed to seed demo graph: {err}")),
+            Err(err) => {
+                return HttpResponse::error(500, format!("failed to seed demo graph: {err}"))
+            }
         };
 
         let overview = self.build_overview();
@@ -1190,8 +1221,8 @@ where
         {
             let mut out = QueryParams::new();
             while let Some(key) = map.next_key::<String>()? {
-                let prop = map.next_value_seed(PropertyValueSeed { key: &key })?;
-                out.insert(key, prop);
+                let val = map.next_value_seed(EvalValueSeed { key: &key })?;
+                out.insert(key, val);
             }
             Ok(Some(out))
         }
@@ -1200,12 +1231,12 @@ where
     deserializer.deserialize_any(ParamsObjectVisitor)
 }
 
-struct PropertyValueSeed<'a> {
+struct EvalValueSeed<'a> {
     key: &'a str,
 }
 
-impl<'de> DeserializeSeed<'de> for PropertyValueSeed<'_> {
-    type Value = PropertyValue;
+impl<'de> DeserializeSeed<'de> for EvalValueSeed<'_> {
+    type Value = EvalValue;
 
     fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
     where
@@ -1215,39 +1246,39 @@ impl<'de> DeserializeSeed<'de> for PropertyValueSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for PropertyValueSeed<'_> {
-    type Value = PropertyValue;
+impl<'de> Visitor<'de> for EvalValueSeed<'_> {
+    type Value = EvalValue;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a scalar or list parameter value")
+        formatter.write_str("a scalar, list, or map parameter value")
     }
 
     fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
     where
         E: DeError,
     {
-        Ok(PropertyValue::Null)
+        Ok(EvalValue::null())
     }
 
     fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
     where
         E: DeError,
     {
-        Ok(PropertyValue::Null)
+        Ok(EvalValue::null())
     }
 
     fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E>
     where
         E: DeError,
     {
-        Ok(PropertyValue::Bool(v))
+        Ok(EvalValue::from(v))
     }
 
     fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
     where
         E: DeError,
     {
-        Ok(PropertyValue::Int(v))
+        Ok(EvalValue::from(v))
     }
 
     fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
@@ -1255,8 +1286,8 @@ impl<'de> Visitor<'de> for PropertyValueSeed<'_> {
         E: DeError,
     {
         match i64::try_from(v) {
-            Ok(i) => Ok(PropertyValue::Int(i)),
-            Err(_) => Ok(PropertyValue::Float(v as f64)),
+            Ok(i) => Ok(EvalValue::from(i)),
+            Err(_) => Ok(EvalValue::from(v as f64)),
         }
     }
 
@@ -1265,7 +1296,7 @@ impl<'de> Visitor<'de> for PropertyValueSeed<'_> {
         E: DeError,
     {
         if v.is_finite() {
-            Ok(PropertyValue::Float(v))
+            Ok(EvalValue::from(v))
         } else {
             Err(E::custom(format!(
                 "parameter '${}' contains a non-finite number",
@@ -1278,14 +1309,14 @@ impl<'de> Visitor<'de> for PropertyValueSeed<'_> {
     where
         E: DeError,
     {
-        Ok(PropertyValue::String(v.to_owned()))
+        Ok(EvalValue::from(v))
     }
 
     fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E>
     where
         E: DeError,
     {
-        Ok(PropertyValue::String(v))
+        Ok(EvalValue::from(v))
     }
 
     fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
@@ -1293,20 +1324,22 @@ impl<'de> Visitor<'de> for PropertyValueSeed<'_> {
         A: SeqAccess<'de>,
     {
         let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(elem) = seq.next_element_seed(PropertyValueSeed { key: self.key })? {
+        while let Some(elem) = seq.next_element_seed(EvalValueSeed { key: self.key })? {
             items.push(elem);
         }
-        Ok(PropertyValue::List(items))
+        Ok(EvalValue::from_list(items))
     }
 
-    fn visit_map<A>(self, _map: A) -> std::result::Result<Self::Value, A::Error>
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
-        Err(A::Error::custom(format!(
-            "parameter '${}' cannot contain a nested JSON object",
-            self.key
-        )))
+        let mut out = BTreeMap::new();
+        while let Some(k) = map.next_key::<String>()? {
+            let v = map.next_value_seed(EvalValueSeed { key: self.key })?;
+            out.insert(k, v);
+        }
+        Ok(EvalValue::Map(out))
     }
 }
 
@@ -1352,9 +1385,7 @@ impl Serialize for CompactEvalValue<'_> {
     {
         match self.0 {
             EvalValue::Scalar(pv) => CompactPropertyValue(pv).serialize(serializer),
-            EvalValue::List(items) => {
-                serializer.collect_seq(items.iter().map(CompactEvalValue))
-            }
+            EvalValue::List(items) => serializer.collect_seq(items.iter().map(CompactEvalValue)),
             EvalValue::Map(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
                 for (k, v) in entries {
@@ -1874,10 +1905,7 @@ fn load_neo4j_comparison_from_log(log_path: &Path) -> Option<Neo4jComparisonDto>
     for section in text.split("\n## Run — ").skip(1) {
         let mut lines = section.lines();
         let header_line = lines.next().unwrap_or("");
-        let recorded_at = header_line
-            .split_whitespace()
-            .next()
-            .map(str::to_owned);
+        let recorded_at = header_line.split_whitespace().next().map(str::to_owned);
 
         let mut neo4j_version: Option<String> = None;
         let mut scenarios = BTreeMap::new();
@@ -2128,52 +2156,68 @@ mod tests {
 
     #[test]
     fn parses_and_validates_query_params() {
-        let ok_req: std::result::Result<CypherRequest, _> = serde_json::from_value(serde_json::json!({
-            "cypher": "RETURN 1",
-            "params": {
-                "name": "Ada",
-                "age": 36,
-                "score": 98.5,
-                "active": true,
-                "empty": null,
-                "tags": ["rust", 1, false]
-            }
-        }));
+        let ok_req: std::result::Result<CypherRequest, _> =
+            serde_json::from_value(serde_json::json!({
+                "cypher": "RETURN 1",
+                "params": {
+                    "name": "Ada",
+                    "age": 36,
+                    "score": 98.5,
+                    "active": true,
+                    "empty": null,
+                    "tags": ["rust", 1, false],
+                    "nested": { "x": 1 },
+                    "batch": [{ "id": "sw-1", "props": { "normalOpen": true } }]
+                }
+            }));
         assert!(ok_req.is_ok());
         if let Ok(req) = ok_req {
             assert!(!req.compact);
             let map = req.params.unwrap_or_default();
-            assert_eq!(map.get("name"), Some(&PropertyValue::from("Ada")));
-            assert_eq!(map.get("age"), Some(&PropertyValue::Int(36)));
-            assert_eq!(map.get("score"), Some(&PropertyValue::Float(98.5)));
-            assert_eq!(map.get("active"), Some(&PropertyValue::Bool(true)));
-            assert_eq!(map.get("empty"), Some(&PropertyValue::Null));
+            assert_eq!(map.get("name"), Some(&EvalValue::from("Ada")));
+            assert_eq!(map.get("age"), Some(&EvalValue::from(36_i64)));
+            assert_eq!(map.get("score"), Some(&EvalValue::from(98.5)));
+            assert_eq!(map.get("active"), Some(&EvalValue::from(true)));
+            assert_eq!(map.get("empty"), Some(&EvalValue::null()));
             assert_eq!(
                 map.get("tags"),
-                Some(&PropertyValue::List(vec![
+                Some(&EvalValue::Scalar(PropertyValue::List(vec![
                     PropertyValue::from("rust"),
                     PropertyValue::Int(1),
                     PropertyValue::Bool(false),
-                ]))
+                ])))
             );
+            assert!(
+                matches!(map.get("nested"), Some(EvalValue::Map(m)) if m.get("x") == Some(&EvalValue::from(1_i64)))
+            );
+            assert!(matches!(map.get("batch"), Some(EvalValue::List(items)) if items.len() == 1));
         }
 
         // Omitted params defaults to None; compact flag deserializes cleanly.
         let omitted: std::result::Result<CypherRequest, _> =
             serde_json::from_value(serde_json::json!({ "cypher": "RETURN 1", "compact": true }));
-        assert!(matches!(omitted, Ok(CypherRequest { params: None, compact: true, .. })));
+        assert!(matches!(
+            omitted,
+            Ok(CypherRequest {
+                params: None,
+                compact: true,
+                ..
+            })
+        ));
 
-        // Non-object params & nested object params rejected.
+        // Non-object params rejected.
         for bad in [
             serde_json::json!([1, 2]),
             serde_json::json!("bad"),
             serde_json::json!(42),
             serde_json::json!(null),
-            serde_json::json!({ "nested": { "x": 1 } }),
         ] {
             let body = serde_json::json!({ "cypher": "RETURN 1", "params": bad });
             let err = serde_json::from_value::<CypherRequest>(body);
-            assert!(err.is_err(), "expected invalid params to fail deserialization");
+            assert!(
+                err.is_err(),
+                "expected invalid params to fail deserialization"
+            );
         }
     }
 }

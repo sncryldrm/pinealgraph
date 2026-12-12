@@ -1,6 +1,8 @@
 //! Command-line argument definitions for `graph-studio`.
 
+use crate::bolt::BoltAuth;
 use clap::{Parser, ValueEnum};
+use graph_core::Result;
 use graph_storage::{StorageConfig, SyncMode};
 use std::fmt;
 use std::path::PathBuf;
@@ -50,6 +52,14 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 7475)]
     pub port: u16,
 
+    /// Bind TCP port for Neo4j Bolt v4.4/v5.x wire protocol (0 disables Bolt).
+    #[arg(long, default_value_t = 7687)]
+    pub bolt_port: u16,
+
+    /// Optional Bolt authentication (`none` or `user/password`; falls back to `NEO4J_AUTH`).
+    #[arg(long, value_name = "SPEC")]
+    pub bolt_auth: Option<String>,
+
     /// Optional WAL file path for durable disk persistence (runs in-memory if omitted).
     #[arg(long, value_name = "PATH")]
     pub db: Option<PathBuf>,
@@ -80,6 +90,22 @@ impl CliArgs {
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+
+    /// Formats the `host:bolt_port` bind address string.
+    pub fn bolt_bind_addr(&self) -> String {
+        format!("{}:{}", self.host, self.bolt_port)
+    }
+
+    /// Resolves Bolt authentication from `--bolt-auth`, falling back to `NEO4J_AUTH`, or `None`.
+    pub fn resolve_bolt_auth(&self) -> Result<BoltAuth> {
+        if let Some(spec) = &self.bolt_auth {
+            return BoltAuth::parse(spec);
+        }
+        if let Ok(env_spec) = std::env::var("NEO4J_AUTH") {
+            return BoltAuth::parse(&env_spec);
+        }
+        Ok(BoltAuth::None)
+    }
 }
 
 #[cfg(test)]
@@ -98,10 +124,15 @@ mod tests {
         let args = parse_ok(&["graph-studio"]);
         assert_eq!(args.host, "127.0.0.1");
         assert_eq!(args.port, 7475);
+        assert_eq!(args.bolt_port, 7687);
+        assert_eq!(args.bolt_auth, None);
         assert_eq!(args.db, None);
         assert_eq!(args.fsync, FsyncArg::On);
         assert!(!args.seed_demo);
-        assert_eq!(args.baseline_path, PathBuf::from("benchmarks/baseline.json"));
+        assert_eq!(
+            args.baseline_path,
+            PathBuf::from("benchmarks/baseline.json")
+        );
         assert_eq!(args.bind_addr(), "127.0.0.1:7475");
         assert_eq!(args.storage_config(), StorageConfig::in_memory());
     }
@@ -142,5 +173,25 @@ mod tests {
     fn rejects_invalid_fsync_value() {
         let res = CliArgs::try_parse_from(["graph-studio", "--fsync", "always"]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn parses_bolt_flags_and_auth() {
+        let args = parse_ok(&[
+            "graph-studio",
+            "--bolt-port",
+            "0",
+            "--bolt-auth",
+            "neo4j/pass123",
+        ]);
+        assert_eq!(args.bolt_port, 0);
+        assert_eq!(args.bolt_auth.as_deref(), Some("neo4j/pass123"));
+        assert_eq!(
+            args.resolve_bolt_auth().ok(),
+            Some(BoltAuth::Basic {
+                username: "neo4j".to_owned(),
+                password: "pass123".to_owned(),
+            })
+        );
     }
 }

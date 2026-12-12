@@ -29,10 +29,10 @@ COPY --from=builder /usr/src/rust-graph-db/target/release/graph-studio /usr/loca
 USER rgdb
 WORKDIR /data
 VOLUME ["/data"]
-EXPOSE 7475
+EXPOSE 7475 7687
 
 HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=10 \
     CMD curl -fsS http://127.0.0.1:7475/api/health >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/graph-studio"]
-CMD ["--host", "0.0.0.0", "--port", "7475", "--db", "/data/graph.wal", "--fsync", "on"]
+CMD ["--host", "0.0.0.0", "--port", "7475", "--bolt-port", "7687", "--db", "/data/graph.wal", "--fsync", "on"]

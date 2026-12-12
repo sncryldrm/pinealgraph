@@ -164,7 +164,10 @@ pub fn seed_demo_graph<S: GraphStore>(store: &mut S) -> Result<SeedSummary> {
             props(vec![
                 ("name", PropertyValue::from("Linux Foundation")),
                 ("founded", PropertyValue::from(2000_i64)),
-                ("industry", PropertyValue::from("Open Source Infrastructure")),
+                (
+                    "industry",
+                    PropertyValue::from("Open Source Infrastructure"),
+                ),
                 ("employees", PropertyValue::from(420_i64)),
             ]),
         ),
@@ -607,7 +610,10 @@ pub fn seed_demo_graph<S: GraphStore>(store: &mut S) -> Result<SeedSummary> {
             ada,
             rust_graph_db,
             "BUILT".to_owned(),
-            props(vec![("role", PropertyValue::from("Storage & Arena Design"))]),
+            props(vec![(
+                "role",
+                PropertyValue::from("Storage & Arena Design"),
+            )]),
         ),
         (
             maya,
@@ -779,7 +785,10 @@ pub fn seed_demo_graph<S: GraphStore>(store: &mut S) -> Result<SeedSummary> {
             alan,
             imitation_game,
             "KNOWS".to_owned(),
-            props(vec![("context", PropertyValue::from("Biographical Subject"))]),
+            props(vec![(
+                "context",
+                PropertyValue::from("Biographical Subject"),
+            )]),
         ),
     ];
 

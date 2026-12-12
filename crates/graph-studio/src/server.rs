@@ -5,10 +5,15 @@
 //! execution runs sequentially on `&mut StudioApp` over an `mpsc` channel (zero `Arc`/`Mutex`/`RwLock`).
 
 use crate::api::{HttpResponse, StudioApp};
+use crate::bolt::{
+    execute_bolt_action, handle_bolt_connection, BoltAction, BoltAuth, BoltDispatch, BoltExecReply,
+};
 use graph_core::{GraphError, Result};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -32,11 +37,77 @@ const MAX_CONCURRENT_CONNS: usize = 64;
 /// without any `Arc`, `Mutex`, or `RwLock`.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-struct HttpDispatch {
+pub(crate) struct HttpDispatch {
     method: String,
     url: String,
     body: Vec<u8>,
     reply_tx: Sender<HttpResponse>,
+}
+
+pub(crate) enum ServerDispatch {
+    Http(HttpDispatch),
+    Bolt(BoltDispatch),
+}
+
+struct ActorRunner {
+    app: StudioApp,
+    bolt_tx_owner: Option<u64>,
+    bolt_tx_seq: u64,
+    deferred: VecDeque<ServerDispatch>,
+}
+
+impl ActorRunner {
+    fn new(app: StudioApp) -> Self {
+        Self {
+            app,
+            bolt_tx_owner: None,
+            bolt_tx_seq: 0,
+            deferred: VecDeque::new(),
+        }
+    }
+
+    fn dispatch(&mut self, msg: ServerDispatch) {
+        if let Some(owner) = self.bolt_tx_owner {
+            let is_owner = matches!(&msg, ServerDispatch::Bolt(b) if b.conn_id == owner);
+            if !is_owner {
+                self.deferred.push_back(msg);
+                return;
+            }
+        }
+        self.execute_one(msg);
+        while self.bolt_tx_owner.is_none() {
+            let Some(next) = self.deferred.pop_front() else {
+                break;
+            };
+            self.execute_one(next);
+        }
+    }
+
+    fn execute_one(&mut self, msg: ServerDispatch) {
+        match msg {
+            ServerDispatch::Http(http) => {
+                let resp = self.app.handle_request(&http.method, &http.url, &http.body);
+                let _ = http.reply_tx.send(resp);
+            }
+            ServerDispatch::Bolt(bolt) => {
+                let conn_id = bolt.conn_id;
+                let action_is_begin = matches!(&bolt.action, BoltAction::Begin);
+                let action_ends_tx = matches!(
+                    &bolt.action,
+                    BoltAction::Commit | BoltAction::Rollback | BoltAction::Disconnect
+                );
+                let reply = execute_bolt_action(&mut self.app, bolt.action, &mut self.bolt_tx_seq);
+                if action_is_begin && matches!(reply, BoltExecReply::OkUnit { .. }) {
+                    self.bolt_tx_owner = Some(conn_id);
+                } else if action_ends_tx && self.bolt_tx_owner == Some(conn_id) {
+                    self.bolt_tx_owner = None;
+                }
+                if let Some(reply_tx) = bolt.reply_tx {
+                    let _ = reply_tx.send(reply);
+                }
+            }
+        }
+    }
 }
 
 struct ConnTokenGuard {
@@ -49,24 +120,28 @@ impl Drop for ConnTokenGuard {
     }
 }
 
-/// Embedded HTTP/1.1 Keep-Alive server owning both `TcpListener` and [`StudioApp`] exclusively (zero locks).
+/// Embedded HTTP/1.1 Keep-Alive + optional Bolt v4.4/v5.x server owning [`StudioApp`] exclusively (zero locks).
 pub struct StudioServer {
     listener: TcpListener,
+    bolt_listener: Option<TcpListener>,
+    bolt_auth: BoltAuth,
     app: StudioApp,
     local_addr: Option<SocketAddr>,
+    bolt_addr: Option<SocketAddr>,
 }
 
 impl fmt::Debug for StudioServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StudioServer")
             .field("local_addr", &self.local_addr)
+            .field("bolt_addr", &self.bolt_addr)
             .field("app", &self.app)
             .finish()
     }
 }
 
 impl StudioServer {
-    /// Binds a `TcpListener` on `addr` (e.g., `"127.0.0.1:7475"` or `"127.0.0.1:0"`).
+    /// Binds an HTTP-only `TcpListener` on `addr` (e.g., `"127.0.0.1:7475"` or `"127.0.0.1:0"`).
     pub fn bind(addr: &str, app: StudioApp) -> Result<Self> {
         let listener = TcpListener::bind(addr).map_err(|err| {
             GraphError::Execution(format!("failed to bind HTTP server on {addr}: {err}"))
@@ -74,15 +149,49 @@ impl StudioServer {
         let local_addr = listener.local_addr().ok();
         Ok(Self {
             listener,
+            bolt_listener: None,
+            bolt_auth: BoltAuth::None,
             app,
             local_addr,
+            bolt_addr: None,
         })
     }
 
-    /// Returns the resolved local socket address (especially useful when bound to port `0`).
+    /// Binds both the HTTP Keep-Alive listener (`http_addr`) and a Neo4j Bolt v4.4/v5.x listener (`bolt_addr`).
+    pub fn bind_with_bolt(
+        http_addr: &str,
+        bolt_addr: &str,
+        bolt_auth: BoltAuth,
+        app: StudioApp,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(http_addr).map_err(|err| {
+            GraphError::Execution(format!("failed to bind HTTP server on {http_addr}: {err}"))
+        })?;
+        let bolt_listener = TcpListener::bind(bolt_addr).map_err(|err| {
+            GraphError::Execution(format!("failed to bind Bolt server on {bolt_addr}: {err}"))
+        })?;
+        let local_addr = listener.local_addr().ok();
+        let resolved_bolt_addr = bolt_listener.local_addr().ok();
+        Ok(Self {
+            listener,
+            bolt_listener: Some(bolt_listener),
+            bolt_auth,
+            app,
+            local_addr,
+            bolt_addr: resolved_bolt_addr,
+        })
+    }
+
+    /// Returns the resolved local HTTP socket address (especially useful when bound to port `0`).
     #[inline]
     pub const fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
+    }
+
+    /// Returns the resolved local Bolt socket address if Bolt is enabled.
+    #[inline]
+    pub const fn bolt_addr(&self) -> Option<SocketAddr> {
+        self.bolt_addr
     }
 
     /// Returns the `http://<ip>:<port>` base URL for this bound server, if IP-backed.
@@ -96,46 +205,101 @@ impl StudioServer {
         &self.app
     }
 
-    /// Runs the single-threaded request loop synchronously until the listener closes.
-    pub fn serve_forever(mut self) -> Result<()> {
-        let (req_tx, req_rx) = mpsc::channel::<HttpDispatch>();
+    /// Runs the single-threaded request loop synchronously until listeners close.
+    pub fn serve_forever(self) -> Result<()> {
+        let (req_tx, req_rx) = mpsc::channel::<ServerDispatch>();
         let (_accept_shutdown_tx, accept_shutdown_rx) = mpsc::channel::<()>();
+        let (_bolt_shutdown_tx, bolt_shutdown_rx) = mpsc::channel::<()>();
         let listener = self.listener;
 
+        let http_tx = req_tx.clone();
         let accept_handle = thread::Builder::new()
             .name("graph-studio-accept".to_owned())
-            .spawn(move || run_accept_loop(listener, req_tx, accept_shutdown_rx))?;
+            .spawn(move || run_accept_loop(listener, http_tx, accept_shutdown_rx))?;
 
+        let bolt_accept_handle = match self.bolt_listener {
+            Some(bolt_listener) => {
+                let bolt_tx = req_tx.clone();
+                let bolt_auth = self.bolt_auth;
+                let bolt_addr_str = self
+                    .bolt_addr
+                    .map_or_else(|| "127.0.0.1:7687".to_owned(), |a| a.to_string());
+                Some(
+                    thread::Builder::new()
+                        .name("graph-studio-bolt-accept".to_owned())
+                        .spawn(move || {
+                            run_bolt_accept_loop(
+                                bolt_listener,
+                                bolt_addr_str,
+                                bolt_auth,
+                                bolt_tx,
+                                bolt_shutdown_rx,
+                            )
+                        })?,
+                )
+            }
+            None => None,
+        };
+        drop(req_tx);
+
+        let mut actor = ActorRunner::new(self.app);
         for msg in req_rx {
-            let resp = self.app.handle_request(&msg.method, &msg.url, &msg.body);
-            let _ = msg.reply_tx.send(resp);
+            actor.dispatch(msg);
         }
 
         let _ = accept_handle.join();
+        if let Some(h) = bolt_accept_handle {
+            let _ = h.join();
+        }
         Ok(())
     }
 
     /// Spawns the server onto background threads for integration testing and embedded usage.
     ///
-    /// Ownership of both `TcpListener` and `StudioApp` moves exclusively into worker threads;
+    /// Ownership of `TcpListener`(s) and `StudioApp` moves exclusively into worker threads;
     /// shutdown is coordinated purely via `mpsc` channels (zero `Arc`/`Mutex`/`RwLock`).
     pub fn spawn_in_background(self) -> Result<RunningStudioServer> {
         let local_addr = self.local_addr.ok_or_else(|| {
-            GraphError::Execution("server did not expose a TCP socket address".to_owned())
+            GraphError::Execution("server did not expose an HTTP socket address".to_owned())
         })?;
-        let (req_tx, req_rx) = mpsc::channel::<HttpDispatch>();
+        let (req_tx, req_rx) = mpsc::channel::<ServerDispatch>();
         let (accept_shutdown_tx, accept_shutdown_rx) = mpsc::channel::<()>();
         let (app_shutdown_tx, app_shutdown_rx) = mpsc::channel::<()>();
 
         let listener = self.listener;
-        let mut app = self.app;
-
+        let http_req_tx = req_tx.clone();
         let accept_handle = thread::Builder::new()
             .name("graph-studio-accept".to_owned())
-            .spawn(move || run_accept_loop(listener, req_tx, accept_shutdown_rx))?;
+            .spawn(move || run_accept_loop(listener, http_req_tx, accept_shutdown_rx))?;
 
+        let (bolt_shutdown_tx, bolt_accept_handle) = match self.bolt_listener {
+            Some(bolt_listener) => {
+                let (b_tx, b_rx) = mpsc::channel::<()>();
+                let bolt_req_tx = req_tx.clone();
+                let bolt_auth = self.bolt_auth;
+                let bolt_addr_str = self
+                    .bolt_addr
+                    .map_or_else(|| "127.0.0.1:7687".to_owned(), |a| a.to_string());
+                let handle = thread::Builder::new()
+                    .name("graph-studio-bolt-accept".to_owned())
+                    .spawn(move || {
+                        run_bolt_accept_loop(
+                            bolt_listener,
+                            bolt_addr_str,
+                            bolt_auth,
+                            bolt_req_tx,
+                            b_rx,
+                        )
+                    })?;
+                (Some(b_tx), Some(handle))
+            }
+            None => (None, None),
+        };
+        drop(req_tx);
+
+        let mut actor = ActorRunner::new(self.app);
         let app_handle = thread::Builder::new()
-            .name("graph-studio-http".to_owned())
+            .name("graph-studio-actor".to_owned())
             .spawn(move || loop {
                 match app_shutdown_rx.try_recv() {
                     Ok(()) | Err(TryRecvError::Disconnected) => break,
@@ -143,10 +307,7 @@ impl StudioServer {
                 }
 
                 match req_rx.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
-                    Ok(msg) => {
-                        let resp = app.handle_request(&msg.method, &msg.url, &msg.body);
-                        let _ = msg.reply_tx.send(resp);
-                    }
+                    Ok(msg) => actor.dispatch(msg),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -154,9 +315,12 @@ impl StudioServer {
 
         Ok(RunningStudioServer {
             local_addr,
+            bolt_addr: self.bolt_addr,
             accept_shutdown_tx: Some(accept_shutdown_tx),
+            bolt_shutdown_tx,
             app_shutdown_tx: Some(app_shutdown_tx),
             accept_handle: Some(accept_handle),
+            bolt_accept_handle,
             app_handle: Some(app_handle),
         })
     }
@@ -165,9 +329,12 @@ impl StudioServer {
 /// Handle to a background [`StudioServer`] thread pair with clean RAII shutdown.
 pub struct RunningStudioServer {
     local_addr: SocketAddr,
+    bolt_addr: Option<SocketAddr>,
     accept_shutdown_tx: Option<Sender<()>>,
+    bolt_shutdown_tx: Option<Sender<()>>,
     app_shutdown_tx: Option<Sender<()>>,
     accept_handle: Option<JoinHandle<()>>,
+    bolt_accept_handle: Option<JoinHandle<()>>,
     app_handle: Option<JoinHandle<()>>,
 }
 
@@ -175,20 +342,32 @@ impl fmt::Debug for RunningStudioServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunningStudioServer")
             .field("local_addr", &self.local_addr)
+            .field("bolt_addr", &self.bolt_addr)
             .finish()
     }
 }
 
 impl RunningStudioServer {
-    /// Returns the bound `SocketAddr`.
+    /// Returns the bound HTTP `SocketAddr`.
     #[inline]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    /// Returns the bound Bolt `SocketAddr`, if Bolt is enabled.
+    #[inline]
+    pub const fn bolt_addr(&self) -> Option<SocketAddr> {
+        self.bolt_addr
+    }
+
     /// Returns the `http://<ip>:<port>` base URL.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.local_addr)
+    }
+
+    /// Returns the `bolt://<ip>:<port>` URI if Bolt is enabled.
+    pub fn bolt_url(&self) -> Option<String> {
+        self.bolt_addr.map(|addr| format!("bolt://{addr}"))
     }
 
     /// Signals shutdown and joins the background server threads cleanly.
@@ -200,15 +379,27 @@ impl RunningStudioServer {
         if let Some(tx) = self.accept_shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.bolt_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
         // Wake `TcpListener::accept()` immediately with a best-effort local connect.
-        let wake_addr = if self.local_addr.ip().is_unspecified() {
-            SocketAddr::from(([127, 0, 0, 1], self.local_addr.port()))
-        } else {
-            self.local_addr
+        let wake = |addr: SocketAddr| {
+            let wake_addr = if addr.ip().is_unspecified() {
+                SocketAddr::from(([127, 0, 0, 1], addr.port()))
+            } else {
+                addr
+            };
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
         };
-        let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
+        wake(self.local_addr);
+        if let Some(b_addr) = self.bolt_addr {
+            wake(b_addr);
+        }
 
         if let Some(handle) = self.accept_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.bolt_accept_handle.take() {
             let _ = handle.join();
         }
         if let Some(tx) = self.app_shutdown_tx.take() {
@@ -228,7 +419,7 @@ impl Drop for RunningStudioServer {
 
 fn run_accept_loop(
     listener: TcpListener,
-    req_tx: Sender<HttpDispatch>,
+    req_tx: Sender<ServerDispatch>,
     shutdown_rx: Receiver<()>,
 ) {
     let (token_tx, token_rx) = mpsc::channel::<()>();
@@ -279,6 +470,65 @@ fn run_accept_loop(
     }
 }
 
+static NEXT_BOLT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn run_bolt_accept_loop(
+    listener: TcpListener,
+    advertised_addr: String,
+    auth: BoltAuth,
+    req_tx: Sender<ServerDispatch>,
+    shutdown_rx: Receiver<()>,
+) {
+    let (token_tx, token_rx) = mpsc::channel::<()>();
+    for _ in 0..MAX_CONCURRENT_CONNS {
+        let _ = token_tx.send(());
+    }
+
+    loop {
+        if should_stop(&shutdown_rx) {
+            break;
+        }
+
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+
+        if should_stop(&shutdown_rx) {
+            break;
+        }
+
+        loop {
+            match token_rx.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
+                Ok(()) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if should_stop(&shutdown_rx) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+
+        let conn_id = NEXT_BOLT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        let conn_req_tx = req_tx.clone();
+        let conn_token_tx = token_tx.clone();
+        let conn_auth = auth.clone();
+        let conn_addr = advertised_addr.clone();
+        if thread::Builder::new()
+            .name(format!("graph-studio-bolt-{conn_id}"))
+            .spawn(move || {
+                let _guard = ConnTokenGuard { tx: conn_token_tx };
+                handle_bolt_connection(stream, conn_id, conn_addr, conn_auth, conn_req_tx);
+            })
+            .is_err()
+        {
+            let _ = token_tx.send(());
+        }
+    }
+}
+
 #[inline]
 fn should_stop(shutdown_rx: &Receiver<()>) -> bool {
     matches!(
@@ -287,7 +537,7 @@ fn should_stop(shutdown_rx: &Receiver<()>) -> bool {
     )
 }
 
-fn serve_connection(stream: TcpStream, req_tx: Sender<HttpDispatch>) {
+fn serve_connection(stream: TcpStream, req_tx: Sender<ServerDispatch>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(KEEP_ALIVE_READ_TIMEOUT));
 
@@ -304,12 +554,8 @@ fn serve_connection(stream: TcpStream, req_tx: Sender<HttpDispatch>) {
             Ok(Some(h)) => h,
             Ok(None) => break,
             Err(HeadError::BadRequest(msg)) => {
-                let _ = write_http_response(
-                    &mut writer,
-                    &HttpResponse::error(400, msg),
-                    false,
-                    false,
-                );
+                let _ =
+                    write_http_response(&mut writer, &HttpResponse::error(400, msg), false, false);
                 break;
             }
             Err(HeadError::Io) => break,
@@ -329,7 +575,8 @@ fn serve_connection(stream: TcpStream, req_tx: Sender<HttpDispatch>) {
                 );
                 break;
             }
-            if writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || writer.flush().is_err()
+            if writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
+                || writer.flush().is_err()
             {
                 break;
             }
@@ -347,12 +594,8 @@ fn serve_connection(stream: TcpStream, req_tx: Sender<HttpDispatch>) {
                 break;
             }
             Err(BodyError::BadRequest(msg)) => {
-                let _ = write_http_response(
-                    &mut writer,
-                    &HttpResponse::error(400, msg),
-                    false,
-                    false,
-                );
+                let _ =
+                    write_http_response(&mut writer, &HttpResponse::error(400, msg), false, false);
                 break;
             }
             Err(BodyError::Io) => break,
@@ -360,12 +603,12 @@ fn serve_connection(stream: TcpStream, req_tx: Sender<HttpDispatch>) {
 
         let is_head = head.method.eq_ignore_ascii_case("HEAD");
         if req_tx
-            .send(HttpDispatch {
+            .send(ServerDispatch::Http(HttpDispatch {
                 method: head.method,
                 url: head.url,
                 body,
                 reply_tx: reply_tx.clone(),
-            })
+            }))
             .is_err()
         {
             break;
@@ -467,7 +710,9 @@ fn read_http_head<R: BufRead>(
         }
 
         let Some((name, raw_val)) = line.split_once(':') else {
-            return Err(HeadError::BadRequest("malformed HTTP header line".to_owned()));
+            return Err(HeadError::BadRequest(
+                "malformed HTTP header line".to_owned(),
+            ));
         };
         let name = name.trim();
         let val = raw_val.trim();
@@ -579,7 +824,9 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::result::Result<Vec<u8>,
 
     loop {
         line_buf.clear();
-        let n = reader.read_until(b'\n', &mut line_buf).map_err(|_| BodyError::Io)?;
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|_| BodyError::Io)?;
         if n == 0 {
             return Err(BodyError::Io);
         }
@@ -593,7 +840,9 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::result::Result<Vec<u8>,
         if chunk_size == 0 {
             loop {
                 line_buf.clear();
-                let tn = reader.read_until(b'\n', &mut line_buf).map_err(|_| BodyError::Io)?;
+                let tn = reader
+                    .read_until(b'\n', &mut line_buf)
+                    .map_err(|_| BodyError::Io)?;
                 if tn == 0 {
                     break;
                 }
